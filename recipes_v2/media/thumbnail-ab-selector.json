@@ -115,14 +115,16 @@
             "op": "all",
             "conditions": [
               {
-                "op": "score_ge",
+                "op": "score_tail_ge",
                 "question": "q_thumb_quality_pos",
-                "threshold": 2.8
+                "cut": 3,
+                "m_min": 0.75
               },
               {
-                "op": "score_ge",
+                "op": "score_tail_ge",
                 "question": "q_thumb_quality_neg",
-                "threshold": 2.8
+                "cut": 3,
+                "m_min": 0.75
               }
             ]
           },
@@ -259,9 +261,10 @@
             "threshold": 0.35
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_thumb_quality_pos",
-            "threshold": 2.5
+            "cut": 3,
+            "m_min": 0.75
           },
           {
             "op": "score_le",
@@ -325,9 +328,10 @@
             "threshold": 0.2
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_thumb_quality_pos",
-            "threshold": 3.0
+            "cut": 3,
+            "m_min": 0.75
           },
           {
             "op": "score_le",

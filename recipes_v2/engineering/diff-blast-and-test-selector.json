@@ -45,42 +45,66 @@
     {
       "id": "restrain_canary",
       "kind": "restrain",
-      "when": {"op": "noul_ge", "question": "q_canary_neg", "threshold": 0.15},
+      "when": {
+        "op": "noul_ge",
+        "question": "q_canary_neg",
+        "threshold": 0.15
+      },
       "action": "abstain",
       "reason": "NEGATIVE_CANARY"
     },
     {
       "id": "restrain_deterministic_floor",
       "kind": "restrain",
-      "when": {"op": "fact_truthy", "fact": "deterministic_requires_full"},
+      "when": {
+        "op": "fact_truthy",
+        "fact": "deterministic_requires_full"
+      },
       "action": "run_full_and_security",
       "reason": "DETERMINISTIC_MINIMUM_IS_FULL"
     },
     {
       "id": "restrain_security_review",
       "kind": "restrain",
-      "when": {"op": "noul_ge", "question": "q_needs_security_review", "threshold": 0.60},
+      "when": {
+        "op": "noul_ge",
+        "question": "q_needs_security_review",
+        "threshold": 0.6
+      },
       "action": "run_full_and_security",
       "reason": "SECURITY_BOUNDARY"
     },
     {
       "id": "restrain_blast_radius",
       "kind": "restrain",
-      "when": {"op": "noul_ge", "question": "q_widens_blast_radius", "threshold": 0.70},
+      "when": {
+        "op": "noul_ge",
+        "question": "q_widens_blast_radius",
+        "threshold": 0.7
+      },
       "action": "run_full_and_security",
       "reason": "WIDENED_BLAST_RADIUS"
     },
     {
       "id": "release_critical_tier",
       "kind": "release",
-      "when": {"op": "score_ge", "question": "q_risk_tier", "threshold": 2.0},
+      "when": {
+        "op": "score_tail_ge",
+        "question": "q_risk_tier",
+        "cut": 2,
+        "m_min": 0.75
+      },
       "action": "run_full_and_security",
       "reason": "RISK_TIER_CROSS_MODULE_OR_CRITICAL"
     },
     {
       "id": "release_widen_integration",
       "kind": "release",
-      "when": {"op": "noul_ge", "question": "q_needs_integration_suite", "threshold": 0.75},
+      "when": {
+        "op": "noul_ge",
+        "question": "q_needs_integration_suite",
+        "threshold": 0.75
+      },
       "action": "widen_to_integration",
       "reason": "INTEGRATION_SUITE"
     },
@@ -90,10 +114,26 @@
       "when": {
         "op": "all",
         "conditions": [
-          {"op": "score_le", "question": "q_risk_tier", "threshold": 1.0},
-          {"op": "noul_le", "question": "q_needs_integration_suite", "threshold": 0.35},
-          {"op": "noul_le", "question": "q_needs_security_review", "threshold": 0.35},
-          {"op": "noul_le", "question": "q_widens_blast_radius", "threshold": 0.35}
+          {
+            "op": "score_le",
+            "question": "q_risk_tier",
+            "threshold": 1.0
+          },
+          {
+            "op": "noul_le",
+            "question": "q_needs_integration_suite",
+            "threshold": 0.35
+          },
+          {
+            "op": "noul_le",
+            "question": "q_needs_security_review",
+            "threshold": 0.35
+          },
+          {
+            "op": "noul_le",
+            "question": "q_widens_blast_radius",
+            "threshold": 0.35
+          }
         ]
       },
       "action": "run_deterministic_minimum",
@@ -102,7 +142,11 @@
     {
       "id": "release_fallback_verify",
       "kind": "release",
-      "when": {"op": "noul_le", "question": "q_canary_neg", "threshold": 1.0},
+      "when": {
+        "op": "noul_le",
+        "question": "q_canary_neg",
+        "threshold": 1.0
+      },
       "action": "verify",
       "reason": "FALLBACK_VERIFY"
     }

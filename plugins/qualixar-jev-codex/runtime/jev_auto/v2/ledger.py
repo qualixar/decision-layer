@@ -376,7 +376,66 @@ class SpendLedger:
                 "open_reservations": int(counts[1] or 0),
                 "refunded_pre_send_count": int(counts[2] or 0),
                 "settled_conservative_count": int(counts[3] or 0),
+                "honesty_telemetry": self._honesty_telemetry_conn(conn, target),
             }
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _honesty_telemetry_conn(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
+        """Per-modality and overall T_reserve / T_billed ratio telemetry; alerts below 1.05x."""
+        rows = conn.execute(
+            "SELECT reserved_nano_usd, settled_nano_usd, by_modality "
+            "FROM reservations WHERE month=? AND status='settled' AND settled_nano_usd > 0",
+            (month,),
+        ).fetchall()
+        ratios: list[float] = []
+        by_mod_totals: dict[str, int] = {}
+        under_1_05 = 0
+        for res_nano, set_nano, mod_json in rows:
+            ratio = float(res_nano) / float(set_nano)
+            ratios.append(ratio)
+            if ratio < 1.05:
+                under_1_05 += 1
+            if mod_json:
+                try:
+                    parsed = json.loads(mod_json)
+                    if isinstance(parsed, dict):
+                        for mk, mv in parsed.items():
+                            if isinstance(mv, int) and not isinstance(mv, bool):
+                                by_mod_totals[str(mk)] = by_mod_totals.get(str(mk), 0) + mv
+                except ValueError:
+                    pass
+        ratios.sort()
+        if not ratios:
+            return {
+                "settled_count": 0,
+                "min_ratio": None,
+                "median_ratio": None,
+                "max_ratio": None,
+                "below_1_05_count": 0,
+                "alert_below_1_05": False,
+                "billed_tokens_by_modality": {},
+            }
+        mid = len(ratios) // 2
+        median = ratios[mid] if len(ratios) % 2 == 1 else 0.5 * (ratios[mid - 1] + ratios[mid])
+        return {
+            "settled_count": len(ratios),
+            "min_ratio": round(ratios[0], 4),
+            "median_ratio": round(median, 4),
+            "max_ratio": round(ratios[-1], 4),
+            "below_1_05_count": under_1_05,
+            "alert_below_1_05": under_1_05 > 0,
+            "billed_tokens_by_modality": by_mod_totals,
+        }
+
+    def reservation_honesty_telemetry(self, *, month: str | None = None, now: float | None = None) -> dict[str, Any]:
+        """Return per-modality and overall T_reserve / T_billed honesty metrics."""
+        clock_month, _ = _clock(now)
+        target = clock_month if month is None else _month_or_now(month)
+        conn = self._connect()
+        try:
+            return self._honesty_telemetry_conn(conn, target)
         finally:
             conn.close()
 

@@ -35,10 +35,10 @@ from ..common import AutoError
 MAX_TOOLS = 5_000
 MAX_QUERY_CHARS = 8_000
 MAX_DESCRIPTION_CHARS = 8_000
-MAX_BOILERPLATE_RANK = 32
+MAX_BOILERPLATE_RANK = 16
 GENERIC_DOCUMENT_RATIO = 0.05
-SEMANTIC_WEIGHT = 0.5
-LEXICAL_WEIGHT = 0.5
+SEMANTIC_WEIGHT = 0.65
+LEXICAL_WEIGHT = 0.35
 DESCRIPTION_MATCH = 0.8  # lexical credit for a word found only in the description
 LENGTH_NORMALIZATION = 0.5  # as `b` in BM25: long descriptions match more words by chance
 NAME_TERM_COUNT = 2.0  # a word in a name, alias or tag counts as two mentions

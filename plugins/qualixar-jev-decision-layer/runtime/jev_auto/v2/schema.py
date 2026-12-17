@@ -588,16 +588,125 @@ def enforce_envelope(
     }
 
 
+def compile_multi_item_pack(
+    recipe: Mapping[str, Any],
+    items: Sequence[Any],
+    *,
+    check_code: str | None = None,
+) -> dict[str, Any]:
+    """Compile an offline multi-item pack (N items x k questions over one shared input, <=100 user Qs + 2 sentinels).
+
+    Strictly offline (`interactive=False`). Produces a frozen shape_sha256 per (recipe_id, N).
+    """
+    validated = validate_v2_recipe(recipe)
+    item_list = list(items)
+    if not item_list:
+        raise AutoError("V2_MULTI_ITEM_EMPTY")
+    base_qs = validated["questions"]
+    k = len(base_qs)
+    if len(item_list) * k > HARD_MAX_QUESTIONS_OFFLINE:
+        raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
+
+    code = check_code if check_code is not None else secrets.token_hex(3)
+    if not isinstance(code, str) or not re.fullmatch(r"[0-9a-f]{6}", code):
+        raise AutoError("V2_CHECK_CODE_INVALID")
+    wrong = f"{(int(code, 16) ^ 0xFFFFFF):06x}"
+
+    compiled_questions: dict[str, Any] = {}
+    shape_template_questions: dict[str, Any] = {}
+    total_branches = 0
+
+    for idx in range(len(item_list)):
+        prefix = f"item_{idx:03d}"
+        for qid, qspec in base_qs.items():
+            full_qid = f"{prefix}__{qid}"
+            qtype = qspec["type"]
+            instr = f"[Item {idx}] {qspec['instructions']}"
+            if qtype == "noul":
+                compiled_questions[full_qid] = {"type": "noul", "instructions": instr}
+                shape_template_questions[full_qid] = {"type": "noul", "instructions": instr}
+            elif qtype == "score":
+                compiled_questions[full_qid] = {
+                    "type": "score",
+                    "instructions": instr,
+                    "criteria": list(qspec["criteria"]),
+                }
+                shape_template_questions[full_qid] = dict(compiled_questions[full_qid])
+                total_branches += len(qspec["criteria"])
+            elif qtype == "choice":
+                crit = dict(qspec["criteria"])
+                if "zz_sink" not in crit:
+                    crit["zz_sink"] = "None of the above / insufficient evidence / abstain."
+                compiled_questions[full_qid] = {
+                    "type": "choice",
+                    "instructions": instr,
+                    "criteria": crit,
+                }
+                shape_template_questions[full_qid] = dict(compiled_questions[full_qid])
+                total_branches += len(crit)
+
+    # Exactly 2 sentinels -> up to 102 total questions in 1 single GD2 HTTP call
+    compiled_questions.update(_make_sentinel_questions(code, wrong))
+    shape_template_questions.update(_make_sentinel_questions("<CODE>", "<WRONG>"))
+
+    compiled_state = {
+        "items": [{"index": i, "content": it} for i, it in enumerate(item_list)],
+        "_check_code": f"CHECK CODE: {code}",
+    }
+    shape_sha256 = digest({
+        "schema_version": RECIPE_V2_SCHEMA_VERSION,
+        "mode": "multi_item",
+        "id": validated["id"],
+        "version": validated["version"],
+        "item_count": len(item_list),
+        "questions": shape_template_questions,
+    })
+    num_questions = len(compiled_questions)
+    approx_bytes = len(canonical({"state": compiled_state, "questions": compiled_questions}))
+    approx_tokens = approx_bytes // 3 + 64 * num_questions
+    if approx_tokens > HARD_MAX_TOKENS_OFFLINE or total_branches > HARD_MAX_BRANCHES_OFFLINE:
+        raise AutoError("V2_ENVELOPE_TOKENS_EXCEEDED")
+
+    return {
+        "schema_version": RECIPE_V2_SCHEMA_VERSION,
+        "mode": "multi_item",
+        "recipe_id": validated["id"],
+        "version": validated["version"],
+        "pack": validated.get("pack", "custom"),
+        "interactive": False,
+        "item_count": len(item_list),
+        "user_question_count": len(item_list) * k,
+        "shape_sha256": shape_sha256,
+        "check_code": code,
+        "wrong_code": wrong,
+        "compiled_state": compiled_state,
+        "compiled_questions": compiled_questions,
+        "envelope": {
+            "num_questions": num_questions,
+            "num_branches": total_branches,
+            "approx_tokens": approx_tokens,
+            "in_green_envelope": False,
+        },
+    }
+
+
 def load_overlay_packs(
     overlay_dir: Path | str | None = None,
     *,
     reserved_ids: set[str] | frozenset[str] = frozenset(),
+    quarantine_invalid: bool = False,
+    quarantined_out: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Load validated adl.recipe.v2 packs from a user overlay directory.
 
     Default directory: ~/.config/qualixar-decision-layer/packs
-    Rejects symlinks, oversized files, duplicate IDs, and silent overrides of reserved built-in IDs.
+    Enforces owner UID + non-group/world-writable mode (no 0o022 bits), rejects
+    symlinks and built-in shadowing, and optionally quarantines malformed sibling
+    files so one broken file never breaks every healthy pack.
     """
+    import os
+    import stat
+
     root = Path(overlay_dir).expanduser() if overlay_dir is not None else (
         Path.home() / ".config" / "qualixar-decision-layer" / "packs"
     )
@@ -606,28 +715,52 @@ def load_overlay_packs(
     if root.is_symlink() or not root.is_dir():
         raise AutoError("OVERLAY_PACK_DIR_UNSAFE")
 
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    if os.name != "nt":
+        rst = root.lstat()
+        if (my_uid is not None and rst.st_uid != my_uid) or (stat.S_IMODE(rst.st_mode) & 0o022):
+            raise AutoError("OVERLAY_PACK_PERMISSIONS_UNSAFE")
+
     loaded: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+
+    def _handle_bad(file_path: Path, code: str) -> None:
+        if quarantine_invalid:
+            if quarantined_out is not None:
+                quarantined_out.append({"path": str(file_path), "reason": code})
+            return
+        raise AutoError(code)
 
     for path in sorted(root.rglob("*.json")):
         if path.is_symlink():
             raise AutoError("OVERLAY_PACK_SYMLINK_REJECTED")
         if any(parent.is_symlink() for parent in path.parents if parent != root and root in parent.parents):
             raise AutoError("OVERLAY_PACK_SYMLINK_REJECTED")
-        st = path.stat()
+        st = path.lstat()
+        if os.name != "nt":
+            if (my_uid is not None and st.st_uid != my_uid) or (stat.S_IMODE(st.st_mode) & 0o022):
+                _handle_bad(path, "OVERLAY_PACK_PERMISSIONS_UNSAFE")
+                continue
         if st.st_size > _MAX_OVERLAY_FILE_BYTES:
-            raise AutoError("OVERLAY_PACK_TOO_LARGE")
+            _handle_bad(path, "OVERLAY_PACK_TOO_LARGE")
+            continue
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            raise AutoError("OVERLAY_PACK_JSON_INVALID") from None
+            _handle_bad(path, "OVERLAY_PACK_JSON_INVALID")
+            continue
 
         entries = doc.get("recipes") if isinstance(doc, dict) and isinstance(doc.get("recipes"), list) else [doc]
         for entry in entries:
-            validated = validate_v2_recipe(entry)
+            try:
+                validated = validate_v2_recipe(entry)
+            except AutoError as err:
+                _handle_bad(path, str(err))
+                continue
             rid = validated["id"]
             if rid in seen_ids:
-                raise AutoError("OVERLAY_PACK_DUPLICATE_ID")
+                _handle_bad(path, "OVERLAY_PACK_DUPLICATE_ID")
+                continue
             if rid in reserved_ids:
                 raise AutoError("OVERLAY_PACK_SHADOWS_BUILTIN")
             seen_ids.add(rid)

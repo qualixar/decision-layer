@@ -188,9 +188,10 @@
             "threshold": 0.5
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_specificity",
-            "threshold": 1.5
+            "cut": 2,
+            "m_min": 0.75
           },
           {
             "op": "choice_accepted",

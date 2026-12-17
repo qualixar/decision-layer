@@ -280,9 +280,10 @@
             "threshold": 0.15
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_content_clarity_score",
-            "threshold": 3.0
+            "cut": 3,
+            "m_min": 0.75
           }
         ]
       },

@@ -25,6 +25,7 @@ from .compose import compose_decision
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .media import run_provenance_gate
+from .pack_glue import apply_trust_partitioning, post_process_verdict
 from .providers_v2 import LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
 from .receipt import GENESIS_HASH, CalibrationLedger, build_receipt_v2, make_cell_id
 from .schema import compile_frozen_pack, enforce_envelope
@@ -94,6 +95,7 @@ def run_v2_recipe(
     approval_store: ApprovalStore | None = None,
     console_base_url: str | None = None,
     laya_socket_path: Path | None = None,
+    pre_gates: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Execute one adl.recipe.v2 decision end-to-end inside the broker."""
     # 1. Policy resolution
@@ -296,18 +298,31 @@ def run_v2_recipe(
 
     # 6. Broker-side pre-compaction composition (full answers, never truncated!)
     answers_for_compose = raw_res["answers"]
+    gates_run = list(pre_gates)
+    answers_for_compose, tp_applied = apply_trust_partitioning(recipe, answers_for_compose)
+    if tp_applied:
+        gates_run.append("trust_partitioned_offset_logits")
     recalibrated = False
     if calibration_ledger is not None:
         recal_model = calibration_ledger.load_recalibration_model(cell_id)
         if recal_model is not None:
             answers_for_compose = recalibrate_noul_answers(answers_for_compose, recal_model)
             recalibrated = True
+            gates_run.append("pooled_isotonic_recalibration")
 
     verdict = compose_decision(
         compiled,
         answers_for_compose,
         facts=facts,
         calibration_status=cal_status,
+    )
+    verdict = post_process_verdict(
+        recipe,
+        verdict,
+        answers_for_compose,
+        facts=facts,
+        raw_input=state,
+        pre_gates=gates_run,
     )
     verdict["recalibrated"] = recalibrated
     rel_probs = verdict.get("release_question_probs") or {}
@@ -448,6 +463,7 @@ def run_v2_recipe(
         "calibration_status": verdict["calibration_status"],
         "capped_by_calibration": verdict["capped_by_calibration"],
         "reasons": verdict["reasons"][:5],
+        "gates": list(verdict.get("gates") or ()),
         "provider": provider,
         "model_requested": raw_res.get("model_requested", GD2_MODEL),
         "model_served": raw_res.get("model_served"),

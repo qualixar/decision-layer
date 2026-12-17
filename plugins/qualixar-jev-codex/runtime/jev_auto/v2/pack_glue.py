@@ -1,10 +1,27 @@
-"""Glue between a decision recipe and the media parts the model call needs.
+"""Production glue connecting recipes to media builders, defenses, and deterministic pre/post gates.
 
-`prepare_recipe_inputs` turns caller-supplied local files into native model parts
-(inline base64, real MIME type, size caps) and the exact metadata the spend ledger
-needs to reserve tokens for them. A recipe that cannot run without media and got
-none is reported as `media_required_missing`; the caller must then abstain without
-calling the model.
+`prepare_recipe_inputs` handles:
+- Symlink-safe media validation, MIME sniffing, inline base64 (<=100 MB / <=50 MB PDF)
+  or Gemini Files API upload for >100 MB assets, plus validated HTTPS/YouTube `media_uri`.
+- Native `StaticMediaProcessing` video builders (reel QA, longform QA, retention cliff,
+  optional `transcript` layer) and PDF `page_options.content_layers` document parts.
+- Deterministic pre-gates wired per recipe:
+  - Raw-HTML directive screening (`screen_raw_html_directives`)
+  - Claim span pre-check (`span_exists`, `classify_claim_criticality`)
+  - Media visual OCR <6px TPI masking (`screen_visual_ocr_tpi`) and FFmpeg DSP parsing
+    (`parse_ffmpeg_audio_dsp_facts`)
+  - Analytics organic traffic filter (`filter_organic_traffic`), statistical floors
+    (`check_analytics_floors`), Watch-Time-Share power gate (`watch_time_share_power_gate`),
+    Empirical Bayes Beta-Binomial shrinkage (`fit_eb_prior`, `empirical_bayes_beta_binomial`),
+    and Sybil-resistant comment demand (`score_comment_demand_sybil_resistant`).
+
+`apply_trust_partitioning` applies Defense 1 (`trust_partitioned_prob`) to questions
+marking untrusted inputs before rule composition.
+
+`post_process_verdict` runs per-recipe deterministic post-gates:
+- Claim-evidence CP-UCB batch verification (`evaluate_claim`, `evaluate_claims_batch`)
+- Media polarity twin consistency (`evaluate_media_polarity_twins`)
+- Thumbnail candidate ranking (`rank_thumbnail_candidates`).
 
 Pure standard library.
 """
@@ -19,11 +36,23 @@ import struct
 import subprocess
 import wave
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..common import AutoError
+from . import analytics as _analytics
+from . import claim_gate as _claim_gate
+from . import math_kernel as _math_kernel
 from . import media as _media
-from .media import build_static_video_part, check_video_token_budget, validate_media_path
+from . import media_qa as _media_qa
+from .media import (
+    build_pdf_document_part,
+    build_static_video_part,
+    check_video_token_budget,
+    screen_raw_html_directives,
+    upload_file_to_gemini_files_api,
+    validate_media_path,
+    validate_media_uri,
+)
 
 MEDIA_REQUIRED_RECIPE_IDS = frozenset({
     "media.reel-qa",
@@ -47,7 +76,15 @@ _EXTENSION_MIME = {
 }
 _SUPPORTED_MIME = frozenset(_EXTENSION_MIME.values())
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![a-zA-Z])")
+_HTML_SNIFF_RE = re.compile(r"<\s*(?:!doctype|html|head|body|div|span|style|script|p|a|iframe)\b|<!--", re.IGNORECASE)
 _FFPROBE_TIMEOUT_S = 10
+
+# Trust-partitioned offset-logit cap B by risk tier (§3.2)
+TRUST_LOGIT_CAP_BY_TIER: dict[str, float] = {
+    "low": 1.0,
+    "medium": 0.5,
+    "high": 0.25,
+}
 
 
 def _kind(mime: str) -> str:
@@ -205,14 +242,15 @@ def _inline(part: dict[str, Any], b64: str) -> dict[str, Any]:
 
 
 class _Asset:
-    __slots__ = ("path", "mime", "kind", "size", "_b64")
+    __slots__ = ("path", "mime", "kind", "size", "_b64", "file_uri")
 
-    def __init__(self, path: Path, mime: str, size: int) -> None:
+    def __init__(self, path: Path, mime: str, size: int, *, file_uri: str | None = None) -> None:
         self.path = path
         self.mime = mime
         self.kind = _kind(mime)
         self.size = size
         self._b64: str | None = None
+        self.file_uri = file_uri
 
     @property
     def b64(self) -> str:
@@ -221,10 +259,16 @@ class _Asset:
         return self._b64
 
 
-def _load_assets(files: Sequence[str | Path], policy: Mapping[str, Any]) -> list[_Asset]:
+def _load_assets(
+    files: Sequence[str | Path],
+    policy: Mapping[str, Any],
+    *,
+    files_api_uploader: Callable[[Path, str], dict[str, Any]] | None = None,
+) -> list[_Asset]:
     deny_globs = policy.get("deny_globs") or _media.DEFAULT_SECRET_GLOBS
     deny_dirs = [Path(p) for p in policy.get("deny_paths", ())]
     allow_dirs = [Path(p) for p in policy.get("allow_paths", ())]
+    allow_upload = bool(policy.get("allow_files_api_upload")) or files_api_uploader is not None
     assets: list[_Asset] = []
     for raw in files:
         resolved = validate_media_path(
@@ -235,12 +279,21 @@ def _load_assets(files: Sequence[str | Path], policy: Mapping[str, Any]) -> list
         )
         mime = detect_mime_type(resolved)
         size = resolved.stat().st_size
-        cap = MAX_INLINE_PDF_BYTES if mime == "application/pdf" else MAX_INLINE_MEDIA_BYTES
-        if size > cap:
-            raise AutoError("MEDIA_TOO_LARGE")
         if size <= 0:
             raise AutoError("MEDIA_FILE_EMPTY")
-        assets.append(_Asset(resolved, mime, size))
+        cap = MAX_INLINE_PDF_BYTES if mime == "application/pdf" else MAX_INLINE_MEDIA_BYTES
+        file_uri: str | None = None
+        if size > cap:
+            if allow_upload:
+                uploaded = (
+                    files_api_uploader(resolved, mime)
+                    if files_api_uploader is not None
+                    else upload_file_to_gemini_files_api(resolved, mime)
+                )
+                file_uri = str(uploaded["file_uri"])
+            else:
+                raise AutoError("MEDIA_TOO_LARGE")
+        assets.append(_Asset(resolved, mime, size, file_uri=file_uri))
     return assets
 
 
@@ -261,6 +314,13 @@ def _video_metadata(stream_plan: Sequence[Mapping[str, Any]]) -> list[dict[str, 
     ]
 
 
+def _content_layers_for(facts: Mapping[str, Any], raw_input: Any) -> tuple[str, ...]:
+    include_transcript = bool(_lookup("include_transcript", facts, raw_input))
+    if include_transcript:
+        return ("frames", "audio", "transcript")
+    return ("frames", "audio")
+
+
 def _static_parts(
     kind_label: str,
     asset: _Asset,
@@ -268,31 +328,46 @@ def _static_parts(
     policy: Mapping[str, Any],
     metadata: dict[str, Any],
     gates: list[str],
+    content_layers: tuple[str, ...] = ("frames", "audio"),
 ) -> list[dict[str, Any]]:
     """Reel or long-form QA parts via the budget-checked builders."""
-    from . import media_qa
-
     deny_dirs = [Path(p) for p in policy.get("deny_paths", ())]
     allow_dirs = [Path(p) for p in policy.get("allow_paths", ())]
-    build = media_qa.build_reel_qa_parts if kind_label == "reel" else media_qa.build_longform_qa_parts
-    built = build(
-        path=asset.path,
-        duration_seconds=duration,
-        mime_type=asset.mime,
-        deny_dirs=deny_dirs,
-        allow_dirs=allow_dirs,
-    )
+    build = _media_qa.build_reel_qa_parts if kind_label == "reel" else _media_qa.build_longform_qa_parts
+    kwargs: dict[str, Any] = {
+        "duration_seconds": duration,
+        "mime_type": asset.mime,
+        "content_layers": content_layers,
+        "deny_dirs": deny_dirs,
+        "allow_dirs": allow_dirs,
+    }
+    if asset.file_uri:
+        kwargs["file_uri"] = asset.file_uri
+    else:
+        kwargs["path"] = asset.path
+    built = build(**kwargs)
     gates.append(f"{kind_label}_qa_token_budget")
     metadata["videos"].extend(_video_metadata(built["stream_plan"]))
     metadata["audio_seconds"].append(duration)
+    if asset.file_uri:
+        return [dict(p) for p in built["parts"]]
     return [_inline(dict(p), asset.b64) for p in built["parts"]]
 
 
 def _image_part(asset: _Asset, resolution: str) -> dict[str, Any]:
+    if asset.file_uri:
+        return {"type": "image", "mime_type": asset.mime, "resolution": resolution, "uri": asset.file_uri}
     return {"type": "image", "mime_type": asset.mime, "resolution": resolution, "data": asset.b64}
 
 
-def _generic_part(asset: _Asset, duration: float | None, metadata: dict[str, Any], gates: list[str]) -> dict[str, Any]:
+def _generic_part(
+    asset: _Asset,
+    duration: float | None,
+    metadata: dict[str, Any],
+    gates: list[str],
+    facts: Mapping[str, Any],
+    raw_input: Any,
+) -> dict[str, Any]:
     """One part for a file no recipe-specific builder claims. Metadata always matches the part."""
     if asset.kind == "video":
         assert duration is not None
@@ -302,28 +377,34 @@ def _generic_part(asset: _Asset, duration: float | None, metadata: dict[str, Any
         )
         gates.append("generic_video_token_budget")
     _add_generic_metadata(asset, duration, metadata)
-    builder = getattr(_media, "build_media_part", None)
-    if callable(builder):
-        try:
-            return dict(builder(inline_b64=asset.b64, mime_type=asset.mime))
-        except TypeError:
-            pass
     if asset.kind == "video":
         assert duration is not None
+        layers = _content_layers_for(facts, raw_input)
         return build_static_video_part(
-            inline_b64=asset.b64,
+            inline_b64=None if asset.file_uri else asset.b64,
+            file_uri=asset.file_uri,
             mime_type=asset.mime,
             start_offset="0s",
             end_offset=f"{max(1, math.ceil(duration))}s",
             fps=1.0,
             media_resolution="low",
-            content_layers=("frames", "audio"),
+            content_layers=layers,
         )
     if asset.kind == "image":
         return _image_part(asset, "medium")
     if asset.kind == "audio":
+        if asset.file_uri:
+            return {"type": "audio", "mime_type": asset.mime, "uri": asset.file_uri}
         return {"type": "audio", "mime_type": asset.mime, "data": asset.b64}
-    return {"type": "document", "mime_type": asset.mime, "data": asset.b64, "resolution": "medium"}
+    # PDF document part with explicit page_options.content_layers
+    gates.append("pdf_page_options_part")
+    return build_pdf_document_part(
+        inline_b64=None if asset.file_uri else asset.b64,
+        file_uri=asset.file_uri,
+        mime_type=asset.mime,
+        resolution="low",
+        content_layers=("image", "text"),
+    )
 
 
 def _add_generic_metadata(asset: _Asset, duration: float | None, metadata: dict[str, Any]) -> None:
@@ -338,90 +419,147 @@ def _add_generic_metadata(asset: _Asset, duration: float | None, metadata: dict[
         metadata["pdfs"].append({
             "pages": max(1, len(_PDF_PAGE_RE.findall(asset.path.read_bytes()))),
             "extracted_text_bytes": min(asset.size // 2, 400_000),
-            "resolution": "medium",
+            "resolution": "low",
         })
 
 
-def prepare_recipe_inputs(
-    recipe: Mapping[str, Any],
-    raw_input: Any,
-    files: Sequence[str | Path] = (),
-    facts: Mapping[str, Any] | None = None,
-    policy: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Build the run state, model media parts and ledger metadata for one recipe call."""
-    recipe_id = recipe.get("id") if isinstance(recipe, Mapping) else None
-    policy = policy or {}
-    out_facts: dict[str, Any] = dict(facts or {})
-    metadata: dict[str, Any] = {"images": [], "videos": [], "audio_seconds": [], "pdfs": []}
-    gates: list[str] = []
-    result: dict[str, Any] = {
-        "state": raw_input,
-        "media_parts": [],
-        "media_metadata": metadata,
-        "facts": out_facts,
-        "gates_run": gates,
-        "media_required_missing": False,
-    }
+def _run_html_pre_screen(raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
+    """Run raw-HTML directive screening whenever markup appears in input or facts."""
+    candidate_html = out_facts.get("raw_html")
+    if not isinstance(candidate_html, str) and isinstance(raw_input, str) and _HTML_SNIFF_RE.search(raw_input):
+        candidate_html = raw_input
+    elif not isinstance(candidate_html, str) and isinstance(raw_input, Mapping):
+        maybe = raw_input.get("raw_html") or raw_input.get("html")
+        if isinstance(maybe, str):
+            candidate_html = maybe
+    if isinstance(candidate_html, str) and candidate_html:
+        screen = screen_raw_html_directives(candidate_html)
+        gates.append("raw_html_directive_screen")
+        out_facts["raw_html_flagged"] = bool(screen["flagged"])
+        out_facts["raw_html_reasons"] = list(screen["reasons"])
 
-    requires_media = _recipe_requires_media(recipe)
-    if not files:
-        if requires_media:
-            result["media_required_missing"] = True
-        return result
 
-    assets = _load_assets(files, policy)
-    gates.extend(["media_path", "mime_type", "inline_size_cap"])
-    out_facts.setdefault("validated_file_count", len(assets))
+def _run_claim_pre_gate(raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
+    """Run deterministic span_exists + criticality tiering before model evaluation."""
+    claims = _lookup("claims", out_facts, raw_input)
+    source_text = _lookup("source_text", out_facts, raw_input)
+    if not isinstance(claims, Sequence) or isinstance(claims, (str, bytes)):
+        return
+    missing_spans = 0
+    det_required = 0
+    pre_rows: list[dict[str, Any]] = []
+    for item in claims:
+        if not isinstance(item, Mapping) or not isinstance(item.get("text"), str):
+            continue
+        crit = _claim_gate.classify_claim_criticality(item["text"], item.get("tier"))
+        if crit["requires_deterministic_verification"] and item.get("deterministic_verified") is not True:
+            det_required += 1
+        span_info = None
+        quote = item.get("quote")
+        if isinstance(quote, str):
+            src = item.get("source_text", source_text)
+            span_info = _claim_gate.span_exists(quote, src if isinstance(src, str) else "")
+            if not span_info["exists"]:
+                missing_spans += 1
+        pre_rows.append({"id": item.get("id"), "criticality": crit, "span": span_info})
+    if pre_rows:
+        gates.append("claim_span_precheck")
+        out_facts["claim_precheck"] = pre_rows
+        out_facts["missing_span_count"] = missing_spans
+        out_facts["deterministic_verification_required_count"] = det_required
+        out_facts["span_exists_all_ok"] = missing_spans == 0
 
-    videos = [a for a in assets if a.kind == "video"]
-    images = [a for a in assets if a.kind == "image"]
-    parts: list[dict[str, Any]] = []
 
-    if recipe_id == "media.reel-qa" or recipe_id == "media.longform-qa":
-        if not videos:
-            result["media_required_missing"] = True
-            return result
-        label = "reel" if recipe_id == "media.reel-qa" else "longform"
-        video = videos[0]
-        parts.extend(
-            _static_parts(label, video, _duration_for(video, out_facts, raw_input), policy, metadata, gates)
+def _run_media_pre_gates(raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
+    """Wire OCR <6px TPI masking and FFmpeg audio DSP facts into media QA recipes."""
+    ocr_boxes = _lookup("ocr_boxes", out_facts, raw_input)
+    if isinstance(ocr_boxes, Sequence) and not isinstance(ocr_boxes, (str, bytes)) and ocr_boxes:
+        tpi = _media_qa.screen_visual_ocr_tpi(ocr_boxes)
+        gates.append("visual_ocr_tpi_screen")
+        out_facts["ocr_tpi_flagged"] = bool(tpi.get("flagged", False))
+        out_facts["ocr_tpi_report"] = tpi
+
+    vol_log = _lookup("volumedetect_stderr", out_facts, raw_input)
+    ebur_log = _lookup("ebur128_stderr", out_facts, raw_input)
+    sil_log = _lookup("silencedetect_stderr", out_facts, raw_input)
+    if any(isinstance(x, str) and x.strip() for x in (vol_log, ebur_log, sil_log)):
+        dsp = _media_qa.parse_ffmpeg_audio_dsp_facts(
+            volumedetect_stderr=vol_log if isinstance(vol_log, str) else "",
+            ebur128_stderr=ebur_log if isinstance(ebur_log, str) else "",
+            silencedetect_stderr=sil_log if isinstance(sil_log, str) else "",
         )
-    elif recipe_id == "media.thumbnail-ab-selector":
-        if not images:
-            result["media_required_missing"] = True
-            return result
-        for image in images:
-            parts.append(_image_part(image, "high"))
-            metadata["images"].append("high")
-        gates.append("thumbnail_image_parts")
-    elif recipe_id == "analytics.retention-cliff-diagnoser" and videos and _cliff_window(out_facts, raw_input):
-        from .analytics import build_retention_cliff_part
+        gates.append("ffmpeg_audio_dsp_facts")
+        out_facts["audio_dsp"] = dsp
+        for k in ("lufs_in_range", "true_peak_ok", "silence_gap_ok"):
+            if k in dsp:
+                out_facts.setdefault(k, dsp[k])
 
-        video = videos[0]
-        start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
-        duration = _duration_for(video, out_facts, raw_input)
-        built = build_retention_cliff_part(
-            path=video.path,
-            cliff_start_s=start,
-            cliff_end_s=end,
-            duration_seconds=duration,
-            mime_type=video.mime,
+
+def _run_analytics_pre_gates(recipe_id: str, raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
+    """Wire deterministic analytics floors, organic filtering, EB shrinkage, power gate, and Sybil quorum."""
+    traffic = _lookup("traffic_sources", out_facts, raw_input)
+    if isinstance(traffic, Sequence) and not isinstance(traffic, (str, bytes)) and traffic:
+        org = _analytics.filter_organic_traffic(traffic)
+        gates.append("analytics_organic_filter")
+        out_facts["organic_traffic"] = org
+        out_facts.setdefault("organic_browse_impressions", org.get("organic_impressions", 0))
+        out_facts.setdefault("organic_views", org.get("organic_views", 0))
+
+    imp = _lookup("organic_browse_impressions", out_facts, raw_input)
+    views = _lookup("organic_views", out_facts, raw_input)
+    dur = _lookup("duration_seconds", out_facts, raw_input)
+    if isinstance(imp, int) and isinstance(views, int):
+        floors = _analytics.check_analytics_floors(
+            organic_browse_impressions=imp,
+            organic_views=views,
+            duration_seconds=float(dur) if isinstance(dur, (int, float)) else 120.0,
+            clicks=_lookup("clicks", out_facts, raw_input),
+            retained_30s=_lookup("retained_30s", out_facts, raw_input),
         )
-        window = built["window"]
-        parts.extend(_inline(dict(p), video.b64) for p in built["parts"])
-        metadata["videos"].append({"clip_seconds": window["seconds"], "fps": 2.0, "resolution": "high"})
-        metadata["audio_seconds"].append(window["seconds"])
-        gates.append("retention_cliff_token_budget")
-    else:
-        for asset in assets:
-            duration = (
-                _duration_for(asset, out_facts, raw_input) if asset.kind in ("video", "audio") else None
-            )
-            parts.append(_generic_part(asset, duration, metadata, gates))
+        gates.append("analytics_statistical_floors")
+        out_facts["analytics_floors"] = floors
+        out_facts.setdefault("sample_ok", bool(floors.get("sample_ok", False)))
 
-    result["media_parts"] = parts
-    return result
+    # Power gate for A/B packaging tests
+    base_ctr = _lookup("baseline_ctr", out_facts, raw_input)
+    rel_lift = _lookup("relative_lift", out_facts, raw_input)
+    proj_imp = _lookup("projected_14d_impressions", out_facts, raw_input)
+    if isinstance(base_ctr, (int, float)) and isinstance(rel_lift, (int, float)) and isinstance(proj_imp, int):
+        pg = _analytics.watch_time_share_power_gate(
+            baseline_ctr=float(base_ctr),
+            relative_lift=float(rel_lift),
+            projected_14d_impressions=proj_imp,
+        )
+        gates.append("analytics_wts_power_gate")
+        out_facts["power_gate"] = pg
+        out_facts.setdefault("power_ok", bool(pg.get("adequately_powered", False)))
+
+    # Empirical Bayes shrinkage for topic/packaging CTR
+    eb_obs = _lookup("historical_ctr_observations", out_facts, raw_input)
+    eb_succ = _lookup("eb_successes", out_facts, raw_input)
+    eb_trials = _lookup("eb_trials", out_facts, raw_input)
+    prior_mean = 0.02
+    prior_strength = 500.0
+    if isinstance(eb_obs, Sequence) and not isinstance(eb_obs, (str, bytes)) and eb_obs:
+        prior = _analytics.fit_eb_prior([(int(a), int(b)) for a, b in eb_obs])
+        gates.append("analytics_eb_prior_fit")
+        out_facts["eb_prior"] = prior
+        prior_mean = float(prior.get("prior_mean", prior_mean))
+        prior_strength = float(prior.get("prior_strength", prior_strength))
+    if isinstance(eb_succ, int) and isinstance(eb_trials, int) and eb_trials > 0:
+        eb = _analytics.empirical_bayes_beta_binomial(
+            eb_succ, eb_trials, prior_mean=prior_mean, prior_strength=prior_strength
+        )
+        gates.append("analytics_eb_shrinkage")
+        out_facts["eb_shrinkage"] = eb
+
+    # Sybil-resistant comment demand mining
+    comments = _lookup("comments", out_facts, raw_input)
+    if (recipe_id == "analytics.comment-demand-miner" or comments is not None) and isinstance(comments, Sequence) and not isinstance(comments, (str, bytes)) and comments:
+        sybil = _analytics.score_comment_demand_sybil_resistant(comments)
+        gates.append("analytics_sybil_demand_gate")
+        out_facts["sybil_demand"] = sybil
+        out_facts.setdefault("unique_clean_authors", sybil.get("unique_clean_authors", 0))
 
 
 def _cliff_window(facts: Mapping[str, Any], raw_input: Any) -> tuple[float, float] | None:
@@ -432,3 +570,224 @@ def _cliff_window(facts: Mapping[str, Any], raw_input: Any) -> tuple[float, floa
     if isinstance(start, (int, float)) and isinstance(end, (int, float)) and math.isfinite(start) and math.isfinite(end):
         return float(start), float(end)
     return None
+
+
+def prepare_recipe_inputs(
+    recipe: Mapping[str, Any],
+    raw_input: Any,
+    files: Sequence[str | Path] = (),
+    facts: Mapping[str, Any] | None = None,
+    policy: Mapping[str, Any] | None = None,
+    *,
+    media_uri: str | None = None,
+    files_api_uploader: Callable[[Path, str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build run state, model media parts, ledger metadata, and deterministic pre-gate facts."""
+    recipe_id = str(recipe.get("id", "")) if isinstance(recipe, Mapping) else ""
+    policy = policy or {}
+    out_facts: dict[str, Any] = dict(facts or {})
+    metadata: dict[str, Any] = {"images": [], "videos": [], "audio_seconds": [], "pdfs": []}
+    gates: list[str] = []
+
+    # Deterministic text/domain pre-gates ALWAYS run before model invocation
+    _run_html_pre_screen(raw_input, out_facts, gates)
+    if recipe_id == "engineering.claim-evidence-check" or _lookup("claims", out_facts, raw_input) is not None:
+        _run_claim_pre_gate(raw_input, out_facts, gates)
+    if recipe_id.startswith("media."):
+        _run_media_pre_gates(raw_input, out_facts, gates)
+    if recipe_id.startswith("analytics."):
+        _run_analytics_pre_gates(recipe_id, raw_input, out_facts, gates)
+
+    result: dict[str, Any] = {
+        "state": raw_input,
+        "media_parts": [],
+        "media_metadata": metadata,
+        "facts": out_facts,
+        "gates_run": gates,
+        "media_required_missing": False,
+    }
+
+    parts: list[dict[str, Any]] = []
+    if media_uri:
+        validated_uri = validate_media_uri(media_uri)
+        gates.append("media_uri_validated")
+        dur_hint = _positive(_lookup("duration_seconds", out_facts, raw_input)) or 60.0
+        parts.append({
+            "type": "video" if validated_uri["kind"] == "youtube" else "document",
+            "uri": validated_uri["uri"],
+            "resolution": "low",
+        })
+        if validated_uri["kind"] == "youtube":
+            metadata["videos"].append({"clip_seconds": dur_hint, "fps": 1.0, "resolution": "low"})
+            metadata["audio_seconds"].append(dur_hint)
+        else:
+            metadata["pdfs"].append({"pages": 4, "extracted_text_bytes": 4096, "resolution": "low"})
+
+    requires_media = _recipe_requires_media(recipe)
+    if not files and not parts:
+        if requires_media:
+            result["media_required_missing"] = True
+        return result
+
+    if files:
+        assets = _load_assets(files, policy, files_api_uploader=files_api_uploader)
+        gates.extend(["media_path", "mime_type", "inline_size_cap"])
+        out_facts.setdefault("validated_file_count", len(assets))
+
+        videos = [a for a in assets if a.kind == "video"]
+        images = [a for a in assets if a.kind == "image"]
+        layers = _content_layers_for(out_facts, raw_input)
+
+        if recipe_id in ("media.reel-qa", "media.longform-qa"):
+            if not videos:
+                result["media_required_missing"] = True
+                return result
+            label = "reel" if recipe_id == "media.reel-qa" else "longform"
+            video = videos[0]
+            parts.extend(
+                _static_parts(
+                    label,
+                    video,
+                    _duration_for(video, out_facts, raw_input),
+                    policy,
+                    metadata,
+                    gates,
+                    content_layers=layers,
+                )
+            )
+        elif recipe_id == "media.thumbnail-ab-selector":
+            if not images:
+                result["media_required_missing"] = True
+                return result
+            for image in images:
+                parts.append(_image_part(image, "high"))
+                metadata["images"].append("high")
+            gates.append("thumbnail_image_parts")
+        elif recipe_id == "analytics.retention-cliff-diagnoser" and videos and _cliff_window(out_facts, raw_input):
+            video = videos[0]
+            start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
+            duration = _duration_for(video, out_facts, raw_input)
+            built = _analytics.build_retention_cliff_part(
+                path=None if video.file_uri else video.path,
+                file_uri=video.file_uri,
+                cliff_start_s=start,
+                cliff_end_s=end,
+                duration_seconds=duration,
+                mime_type=video.mime,
+                content_layers=layers,
+            )
+            window = built["window"]
+            parts.extend(
+                dict(p) if video.file_uri else _inline(dict(p), video.b64)
+                for p in built["parts"]
+            )
+            metadata["videos"].append({"clip_seconds": window["seconds"], "fps": 2.0, "resolution": "high"})
+            metadata["audio_seconds"].append(window["seconds"])
+            gates.append("retention_cliff_token_budget")
+        else:
+            for asset in assets:
+                duration = (
+                    _duration_for(asset, out_facts, raw_input) if asset.kind in ("video", "audio") else None
+                )
+                parts.append(_generic_part(asset, duration, metadata, gates, out_facts, raw_input))
+
+    result["media_parts"] = parts
+    return result
+
+
+def apply_trust_partitioning(
+    recipe: Mapping[str, Any],
+    answers: Mapping[str, Any],
+    *,
+    trusted_baseline_probs: Mapping[str, float] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Defense 1: apply trust-partitioned offset logits to questions marked `trust: 'untrusted'`."""
+    q_specs = recipe.get("questions") if isinstance(recipe.get("questions"), Mapping) else {}
+    out: dict[str, Any] = {}
+    applied = False
+    for qid, ans in answers.items():
+        qspec = q_specs.get(qid) if isinstance(q_specs, Mapping) else None
+        if (
+            isinstance(qspec, Mapping)
+            and qspec.get("trust") == "untrusted"
+            and isinstance(ans, Mapping)
+            and ans.get("type") == "noul"
+            and isinstance(ans.get("noul"), (int, float))
+        ):
+            tier = str(qspec.get("trust_tier", "medium")).lower()
+            cap_b = float(qspec.get("trust_cap_b", TRUST_LOGIT_CAP_BY_TIER.get(tier, 0.5)))
+            p_trusted = float((trusted_baseline_probs or {}).get(qid, 0.5))
+            u_logit = _math_kernel.logit(float(ans["noul"]))
+            p_part = _math_kernel.trust_partitioned_prob(p_trusted, u_logit, cap_b=cap_b)
+            out[qid] = {**ans, "noul": p_part, "raw_untrusted_noul": float(ans["noul"]), "trust_partitioned": True}
+            applied = True
+        else:
+            out[qid] = dict(ans) if isinstance(ans, Mapping) else ans
+    return out, applied
+
+
+def post_process_verdict(
+    recipe: Mapping[str, Any],
+    verdict: Mapping[str, Any],
+    answers: Mapping[str, Any],
+    *,
+    facts: Mapping[str, Any] | None = None,
+    raw_input: Any = None,
+    pre_gates: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Run per-recipe deterministic post-gates and record all executed gate names in `verdict['gates']`."""
+    out = dict(verdict)
+    gates = list(pre_gates)
+    f = dict(facts or {})
+    recipe_id = str(recipe.get("id", "")) if isinstance(recipe, Mapping) else ""
+
+    # 1. Claim-evidence batch CP-UCB post-gate
+    claims = _lookup("claims", f, raw_input)
+    if recipe_id == "engineering.claim-evidence-check" and isinstance(claims, Sequence) and not isinstance(claims, (str, bytes)) and claims:
+        bin_table = _lookup("bin_table", f, raw_input)
+        source_text = _lookup("source_text", f, raw_input)
+        noul_by_id = _lookup("noul_by_id", f, raw_input)
+        if not isinstance(noul_by_id, Mapping):
+            p_ent = answers.get("q_entailed", {}).get("noul") if isinstance(answers.get("q_entailed"), Mapping) else None
+            p_con = answers.get("q_contradicted", {}).get("noul") if isinstance(answers.get("q_contradicted"), Mapping) else None
+            noul_by_id = {
+                c.get("id"): {"p_entailed": p_ent, "p_contradicted": p_con}
+                for c in claims
+                if isinstance(c, Mapping) and c.get("id") is not None
+            }
+        batch = _claim_gate.evaluate_claims_batch(
+            claims,
+            noul_by_id=noul_by_id,
+            bin_table=bin_table if isinstance(bin_table, Sequence) else None,
+            source_text=source_text if isinstance(source_text, str) else None,
+        )
+        gates.append("claim_cp_ucb_post")
+        out["claim_gate"] = batch
+        if batch["overall_action"] == _claim_gate.ACTION_REJECT and out.get("action") not in ("reject", "abstain"):
+            out["action"] = "reject" if "reject" in (recipe.get("allowed_actions") or ()) else "verify"
+            out["reasons"] = list(out.get("reasons") or ()) + ["CLAIM_GATE_REJECTED"]
+
+    # 2. Media polarity twin consistency post-gate
+    polarity_pairs = _lookup("polarity_twin_pairs", f, raw_input)
+    if recipe_id in ("media.reel-qa", "media.longform-qa") and isinstance(polarity_pairs, Sequence) and polarity_pairs:
+        pt = _media_qa.evaluate_media_polarity_twins(polarity_pairs)
+        gates.append("media_polarity_twins_post")
+        out["polarity_twins"] = pt
+        if not pt.get("all_consistent", True):
+            out["reasons"] = list(out.get("reasons") or ()) + ["POLARITY_TWIN_INCONSISTENT"]
+            if out.get("action") not in ("verify", "abstain", "quarantine_tpi"):
+                out["action"] = "verify"
+
+    # 3. Thumbnail ranking post-gate
+    thumb_cands = _lookup("thumbnail_candidates", f, raw_input)
+    if recipe_id == "media.thumbnail-ab-selector" and isinstance(thumb_cands, Sequence) and not isinstance(thumb_cands, (str, bytes)) and thumb_cands:
+        pw = _lookup("pairwise_votes", f, raw_input)
+        ranking = _media_qa.rank_thumbnail_candidates(
+            thumb_cands,
+            pairwise_votes=pw if isinstance(pw, Sequence) else None,
+        )
+        gates.append("thumbnail_rank_post")
+        out["thumbnail_ranking"] = ranking
+
+    out["gates"] = list(dict.fromkeys(gates))
+    return out

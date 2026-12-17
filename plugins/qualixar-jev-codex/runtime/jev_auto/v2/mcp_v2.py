@@ -76,10 +76,12 @@ def load_v2_catalog_and_overlays(
     *,
     catalog_path: Path | str | None = None,
     overlay_dir: Path | str | None = None,
+    quarantined_out: list[dict[str, str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load built-in recipe_catalog_v2.json plus validated user overlay packs.
 
-    User overlay packs NEVER shadow built-in recipe IDs.
+    User overlay packs NEVER shadow built-in recipe IDs. Malformed or unsafe
+    sibling overlay files are quarantined so healthy packs keep loading.
     """
     cpath = Path(catalog_path) if catalog_path is not None else default_catalog_v2_path()
     recipes: dict[str, dict[str, Any]] = {}
@@ -96,7 +98,12 @@ def load_v2_catalog_and_overlays(
             recipes[validated["id"]] = validated
 
     builtin_ids = frozenset(recipes.keys())
-    for overlay in load_overlay_packs(overlay_dir, reserved_ids=builtin_ids):
+    for overlay in load_overlay_packs(
+        overlay_dir,
+        reserved_ids=builtin_ids,
+        quarantine_invalid=True,
+        quarantined_out=quarantined_out,
+    ):
         recipes[overlay["id"]] = overlay
     return recipes
 
@@ -159,6 +166,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "input": {"type": ["string", "object", "array"]},
                     "facts": {"type": "object"},
                     "files": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "media_uri": {"type": "string", "minLength": 8, "maxLength": 4096},
                     "data_classification": dc,
                     "workspace_path": wp,
                     "untrusted_content": {"type": ["string", "object", "array"]},
@@ -270,6 +278,8 @@ def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         "receipt_sha256": raw.get("receipt_sha256"),
         "execution_authorized": False,
     }
+    if raw.get("gates"):
+        out["gates"] = list(raw["gates"])
     _forward_approval(raw, out)
     return out
 
@@ -563,6 +573,8 @@ def dispatch_v2(
             validated_files.append(str(resolved))
 
     data_class = clean.get("data_classification", default_class)
+    media_uri = clean.get("media_uri")
+    has_any_media = bool(validated_files) or bool(media_uri)
 
     def _media_missing() -> dict[str, Any]:
         return _compact_run_result({
@@ -574,7 +586,7 @@ def dispatch_v2(
         })
 
     prepared: dict[str, Any] | None = None
-    if not validated_files:
+    if not has_any_media:
         prepared = prepare_recipe_inputs(recipe, clean["input"], (), clean.get("facts"), eff_policy)
         if prepared["media_required_missing"]:
             return _media_missing()
@@ -585,7 +597,7 @@ def dispatch_v2(
         eff_policy,
         data_class,
         rough_tokens,
-        media_present=bool(validated_files),
+        media_present=has_any_media,
         base=base,
         laya_socket_path=laya_socket_path,
     )
@@ -595,7 +607,7 @@ def dispatch_v2(
         eff_policy,
         data_classification=data_class,
         provider=selected_provider,
-        media_present=bool(validated_files),
+        media_present=has_any_media,
     )
     run_approval_id = clean.get("approval_id")
     media_file_descriptors = []
@@ -605,11 +617,13 @@ def dispatch_v2(
         except OSError:
             fsize = 0
         media_file_descriptors.append({"path": fpath, "size_bytes": int(fsize)})
+    if media_uri:
+        media_file_descriptors.append({"path": str(media_uri), "size_bytes": 0})
 
     approved_egress = False
     if not egress["allowed"]:
         if egress.get("action") == "ask":
-            kind = "egress_ask" if validated_files else "provider_folder"
+            kind = "egress_ask" if has_any_media else "provider_folder"
             req_digest = compute_request_digest(
                 kind=kind,
                 recipe_id=recipe["id"],
@@ -617,13 +631,13 @@ def dispatch_v2(
                 provider=selected_provider,
                 media_files=media_file_descriptors,
                 workspace_path=str(workspace_path) if workspace_path else None,
-                extra={"media_present": bool(validated_files)},
+                extra={"media_present": has_any_media},
             )
             if run_approval_id is not None:
                 a_store.verify_and_consume(run_approval_id, req_digest)
                 approved_egress = True
             elif a_store.has_folder_provider_grant(
-                workspace_path, selected_provider, require_media=bool(validated_files)
+                workspace_path, selected_provider, require_media=has_any_media
             ):
                 approved_egress = True
             if not approved_egress:
@@ -634,7 +648,7 @@ def dispatch_v2(
                         "recipe_id": recipe["id"],
                         "provider": selected_provider,
                         "data_classification": data_class,
-                        "media_present": bool(validated_files),
+                        "media_present": has_any_media,
                         "media_files": media_file_descriptors,
                         "reason": egress["reason"],
                     },
@@ -657,7 +671,12 @@ def dispatch_v2(
 
     if prepared is None:
         prepared = prepare_recipe_inputs(
-            recipe, clean["input"], validated_files, clean.get("facts"), eff_policy
+            recipe,
+            clean["input"],
+            validated_files,
+            clean.get("facts"),
+            eff_policy,
+            media_uri=media_uri,
         )
         if prepared["media_required_missing"]:
             return _media_missing()
@@ -668,7 +687,7 @@ def dispatch_v2(
         if selected_provider not in providers_enabled:
             providers_enabled.append(selected_provider)
         runner_policy["cloud_providers_enabled"] = providers_enabled
-        if validated_files:
+        if has_any_media:
             runner_policy["media_egress"] = "allow_paid_cloud"
 
     res = run_v2_recipe(
@@ -690,6 +709,7 @@ def dispatch_v2(
         approval_store=a_store,
         console_base_url=console_base_url,
         laya_socket_path=laya_socket_path,
+        pre_gates=prepared.get("gates_run") or (),
     )
     return _compact_run_result(res)
 

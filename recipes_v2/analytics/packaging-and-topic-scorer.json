@@ -159,9 +159,10 @@
             "threshold": 0.35
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_packaging_strength",
-            "threshold": 2.5
+            "cut": 3,
+            "m_min": 0.75
           }
         ]
       },
@@ -203,9 +204,10 @@
                 "value": true
               },
               {
-                "op": "score_ge",
+                "op": "score_tail_ge",
                 "question": "q_packaging_strength",
-                "threshold": 3.5
+                "cut": 4,
+                "m_min": 0.75
               }
             ]
           },
@@ -230,9 +232,10 @@
             "threshold": 0.35
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_packaging_strength",
-            "threshold": 2.5
+            "cut": 3,
+            "m_min": 0.75
           }
         ]
       },

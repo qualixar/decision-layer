@@ -132,14 +132,16 @@
             "op": "all",
             "conditions": [
               {
-                "op": "score_ge",
+                "op": "score_tail_ge",
                 "question": "q_visual_quality_pos",
-                "threshold": 2.8
+                "cut": 3,
+                "m_min": 0.75
               },
               {
-                "op": "score_ge",
+                "op": "score_tail_ge",
                 "question": "q_visual_quality_neg",
-                "threshold": 2.8
+                "cut": 3,
+                "m_min": 0.75
               }
             ]
           },
@@ -399,14 +401,16 @@
             "threshold": 0.15
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_visual_pacing_score",
-            "threshold": 3.0
+            "cut": 3,
+            "m_min": 0.75
           },
           {
-            "op": "score_ge",
+            "op": "score_tail_ge",
             "question": "q_visual_quality_pos",
-            "threshold": 3.0
+            "cut": 3,
+            "m_min": 0.75
           },
           {
             "op": "score_le",

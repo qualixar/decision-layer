@@ -531,12 +531,15 @@ class DecisionConsole:
         cal = self._cal_ledger()
         cells = cal.list_cells() if hasattr(cal, "list_cells") else []
         try:
-            from jev_auto.v2.calibration import certify_cell
+            from jev_auto.v2.calibration import certify_cell, pooled_isotonic_with_shift
         except Exception:
             certify_cell = None
+            pooled_isotonic_with_shift = None
 
         cell_rows: list[str] = []
         bins: list[tuple[float, float, int]] = []
+        pooled_preview_html = ""
+        pooled_obs: dict[str, list[tuple[float, float]]] = {}
         for cell in cells:
             cid = cell["cell_id"]
             if certify_cell is not None:
@@ -547,6 +550,11 @@ class DecisionConsole:
                 eligible = ev["eligible"]
                 s_rate = ev["sentinel_failure_rate"]
                 bins.extend(ev.get("reliability_bins") or ())
+                recs = cal.get_cell_outcomes_with_receipts(cid)
+                if recs:
+                    pooled_obs[cell["recipe_id"]] = [
+                        (float(r["governing_prob"]), 1.0 if r["correct"] else 0.0) for r in recs
+                    ]
             else:
                 ev = cal.evaluate_certification(cid, promote=False)
                 n_tot, k_tot, lcb, eligible, s_rate = ev["n"], ev["k"], ev["clopper_pearson_lcb"], ev["eligible"], 0.0
@@ -568,6 +576,15 @@ class DecisionConsole:
                 "<button type='submit' name='op' value='suspend' class='danger'>Suspend</button>"
                 "</form></td></tr>"
             )
+        if pooled_isotonic_with_shift is not None and pooled_obs:
+            try:
+                fit = pooled_isotonic_with_shift(pooled_obs)
+                pooled_preview_html = (
+                    f"<p class='hint'>Pooled isotonic preview: {fit['m_questions']} group(s), "
+                    f"{len(fit['knots'])} monotone knots, lambda_shift={fit['lambda_shift']:.4f}.</p>"
+                )
+            except Exception:
+                pooled_preview_html = ""
 
         recent = cal.list_recent_receipts(limit=25) if hasattr(cal, "list_recent_receipts") else []
         label_rows = "".join(
@@ -591,8 +608,8 @@ class DecisionConsole:
             "<div class='card'><h2>Calibration Cells</h2>"
             "<table><thead><tr><th>Cell</th><th>Samples</th><th>Cert CP-LCB</th><th>Sentinel Fail</th><th>Status</th><th>Actions</th></tr></thead>"
             f"<tbody>{''.join(cell_rows) or '<tr><td colspan=6>No cells recorded yet.</td></tr>'}</tbody></table></div>"
-            "<div class='card'><h2>Reliability Diagram</h2>"
-            f"{_reliability_svg(bins)}</div>"
+            "<div class='card'><h2>Reliability Diagram &amp; Pooled Isotonic Preview</h2>"
+            f"{_reliability_svg(bins)}{pooled_preview_html}</div>"
             "<div class='card'><h2>Human Outcome Labeling (mints single-use HMAC attestation server-side)</h2>"
             "<table><thead><tr><th>Receipt</th><th>Recipe</th><th>Action</th><th>Label</th></tr></thead>"
             f"<tbody>{label_rows or '<tr><td colspan=4>No receipts available to label.</td></tr>'}</tbody></table></div>"
@@ -654,12 +671,18 @@ class DecisionConsole:
             )
         spent_usd = float(summary.get("spent_nano_usd", 0)) / 1e9
         cap_usd = float(summary.get("monthly_cap_nano_usd", int(DEFAULT_MONTHLY_CAP_USD * 1e9))) / 1e9
+        honesty = summary.get("honesty_telemetry") or {}
+        honesty_html = (
+            f"<p class='hint'>Reservation honesty (T_reserve / T_billed): "
+            f"median={_esc(honesty.get('median_ratio'))}, min={_esc(honesty.get('min_ratio'))}, "
+            f"below 1.05x={int(honesty.get('below_1_05_count', 0))}</p>"
+        )
         body = (
             "<div class='card'><h2>Spend Overview</h2>"
             f"<p>Month: <code>{_esc(summary['month'])}</code> · "
             f"Spent: <strong>${spent_usd:.6f}</strong> · "
             f"Open reservations: <strong>{int(summary.get('open_reservations', 0))}</strong> · "
-            f"Cap: <strong>${cap_usd:.2f}</strong></p>"
+            f"Cap: <strong>${cap_usd:.2f}</strong></p>{honesty_html}"
             "<form method='post' action='/v2/ledger'>"
             f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
             "<input type='hidden' name='op' value='sweep'>"

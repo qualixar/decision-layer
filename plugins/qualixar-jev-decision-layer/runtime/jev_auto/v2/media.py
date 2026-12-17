@@ -136,6 +136,136 @@ def build_static_video_part(
     return part
 
 
+_PDF_CONTENT_LAYERS = frozenset({"image", "text"})
+_PDF_RESOLUTIONS = frozenset({"low", "medium", "high"})
+
+
+def build_pdf_document_part(
+    *,
+    inline_b64: str | None = None,
+    file_uri: str | None = None,
+    mime_type: str = "application/pdf",
+    resolution: str = "low",
+    content_layers: Sequence[str] = ("image", "text"),
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> dict[str, Any]:
+    """Build a native GD2 PDF document part with `page_options.content_layers`."""
+    if bool(inline_b64) == bool(file_uri):
+        raise AutoError("MEDIA_SOURCE")
+    if resolution == "ultra_high":
+        raise AutoError("MEDIA_RESOLUTION_UNSUPPORTED")
+    if resolution not in _PDF_RESOLUTIONS:
+        raise AutoError("INVALID_MEDIA_RESOLUTION")
+    layers = [str(layer).strip().lower() for layer in content_layers if str(layer).strip()]
+    if not layers or any(layer not in _PDF_CONTENT_LAYERS for layer in layers):
+        raise AutoError("MEDIA_LAYER")
+    page_options: dict[str, Any] = {"content_layers": list(dict.fromkeys(layers))}
+    if page_start is not None:
+        if isinstance(page_start, bool) or not isinstance(page_start, int) or page_start < 1:
+            raise AutoError("MEDIA_PAGE_RANGE")
+        page_options["start_page"] = page_start
+    if page_end is not None:
+        if isinstance(page_end, bool) or not isinstance(page_end, int) or page_end < 1:
+            raise AutoError("MEDIA_PAGE_RANGE")
+        if page_start is not None and page_end < page_start:
+            raise AutoError("MEDIA_PAGE_RANGE")
+        page_options["end_page"] = page_end
+    part: dict[str, Any] = {
+        "type": "document",
+        "mime_type": mime_type,
+        "resolution": resolution,
+        "processing": {
+            "type": "static",
+            "page_options": page_options,
+        },
+    }
+    if inline_b64:
+        part["data"] = inline_b64
+    else:
+        part["uri"] = file_uri
+    return part
+
+
+def validate_media_uri(uri: str) -> dict[str, str]:
+    """Validate an external media URI (YouTube or signed HTTPS only; blocks SSRF/local/file)."""
+    from urllib.parse import urlparse
+    import ipaddress
+
+    if not isinstance(uri, str) or not uri.strip() or len(uri) > 4096 or "\x00" in uri:
+        raise AutoError("MEDIA_URI_INVALID")
+    parsed = urlparse(uri.strip())
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise AutoError("MEDIA_URI_UNSAFE")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise AutoError("MEDIA_URI_UNSAFE")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise AutoError("MEDIA_URI_UNSAFE")
+    except ValueError:
+        pass
+    is_youtube = host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+    return {
+        "uri": uri.strip(),
+        "kind": "youtube" if is_youtube else "https",
+        "host": host,
+    }
+
+
+def upload_file_to_gemini_files_api(
+    path: str | Path,
+    mime_type: str,
+    *,
+    api_key: str | None = None,
+    timeout_seconds: float = 60.0,
+    transport: Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]] | None = None,
+) -> dict[str, Any]:
+    """Upload a >100 MB media file to Gemini Files API and return `{file_uri, mime_type, size_bytes}`."""
+    import http.client
+    import json
+    import ssl
+    from .gd2 import GD2_HOST, resolve_gd2_api_key
+
+    p = Path(path).expanduser().resolve()
+    if p.is_symlink() or not p.is_file():
+        raise AutoError("MEDIA_FILE_NOT_FOUND")
+    data = p.read_bytes()
+    if not data:
+        raise AutoError("MEDIA_FILE_EMPTY")
+    key = api_key if isinstance(api_key, str) and api_key else resolve_gd2_api_key()
+    url = f"https://{GD2_HOST}/upload/v1beta/files"
+    headers = {
+        "x-goog-api-key": key,
+        "Content-Type": mime_type,
+        "X-Goog-Upload-Protocol": "raw",
+        "X-Goog-Upload-Header-Content-Length": str(len(data)),
+        "X-Goog-Upload-Header-Content-Type": mime_type,
+    }
+    if transport is not None:
+        status, raw = transport(url, headers, data, float(timeout_seconds))
+    else:
+        conn = http.client.HTTPSConnection(GD2_HOST, timeout=float(timeout_seconds), context=ssl.create_default_context())
+        try:
+            conn.request("POST", "/upload/v1beta/files", body=data, headers=headers)
+            resp = conn.getresponse()
+            status, raw = resp.status, resp.read(1_000_000)
+        finally:
+            conn.close()
+    if status not in (200, 201):
+        raise AutoError(f"GD2_FILES_UPLOAD_HTTP_{status}")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AutoError("GD2_FILES_UPLOAD_INVALID") from None
+    file_obj = doc.get("file") if isinstance(doc, dict) and isinstance(doc.get("file"), dict) else doc
+    uri = file_obj.get("uri") if isinstance(file_obj, dict) else None
+    if not isinstance(uri, str) or not uri.strip():
+        raise AutoError("GD2_FILES_UPLOAD_INVALID")
+    return {"file_uri": uri.strip(), "mime_type": mime_type, "size_bytes": len(data)}
+
+
 def check_video_token_budget(
     clips: Sequence[Mapping[str, Any]] | None = None,
     *,

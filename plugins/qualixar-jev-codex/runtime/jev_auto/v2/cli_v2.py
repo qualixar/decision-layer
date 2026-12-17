@@ -130,8 +130,13 @@ def run_doctor(
         else Path((pol or default_user_policy())["overlay_packs_dir"])
     )
     overlay_status: dict[str, Any]
+    quarantined_overlays: list[dict[str, str]] = []
     try:
-        combined = load_v2_catalog_and_overlays(catalog_path=cpath, overlay_dir=eff_overlay)
+        combined = load_v2_catalog_and_overlays(
+            catalog_path=cpath,
+            overlay_dir=eff_overlay,
+            quarantined_out=quarantined_overlays,
+        )
         overlay_ids = sorted(set(combined) - set(builtins))
         all_green = all(
             compile_frozen_pack(combined[rid], check_code="a1b2c3")["envelope"]["in_green_envelope"]
@@ -142,9 +147,10 @@ def run_doctor(
             "count": len(overlay_ids),
             "ids": overlay_ids,
             "all_in_green_envelope": all_green,
+            "quarantined": quarantined_overlays,
         }
     except AutoError as err:
-        overlay_status = {"ok": False, "error": str(err)}
+        overlay_status = {"ok": False, "error": str(err), "quarantined": quarantined_overlays}
 
     # 5. Shared warm Laya UDS socket (read-only: never creates socket dir during doctor)
     laya_alive = False
