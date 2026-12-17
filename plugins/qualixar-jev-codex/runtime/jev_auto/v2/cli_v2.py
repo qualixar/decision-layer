@@ -13,17 +13,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import secrets
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..common import AutoError, home_root
+from .approvals import ApprovalStore, resolve_approvals_db_path
 from .calibration import certify_cell
-from .canary import run_canary
+from .canary import (
+    canary_baseline_path,
+    capture_canary_baseline,
+    compute_canary_batch_shape_sha256,
+    load_canary_baseline,
+    load_canary_suite,
+    run_canary,
+)
 from .claim_gate import min_zero_error_n
 from .gd2 import inspect_gd2_key_source
 from .laya_worker import LayaUDSClient, default_socket_path
-from .ledger import SpendLedger
+from .ledger import SpendLedger, resolve_spend_db_path
 from .mcp_v2 import (
     MCP_PROFILES,
     default_catalog_v2_path,
@@ -32,17 +42,80 @@ from .mcp_v2 import (
     serve_v2,
 )
 from .receipt import CalibrationLedger, resolve_cal_db_path
-from .schema import compile_frozen_pack
+from .schema import compile_frozen_pack, compile_sweep_pack
+from .scorecard import build_reliability_scorecard
 from .skillsight import SkillSightIndex
+from .tools_path import resolved_qdecide_script
 from .user_policy import (
+    CLASSIFICATION_RANK,
     DATA_CLASSIFICATIONS,
     MEDIA_EGRESS_MODES,
     VALID_PROVIDERS,
     default_user_policy,
     load_user_policy,
+    resolve_effective_policy,
     save_user_policy,
     user_policy_path,
 )
+
+_AGENT_ENV_VARS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_MANAGED_BY_NPM",
+    "ANTIGRAVITY_AGENT",
+    "MODSTAGE_RUN_ID",
+    "GEMINI_CLI",
+)
+_MEDIA_EGRESS_RANK = {"deny": 0, "ask": 1, "allow_paid_cloud": 2}
+
+
+def _is_policy_escalation(old_pol: Mapping[str, Any], new_pol: Mapping[str, Any]) -> bool:
+    """Return True if `new_pol` widens egress, spend, providers, or lowers classification (F-004 A1)."""
+    if (not bool(old_pol.get("enabled"))) and bool(new_pol.get("enabled")):
+        return True
+    old_provs = set(old_pol.get("cloud_providers_enabled") or ())
+    new_provs = set(new_pol.get("cloud_providers_enabled") or ())
+    if new_provs - old_provs:
+        return True
+    if _MEDIA_EGRESS_RANK.get(str(new_pol.get("media_egress", "ask")), 1) > _MEDIA_EGRESS_RANK.get(
+        str(old_pol.get("media_egress", "ask")), 1
+    ):
+        return True
+    if float(new_pol.get("monthly_cap_usd", 0.0)) > float(old_pol.get("monthly_cap_usd", 0.0)):
+        return True
+    for bool_key in ("allow_files_api_upload", "allow_remote_media_uris", "allow_agent_classification_downgrade"):
+        if (not bool(old_pol.get(bool_key))) and bool(new_pol.get(bool_key)):
+            return True
+    old_cls = CLASSIFICATION_RANK.get(str(old_pol.get("default_data_classification", "restricted")), 2)
+    new_cls = CLASSIFICATION_RANK.get(str(new_pol.get("default_data_classification", "restricted")), 2)
+    if new_cls < old_cls:
+        return True
+    old_deny = set(old_pol.get("deny_paths") or ())
+    new_deny = set(new_pol.get("deny_paths") or ())
+    if old_deny - new_deny:
+        return True
+    return False
+
+
+def _require_human_tty_confirmation() -> None:
+    """Speed bump for CLI policy escalations (F-004 A1); not a security boundary against a shell-capable agent."""
+    if any(bool(os.environ.get(v)) for v in _AGENT_ENV_VARS):
+        raise AutoError("POLICY_ESCALATION_REQUIRES_HUMAN")
+    try:
+        tty_ok = sys.stdin.isatty() and sys.stdout.isatty()
+    except (AttributeError, ValueError, OSError):
+        tty_ok = False
+    if not tty_ok:
+        raise AutoError("POLICY_ESCALATION_REQUIRES_HUMAN")
+    code = secrets.token_hex(3).upper()
+    print(f"Policy escalation requires interactive confirmation. Type {code} to confirm:", file=sys.stderr, flush=True)
+    try:
+        entered = input().strip().upper()
+    except EOFError:
+        entered = ""
+    if entered != code:
+        raise AutoError("POLICY_ESCALATION_REQUIRES_HUMAN")
 
 
 def _scan_legacy_grants(base: Path) -> list[dict[str, Any]]:
@@ -198,9 +271,12 @@ def run_selftest(*, catalog_path: Path | None = None) -> dict[str, Any]:
     recipes = load_v2_catalog_and_overlays(catalog_path=cpath, overlay_dir=cpath.parent / "__none__")
     compiled_count = 0
     for rid, rec in sorted(recipes.items()):
-        compiled = compile_frozen_pack(rec, check_code="a1b2c3")
-        if not compiled["envelope"]["in_green_envelope"]:
-            raise AutoError(f"SELFTEST_ENVELOPE_FAILED:{rid}")
+        if rec.get("mode") == "sweep":
+            compile_sweep_pack(rec, check_code="a1b2c3")
+        else:
+            compiled = compile_frozen_pack(rec, check_code="a1b2c3")
+            if not compiled["envelope"]["in_green_envelope"]:
+                raise AutoError(f"SELFTEST_ENVELOPE_FAILED:{rid}")
         compiled_count += 1
 
     expected_cp = {
@@ -266,7 +342,13 @@ def _build_parser() -> argparse.ArgumentParser:
     pol_sub = pol.add_subparsers(dest="policy_cmd", required=True)
     pol_show = pol_sub.add_parser("show", help="Show current user_policy.json.")
     pol_show.add_argument("--base", type=Path, default=None)
-    pol_init = pol_sub.add_parser("set", help="Write validated user_policy.json (0600).")
+    pol_init = pol_sub.add_parser(
+        "set",
+        help=(
+            "Write validated user_policy.json (0600). Escalations require an interactive TTY "
+            "confirmation code (speed bump only; use Decision Console for human-only control)."
+        ),
+    )
     pol_init.add_argument("--base", type=Path, default=None)
     pol_init.add_argument("--enable", action="store_true")
     pol_init.add_argument("--disable", action="store_true")
@@ -275,6 +357,23 @@ def _build_parser() -> argparse.ArgumentParser:
     pol_init.add_argument("--provider", action="append", choices=VALID_PROVIDERS, default=None)
     pol_init.add_argument("--monthly-cap", type=float, default=None)
     pol_init.add_argument("--overlay-dir", type=str, default=None)
+
+    gr_p = sub.add_parser("grants", help="List or revoke standing folder/provider grants (F-006).")
+    gr_sub = gr_p.add_subparsers(dest="grants_cmd", required=True)
+    gr_list = gr_sub.add_parser("list", help="List standing folder/provider grants.")
+    gr_list.add_argument("--include-expired", action="store_true")
+    gr_list.add_argument("--base", type=Path, default=None)
+    gr_rev = gr_sub.add_parser("revoke", help="Revoke a standing folder/provider grant (de-escalation).")
+    gr_rev.add_argument("--folder", required=True, type=str)
+    gr_rev.add_argument("--provider", required=True, type=str)
+    gr_rev.add_argument("--base", type=Path, default=None)
+
+    inst_cli = sub.add_parser("install-cli", help="Install a 3-line exec wrapper for `qdecide` into --bin-dir (F-011).")
+    inst_cli.add_argument("--bin-dir", type=Path, default=Path.home() / ".local" / "bin")
+
+    sc_p = sub.add_parser("scorecard", help="Emit local Reliability Scorecard metrics (STRAT-08).")
+    sc_p.add_argument("--json", action="store_true", default=True)
+    sc_p.add_argument("--base", type=Path, default=None)
 
     run_p = sub.add_parser("run", help="Evaluate one built-in or overlay v2 decision recipe.")
     run_p.add_argument("--recipe", required=True, type=str)
@@ -318,6 +417,12 @@ def _build_parser() -> argparse.ArgumentParser:
     can_minst.add_argument("--qdecide-path", type=Path, default=None)
     can_minst.add_argument("--launch-agents-dir", type=Path, default=None)
     can_minst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
+    can_base = can_sub.add_parser("baseline", help="Show or capture empirical live GD2 canary baselines (F-002).")
+    can_base.add_argument("--capture", action="store_true", help="Run k live metered GD2 calls to capture baseline.")
+    can_base.add_argument("--show", action="store_true", help="Show current captured baseline.")
+    can_base.add_argument("--k-runs", type=int, default=3)
+    can_base.add_argument("--suite", type=Path, default=None)
+    can_base.add_argument("--base", type=Path, default=None)
 
     laya_p = sub.add_parser("laya", help="Manage the shared warm local Laya-MLX UDS worker.")
     laya_sub = laya_p.add_subparsers(dest="laya_cmd", required=True)
@@ -377,7 +482,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rec = combined.get(ns.recipe)
                 if rec is None:
                     raise AutoError("RECIPE_NOT_FOUND")
-                compiled = compile_frozen_pack(rec, check_code="a1b2c3")
+                compiled = (
+                    compile_sweep_pack(rec, check_code="a1b2c3")
+                    if rec.get("mode") == "sweep"
+                    else compile_frozen_pack(rec, check_code="a1b2c3")
+                )
                 out = {
                     "id": rec["id"],
                     "version": rec["version"],
@@ -427,15 +536,63 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ns.cmd == "status":
             root = Path(ns.base) if ns.base is not None else home_root()
             pol = load_user_policy(root)
-            spend = SpendLedger.from_policy(root, pol)
-            cal = CalibrationLedger(resolve_cal_db_path(root))
+            spend_path = resolve_spend_db_path(root)
+            cal_path = resolve_cal_db_path(root)
+            if spend_path.is_file():
+                spend_out = SpendLedger.from_policy(root, pol).summary()
+            else:
+                spend_out = {
+                    "present": False,
+                    "spent_nano_usd": 0,
+                    "open_reservations": 0,
+                    "latched": False,
+                }
+            if cal_path.is_file():
+                chain_out = CalibrationLedger(cal_path).verify_chain()
+            else:
+                chain_out = {"valid": True, "count": 0, "present": False}
             out = {
                 "user_policy_enabled": bool(pol and pol.get("enabled")),
                 "gd2_key_source": inspect_gd2_key_source(),
-                "spend": spend.summary(),
-                "receipt_chain": cal.verify_chain(),
+                "spend": spend_out,
+                "receipt_chain": chain_out,
             }
             print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        if ns.cmd == "scorecard":
+            root = Path(ns.base) if ns.base is not None else home_root()
+            print(json.dumps(build_reliability_scorecard(root), indent=2, sort_keys=True))
+            return 0
+
+        if ns.cmd == "grants":
+            root = Path(ns.base) if ns.base is not None else home_root()
+            dbp = resolve_approvals_db_path(root)
+            if ns.grants_cmd == "list":
+                grants = ApprovalStore(dbp).list_folder_grants(include_expired=bool(ns.include_expired)) if dbp.is_file() else []
+                print(json.dumps({"ok": True, "count": len(grants), "grants": grants}, indent=2, sort_keys=True))
+                return 0
+            if ns.grants_cmd == "revoke":
+                revoked = ApprovalStore(dbp).revoke_folder_grant(ns.folder, ns.provider) if dbp.is_file() else False
+                print(json.dumps({"ok": True, "revoked": revoked, "folder": ns.folder, "provider": ns.provider}, indent=2, sort_keys=True))
+                return 0
+
+        if ns.cmd == "install-cli":
+            bin_dir = Path(ns.bin_dir).expanduser().resolve()
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            target_script = resolved_qdecide_script()
+            if not target_script.is_file():
+                raise AutoError("PLUGIN_FILE_MISSING")
+            wrapper = bin_dir / "qdecide"
+            content = (
+                "#!/bin/sh\n"
+                "# Installed wrapper for Qualixar Decision Layer qdecide CLI\n"
+                f'exec "{target_script}" "$@"\n'
+            )
+            wrapper.write_text(content, encoding="utf-8")
+            if os.name != "nt":
+                wrapper.chmod(0o755)
+            print(json.dumps({"ok": True, "installed": str(wrapper), "target": str(target_script)}, indent=2, sort_keys=True))
             return 0
 
         if ns.cmd == "policy":
@@ -444,7 +601,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pol = load_user_policy(root)
                 print(json.dumps({"present": pol is not None, "policy": pol or default_user_policy()}, indent=2, sort_keys=True))
                 return 0
-            cur = load_user_policy(root) or default_user_policy()
+            old_pol = load_user_policy(root) or default_user_policy()
+            cur = dict(old_pol)
             if ns.enable and ns.disable:
                 raise AutoError("USER_POLICY_INVALID")
             if ns.enable:
@@ -461,6 +619,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cur["monthly_cap_usd"] = float(ns.monthly_cap)
             if ns.overlay_dir is not None:
                 cur["overlay_packs_dir"] = ns.overlay_dir
+            if _is_policy_escalation(old_pol, cur):
+                _require_human_tty_confirmation()
             save_user_policy(cur, root)
             print(json.dumps({"saved": True, "policy": cur}, indent=2, sort_keys=True))
             return 0
@@ -536,11 +696,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "canary":
+            if ns.canary_cmd == "baseline":
+                root = Path(ns.base) if ns.base is not None else home_root()
+                if ns.capture:
+                    eff = resolve_effective_policy(None, base=root)["policy"]
+                    spend = SpendLedger.from_policy(root, eff)
+                    cap = capture_canary_baseline(
+                        k_runs=int(ns.k_runs),
+                        suite_path=ns.suite,
+                        base=root,
+                        spend_ledger=spend,
+                    )
+                    print(json.dumps({"ok": True, "captured": cap}, indent=2, sort_keys=True))
+                    return 0
+                cur_b = load_canary_baseline(root)
+                suite = load_canary_suite(ns.suite)
+                expected_shape = compute_canary_batch_shape_sha256(suite["cases"])
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "path": str(canary_baseline_path(root)),
+                            "expected_batch_shape_sha256": expected_shape,
+                            "present": cur_b is not None,
+                            "baseline": cur_b,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 0
             if ns.canary_cmd == "install-agent":
                 from .canary import install_launch_agent, render_weekly_canary_launchd_plist
-                import shutil as _shutil
 
-                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                exe = Path(ns.qdecide_path).expanduser().resolve() if ns.qdecide_path else resolved_qdecide_script()
+                if not exe.is_file():
+                    raise AutoError("PLUGIN_FILE_MISSING")
                 plist = render_weekly_canary_launchd_plist(exe)
                 dst = install_launch_agent(
                     plist,
@@ -552,9 +743,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if ns.canary_cmd == "install-media-agent":
                 from .canary import install_launch_agent, render_weekly_media_smoke_launchd_plist
-                import shutil as _shutil
 
-                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                exe = Path(ns.qdecide_path).expanduser().resolve() if ns.qdecide_path else resolved_qdecide_script()
+                if not exe.is_file():
+                    raise AutoError("PLUGIN_FILE_MISSING")
                 plist = render_weekly_media_smoke_launchd_plist(exe)
                 dst = install_launch_agent(
                     plist,
@@ -604,14 +796,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(rep, indent=2, sort_keys=True))
                 return 0 if not rep.get("drifted") else 1
             root = Path(ns.base) if ns.base is not None else home_root()
+            try:
+                eff = resolve_effective_policy(None, base=root)["policy"]
+            except AutoError as err:
+                if str(err) == "WORKSPACE_NOT_ENROLLED":
+                    print(json.dumps({"ok": True, "skipped": "POLICY_DISABLED"}, indent=2, sort_keys=True))
+                    return 0
+                raise
             cal = CalibrationLedger(resolve_cal_db_path(root))
-            pol = load_user_policy(root)
-            spend = SpendLedger.from_policy(root, pol)
+            spend = SpendLedger.from_policy(root, eff)
             rep = run_canary(
                 suite_path=ns.suite,
                 calibration_ledger=cal,
                 spend_ledger=spend,
-                policy_override=pol,
+                policy_override=None,
                 base=root,
                 cell_id=ns.cell,
                 stub_delta=None,
@@ -623,9 +821,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if ns.cmd == "laya":
             if ns.laya_cmd == "install-agent":
                 from .canary import install_launch_agent, render_laya_launchd_plist
-                import shutil as _shutil
 
-                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                exe = Path(ns.qdecide_path).expanduser().resolve() if ns.qdecide_path else resolved_qdecide_script()
                 plist = render_laya_launchd_plist(exe)
                 dst = install_launch_agent(
                     plist,

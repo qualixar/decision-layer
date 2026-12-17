@@ -318,6 +318,7 @@ class UserPolicyTests(unittest.TestCase):
         # Local laya-mlx is allowed across all valid classifications, even when media_egress="deny"
         strict_deny = {
             **default_user_policy(),
+            "enabled": True,
             "media_egress": "deny",
             "cloud_providers_enabled": ["gemini-decision-2"],
         }
@@ -345,6 +346,7 @@ class UserPolicyTests(unittest.TestCase):
         # Mode = ask
         ask_pol = {
             **default_user_policy(),
+            "enabled": True,
             "media_egress": "ask",
             "cloud_providers_enabled": ["gemini-decision-2"],
         }
@@ -364,6 +366,7 @@ class UserPolicyTests(unittest.TestCase):
         # Mode = allow_paid_cloud: enabled vs non-enabled provider
         partial_cloud = {
             **default_user_policy(),
+            "enabled": True,
             "media_egress": "allow_paid_cloud",
             "cloud_providers_enabled": ["gemini-decision-2"],
         }
@@ -388,6 +391,7 @@ class UserPolicyTests(unittest.TestCase):
         self.assertEqual(V2_SUPPORTED_PROVIDERS, ("gemini-decision-2", "laya-mlx"))
         ask_gd2 = {
             **default_user_policy(),
+            "enabled": True,
             "media_egress": "ask",
             "cloud_providers_enabled": ["gemini-decision-2"],
         }
@@ -452,7 +456,7 @@ class UserPolicyTests(unittest.TestCase):
         self.assertEqual(adapted["media_egress"], "deny")
         self.assertEqual(adapted["monthly_cap_usd"], 3.0)
         self.assertEqual(adapted["soft_cap_ratio"], 0.80)
-        self.assertEqual(adapted["default_data_classification"], "restricted")
+        self.assertEqual(adapted["default_data_classification"], "internal-minimized")
         expected = {
             "allowed": False,
             "action": "ask",

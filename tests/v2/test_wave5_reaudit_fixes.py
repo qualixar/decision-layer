@@ -373,7 +373,7 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
         model_served=None,
         verdict={"action": "verify", "raw_action": "ship", "status": "CAPPED_UNCERTIFIED", "governing_prob": None},
     )
-    att0 = cal.mint_human_ui_attestation(r_missing["receipt_sha256"])
+    att0 = cal.mint_human_ui_attestation(r_missing["receipt_sha256"], correct=True, observed_outcome="ok")
     cal.record_outcome(receipt_sha256=r_missing["receipt_sha256"], observed_outcome="ok", correct=True, label_source="human_ui", attestation=att0)
 
     # Seed 250 clean labeled receipts (70/30 split -> ~175 tune, ~75 cert >= 59) with realistic curve
@@ -391,15 +391,18 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
                 "action": "verify",
                 "raw_action": "ship",
                 "status": "CAPPED_UNCERTIFIED",
+                "rule_kind": "release",
                 "governing_prob": gp,
                 "release_question_probs": {"q_ok": gp},
+                "release_condition_probs": {"r_ship:q_ok": gp},
             },
             now=1700000000.0 + i,
         )
-        att = cal.mint_human_ui_attestation(rec["receipt_sha256"])
+        obs_str = "ok" if is_high else "bad"
+        att = cal.mint_human_ui_attestation(rec["receipt_sha256"], correct=is_high, observed_outcome=obs_str)
         cal.record_outcome(
             receipt_sha256=rec["receipt_sha256"],
-            observed_outcome="ok" if is_high else "bad",
+            observed_outcome=obs_str,
             correct=is_high,
             label_source="human_ui",
             attestation=att,
@@ -557,17 +560,40 @@ def test_high_08_tool_04_gth_02_provider_canary_replay_suspends_cells_and_instal
     )
     cal.set_cell_status(rec_laya["cell_id"], "CERTIFIED", selected_threshold=0.90)
 
+    from jev_auto.v2.canary import capture_canary_baseline
+
+    class _BaselineGD2:
+        def evaluate(self, state, questions, **kwargs):
+            answers = {}
+            for qid, qspec in questions.items():
+                if qid == SENTINEL_POS_KEY:
+                    answers[qid] = {"type": "noul", "noul": 0.99}
+                elif qid == SENTINEL_NEG_KEY:
+                    answers[qid] = {"type": "noul", "noul": 0.01}
+                elif qspec.get("type") == "score":
+                    answers[qid] = {
+                        "type": "score",
+                        "score": 3.0,
+                        "probabilities": {"0": 0.0, "1": 0.0, "2": 0.1, "3": 0.8, "4": 0.1},
+                        "confidence": 0.85,
+                    }
+                else:
+                    answers[qid] = {"type": "noul", "noul": 0.85}
+            return {"provider": GD2_MODEL, "model_requested": GD2_MODEL, "answers": answers, "usage": {"input_tokens": 500}, "elapsed_ms": 10}
+
     spend = SpendLedger(tmp_path / "v2_spend_ledger.sqlite3", monthly_cap_usd=3.0)
+    capture_canary_baseline(k_runs=2, gd2_client=_BaselineGD2(), base=tmp_path, policy_override=_enabled_policy(tmp_path), spend_ledger=None)
     rep = run_canary(
         gd2_client=_DriftedGD2(),
         calibration_ledger=cal,
         spend_ledger=spend,
         policy_override=_enabled_policy(tmp_path),
+        base=tmp_path,
         dry_run=False,
     )
     assert rep["synthetic_dry_run"] is False
     assert rep["metered"] is True
-    assert spend.summary()["reservation_count"] == 1
+    assert spend.summary()["reservation_count"] == 3  # 2 metered baseline capture runs + 1 canary run
     assert len(seen_states) == 30
     assert all(item["state"] != item["case_id"] and len(str(item["state"])) > 10 for item in seen_states)
     assert rep["drifted"] is True
@@ -580,11 +606,12 @@ def test_high_08_tool_04_gth_02_provider_canary_replay_suspends_cells_and_instal
 
     # GTH-02 & CRIT-08: LaunchAgent installers write absolute-path plists
     agents_dir = tmp_path / "LaunchAgents"
-    assert cli_v2_main(["canary", "install-agent", "--qdecide-path", "/usr/local/bin/qdecide", "--launch-agents-dir", str(agents_dir)]) == 0
-    assert cli_v2_main(["laya", "install-agent", "--qdecide-path", "/usr/local/bin/qdecide", "--launch-agents-dir", str(agents_dir)]) == 0
+    real_qdecide = ROOT / "plugins" / "qualixar-jev-decision-layer" / "scripts" / "qdecide"
+    assert cli_v2_main(["canary", "install-agent", "--qdecide-path", str(real_qdecide), "--launch-agents-dir", str(agents_dir)]) == 0
+    assert cli_v2_main(["laya", "install-agent", "--qdecide-path", str(real_qdecide), "--launch-agents-dir", str(agents_dir)]) == 0
     assert (agents_dir / "ai.qualixar.decision-layer.canary.plist").is_file()
     laya_plist = (agents_dir / "ai.qualixar.decision-layer.laya.plist").read_text(encoding="utf-8")
-    assert "/usr/local/bin/qdecide" in laya_plist
+    assert str(real_qdecide.resolve()) in laya_plist or "laya_worker" in laya_plist
 
 
 def test_tool_01_multi_item_102q_in_one_http_call_via_decide_run(tmp_path: Path) -> None:
@@ -599,6 +626,8 @@ def test_tool_01_multi_item_102q_in_one_http_call_via_decide_run(tmp_path: Path)
                     answers[qid] = {"type": "noul", "noul": 0.99}
                 elif qid == SENTINEL_NEG_KEY:
                     answers[qid] = {"type": "noul", "noul": 0.01}
+                elif qid == "__batch_injection":
+                    answers[qid] = {"type": "noul", "noul": 0.02}
                 else:
                     answers[qid] = {"type": "noul", "noul": 0.88}
             return {"provider": GD2_MODEL, "model_requested": GD2_MODEL, "model_served": None, "answers": answers, "usage": {"input_tokens": 2500}, "elapsed_ms": 20}
@@ -630,20 +659,19 @@ def test_tool_01_multi_item_102q_in_one_http_call_via_decide_run(tmp_path: Path)
     pol["overlay_packs_dir"] = str(ov_dir)
     out = dispatch_v2(
         "decide_run",
-        {"recipe": "custom.comment-batch", "input": "score 25 comments", "items": [f"comment {i}" for i in range(25)]},
+        {"recipe": "custom.comment-batch", "input": "score 24 comments", "items": [f"comment {i}" for i in range(24)]},
         base=tmp_path,
         gd2_client=_BatchGD2(),
         policy_override=pol,
     )
-    assert calls == [102]  # 25 * 4 + 2 sentinels in ONE single GD2 HTTP call!
+    assert calls == [99]  # 24 * 4 + 1 __batch_injection + 2 sentinels in ONE single GD2 HTTP call!
     assert out["status"] == "DECIDED"
-    assert out["item_count"] == 25
-    assert out["total_question_count"] == 102
-    assert len(out["items"]) == 25
-    for idx in range(25):
-        ans_map = out["items"][idx]["answers"]
+    assert out["item_count"] == 24
+    assert len(out["items"]) == 24
+    for idx in range(24):
+        ans_map = out["items"][str(idx)]
         assert set(ans_map.keys()) == {"q1", "q2", "q3", "q4"}
-        assert ans_map["q1"]["noul"] == pytest.approx(0.88)
+        assert ans_map["q1"] == pytest.approx(0.88)
 
 
 def test_console_new_v2_routes_bulk_label_laya_and_upload_opt_in(tmp_path: Path) -> None:

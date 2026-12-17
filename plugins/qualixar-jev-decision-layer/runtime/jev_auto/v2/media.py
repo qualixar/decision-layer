@@ -137,6 +137,13 @@ def build_static_video_part(
 
 
 _PDF_CONTENT_LAYERS = frozenset({"image", "text"})
+_PDF_CONTENT_LAYERS = frozenset({"page_image", "page_text"})
+_PDF_LEGACY_LAYER_MAP = {
+    "image": "page_image",
+    "text": "page_text",
+    "page_image": "page_image",
+    "page_text": "page_text",
+}
 _PDF_RESOLUTIONS = frozenset({"low", "medium", "high"})
 
 
@@ -146,21 +153,38 @@ def build_pdf_document_part(
     file_uri: str | None = None,
     mime_type: str = "application/pdf",
     resolution: str = "low",
-    content_layers: Sequence[str] = ("image", "text"),
+    content_layers: Sequence[str] | None = None,
     page_start: int | None = None,
     page_end: int | None = None,
 ) -> dict[str, Any]:
-    """Build a native GD2 PDF document part with `page_options.content_layers`."""
+    """Build a native GD2 PDF document part (F-021).
+
+    Omits `processing` by default (matching the live-verified wire shape) unless
+    `content_layers` or an explicit `page_start`/`page_end` range is requested.
+    Normalizes legacy `image`/`text` layer names to `page_image`/`page_text`.
+    """
     if bool(inline_b64) == bool(file_uri):
         raise AutoError("MEDIA_SOURCE")
     if resolution == "ultra_high":
         raise AutoError("MEDIA_RESOLUTION_UNSUPPORTED")
     if resolution not in _PDF_RESOLUTIONS:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
-    layers = [str(layer).strip().lower() for layer in content_layers if str(layer).strip()]
-    if not layers or any(layer not in _PDF_CONTENT_LAYERS for layer in layers):
-        raise AutoError("MEDIA_LAYER")
-    page_options: dict[str, Any] = {"content_layers": list(dict.fromkeys(layers))}
+
+    page_options: dict[str, Any] = {}
+    if content_layers is not None:
+        mapped: list[str] = []
+        for raw_layer in content_layers:
+            tok = str(raw_layer).strip().lower()
+            if not tok:
+                continue
+            norm = _PDF_LEGACY_LAYER_MAP.get(tok)
+            if norm not in _PDF_CONTENT_LAYERS:
+                raise AutoError("MEDIA_LAYER")
+            mapped.append(norm)
+        if not mapped:
+            raise AutoError("MEDIA_LAYER")
+        page_options["content_layers"] = list(dict.fromkeys(mapped))
+
     if page_start is not None:
         if isinstance(page_start, bool) or not isinstance(page_start, int) or page_start < 1:
             raise AutoError("MEDIA_PAGE_RANGE")
@@ -171,15 +195,17 @@ def build_pdf_document_part(
         if page_start is not None and page_end < page_start:
             raise AutoError("MEDIA_PAGE_RANGE")
         page_options["end_page"] = page_end
+
     part: dict[str, Any] = {
         "type": "document",
         "mime_type": mime_type,
         "resolution": resolution,
-        "processing": {
+    }
+    if page_options:
+        part["processing"] = {
             "type": "static",
             "page_options": page_options,
-        },
-    }
+        }
     if inline_b64:
         part["data"] = inline_b64
     else:
@@ -231,56 +257,182 @@ def validate_media_uri(uri: str) -> dict[str, str]:
     }
 
 
+_FILES_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB streaming chunks (F-022)
+
+
 def upload_file_to_gemini_files_api(
     path: str | Path,
     mime_type: str,
     *,
     api_key: str | None = None,
     timeout_seconds: float = 60.0,
-    transport: Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]] | None = None,
+    poll_timeout_seconds: float = 180.0,
+    poll_interval_seconds: float = 1.0,
+    transport: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Upload a >100 MB media file to Gemini Files API and return `{file_uri, mime_type, size_bytes}`."""
+    """Stream a >100 MB media file via resumable Files API upload and wait until ACTIVE (F-022)."""
     import http.client
     import json
     import ssl
+    import time
+    from urllib.parse import urlparse
     from .gd2 import GD2_HOST, resolve_gd2_api_key
 
     p = Path(path).expanduser().resolve()
     if p.is_symlink() or not p.is_file():
         raise AutoError("MEDIA_FILE_NOT_FOUND")
-    data = p.read_bytes()
-    if not data:
+    total_size = p.stat().st_size
+    if total_size <= 0:
         raise AutoError("MEDIA_FILE_EMPTY")
     key = api_key if isinstance(api_key, str) and api_key else resolve_gd2_api_key()
-    url = f"https://{GD2_HOST}/upload/v1beta/files"
-    headers = {
+    start_url = f"https://{GD2_HOST}/upload/v1beta/files"
+    meta_body = json.dumps({"file": {"display_name": p.name}}).encode("utf-8")
+    start_headers = {
         "x-goog-api-key": key,
-        "Content-Type": mime_type,
-        "X-Goog-Upload-Protocol": "raw",
-        "X-Goog-Upload-Header-Content-Length": str(len(data)),
+        "Content-Type": "application/json",
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": str(total_size),
         "X-Goog-Upload-Header-Content-Type": mime_type,
     }
-    if transport is not None:
-        status, raw = transport(url, headers, data, float(timeout_seconds))
-    else:
-        conn = http.client.HTTPSConnection(GD2_HOST, timeout=float(timeout_seconds), context=ssl.create_default_context())
+
+    def _call(method: str, url: str, headers: dict[str, str], body: bytes) -> tuple[int, dict[str, str], bytes]:
+        if transport is not None:
+            res = transport(url, {**headers, "_method": method}, body, float(timeout_seconds))
+            if isinstance(res, tuple) and len(res) == 3:
+                st, hdrs, raw_b = res
+                return int(st), {str(k).lower(): str(v) for k, v in dict(hdrs).items()}, bytes(raw_b)
+            st, raw_b = res
+            return int(st), {}, bytes(raw_b)
+        parsed = urlparse(url)
+        host = parsed.netloc or GD2_HOST
+        req_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        conn = http.client.HTTPSConnection(host, timeout=float(timeout_seconds), context=ssl.create_default_context())
         try:
-            conn.request("POST", "/upload/v1beta/files", body=data, headers=headers)
+            conn.request(method, req_path, body=body, headers=headers)
             resp = conn.getresponse()
-            status, raw = resp.status, resp.read(1_000_000)
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            raw_b = resp.read(1_000_000)
+            return resp.status, hdrs, raw_b
         finally:
             conn.close()
-    if status not in (200, 201):
-        raise AutoError(f"GD2_FILES_UPLOAD_HTTP_{status}")
+
+    st0, h0, raw0 = _call("POST", start_url, start_headers, meta_body)
+    if st0 not in (200, 201):
+        raise AutoError(f"GD2_FILES_UPLOAD_HTTP_{st0}")
+    upload_url = h0.get("x-goog-upload-url")
+    raw_final: bytes
+    if upload_url:
+        offset = 0
+        raw_final = b""
+        with p.open("rb") as fh:
+            while offset < total_size:
+                chunk = fh.read(_FILES_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                is_last = (offset + len(chunk)) >= total_size
+                cmd = "upload, finalize" if is_last else "upload"
+                chunk_headers = {
+                    "Content-Length": str(len(chunk)),
+                    "X-Goog-Upload-Offset": str(offset),
+                    "X-Goog-Upload-Command": cmd,
+                }
+                st_c, _hc, raw_c = _call("POST", upload_url, chunk_headers, chunk)
+                if st_c not in (200, 201):
+                    raise AutoError(f"GD2_FILES_UPLOAD_HTTP_{st_c}")
+                offset += len(chunk)
+                if is_last:
+                    raw_final = raw_c
+    else:
+        # Fallback for stub transports that return the file JSON directly on start
+        raw_final = raw0
+
     try:
-        doc = json.loads(raw.decode("utf-8"))
+        doc = json.loads(raw_final.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise AutoError("GD2_FILES_UPLOAD_INVALID") from None
     file_obj = doc.get("file") if isinstance(doc, dict) and isinstance(doc.get("file"), dict) else doc
     uri = file_obj.get("uri") if isinstance(file_obj, dict) else None
+    file_name = file_obj.get("name") if isinstance(file_obj, dict) else None
+    state = str(file_obj.get("state") or "ACTIVE").upper() if isinstance(file_obj, dict) else "ACTIVE"
     if not isinstance(uri, str) or not uri.strip():
         raise AutoError("GD2_FILES_UPLOAD_INVALID")
-    return {"file_uri": uri.strip(), "mime_type": mime_type, "size_bytes": len(data)}
+
+    # Poll until ACTIVE if the server reports PROCESSING
+    if state != "ACTIVE" and isinstance(file_name, str) and file_name.strip():
+        deadline = time.monotonic() + float(poll_timeout_seconds)
+        delay = max(0.01, float(poll_interval_seconds))
+        norm_name = file_name.strip().lstrip("/")
+        if not norm_name.startswith("files/"):
+            norm_name = f"files/{norm_name}"
+        poll_url = f"https://{GD2_HOST}/v1beta/{norm_name}"
+        while state != "ACTIVE":
+            if state == "FAILED":
+                raise AutoError("GD2_FILES_PROCESSING_FAILED")
+            if time.monotonic() >= deadline:
+                raise AutoError("GD2_FILES_PROCESSING_TIMEOUT")
+            time.sleep(min(delay, 5.0))
+            delay = min(5.0, delay * 1.5)
+            st_p, _hp, raw_p = _call("GET", poll_url, {"x-goog-api-key": key}, b"")
+            if st_p != 200:
+                raise AutoError(f"GD2_FILES_POLL_HTTP_{st_p}")
+            try:
+                pdoc = json.loads(raw_p.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise AutoError("GD2_FILES_UPLOAD_INVALID") from None
+            pfile = pdoc.get("file") if isinstance(pdoc, dict) and isinstance(pdoc.get("file"), dict) else pdoc
+            state = str(pfile.get("state") or "").upper() if isinstance(pfile, dict) else ""
+            if isinstance(pfile, dict) and isinstance(pfile.get("uri"), str) and pfile["uri"].strip():
+                uri = pfile["uri"].strip()
+        if state == "FAILED":
+            raise AutoError("GD2_FILES_PROCESSING_FAILED")
+    elif state == "FAILED":
+        raise AutoError("GD2_FILES_PROCESSING_FAILED")
+
+    return {
+        "file_uri": uri.strip(),
+        "file_name": str(file_name).strip() if isinstance(file_name, str) and file_name.strip() else None,
+        "mime_type": mime_type,
+        "size_bytes": total_size,
+        "state": state,
+    }
+
+
+def delete_file_from_gemini_files_api(
+    file_name: str,
+    *,
+    api_key: str | None = None,
+    timeout_seconds: float = 15.0,
+    transport: Callable[..., Any] | None = None,
+) -> bool:
+    """Best-effort DELETE /v1beta/{file.name} after decision completes (F-022)."""
+    import http.client
+    import ssl
+    from .gd2 import GD2_HOST, resolve_gd2_api_key
+
+    if not isinstance(file_name, str) or not file_name.strip():
+        return False
+    norm_name = file_name.strip().lstrip("/")
+    if not norm_name.startswith("files/"):
+        norm_name = f"files/{norm_name}"
+    try:
+        key = api_key if isinstance(api_key, str) and api_key else resolve_gd2_api_key()
+        url = f"https://{GD2_HOST}/v1beta/{norm_name}"
+        headers = {"x-goog-api-key": key}
+        if transport is not None:
+            res = transport(url, {**headers, "_method": "DELETE"}, b"", float(timeout_seconds))
+            st = res[0] if isinstance(res, tuple) else 500
+            return int(st) in (200, 204, 404)
+        conn = http.client.HTTPSConnection(GD2_HOST, timeout=float(timeout_seconds), context=ssl.create_default_context())
+        try:
+            conn.request("DELETE", f"/v1beta/{norm_name}", headers=headers)
+            resp = conn.getresponse()
+            resp.read(4096)
+            return resp.status in (200, 204, 404)
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def check_video_token_budget(

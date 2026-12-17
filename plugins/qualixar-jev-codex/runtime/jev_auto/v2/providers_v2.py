@@ -121,8 +121,12 @@ def wake_laya_worker(
                 return True
             except AutoError:
                 pass
-    # 2. Spawn detached worker subprocess bound to exact socket path
+    # 2. Spawn detached worker subprocess using mlx-env interpreter (-I -B, no -S; F-031)
+    from .laya_worker import resolve_mlx_python_executable
+
     runtime_root = Path(__file__).resolve().parents[2]
+    mlx_py = resolve_mlx_python_executable() or sys.executable
+    py_flags = ["-I", "-B"] if mlx_py != sys.executable else ["-I", "-S", "-B"]
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from pathlib import Path; "
@@ -132,7 +136,7 @@ def wake_laya_worker(
     try:
         sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", "-c", code, str(runtime_root), str(sock), str(idle_timeout)],
+            [mlx_py, *py_flags, "-c", code, str(runtime_root), str(sock), str(idle_timeout)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -200,13 +204,19 @@ class LayaV2Adapter:
                     try:
                         res = client.predict(state, questions, data_classification=data_classification)
                     except AutoError as err2:
-                        if str(err2) in ("LAYA_WORKER_UNAVAILABLE", "LAYA_WORKER_TIMEOUT", "LAYA_UDS_UNSUPPORTED"):
-                            raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
+                        code2 = str(err2)
+                        if code2.startswith("MLX_") or code2.startswith("LAYA_"):
+                            e = AutoError("ABSTAIN_LOCAL_CAPACITY")
+                            e.original_code = code2  # type: ignore[attr-defined]
+                            raise e from None
                         raise
                 else:
                     raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
-            elif code == "LAYA_UDS_UNSUPPORTED":
-                raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
+            elif code.startswith("MLX_") or code.startswith("LAYA_"):
+                # F-031: Map EVERY MLX_* / LAYA_* error cleanly to ABSTAIN_LOCAL_CAPACITY
+                e = AutoError("ABSTAIN_LOCAL_CAPACITY")
+                e.original_code = code  # type: ignore[attr-defined]
+                raise e from None
             else:
                 raise
         elapsed_ms = int((time.monotonic() - started) * 1000)

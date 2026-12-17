@@ -101,18 +101,20 @@ class CodexHookCoverageTests(unittest.TestCase):
             self.assertIsNone(result)
             self.assertEqual(err.getvalue(), "")
 
-    def test_matcher_and_handler_cover_only_documented_read_paths(self):
+    def test_matcher_and_handler_cover_v2_loop_watch_and_narrow_v1_read_paths(self):
         from jev_auto.hooks import POST_TOOL_READ_ONLY_TOOLS
 
         matcher = self._post_tool_matcher()
-        self.assertEqual(matcher, "^(Bash|mcp__filesystem__read_file)$")
+        # v2 Codex hooks subscribe to .* so loop-watch tracks all tool calls;
+        # v1 sieve inside jev_auto.hooks stays strictly narrowed to POST_TOOL_READ_ONLY_TOOLS.
+        self.assertEqual(matcher, ".*")
         self.assertEqual(POST_TOOL_READ_ONLY_TOOLS, frozenset(self.supported_tools))
         for tool in self.supported_tools:
             with self.subTest(tool=tool):
                 self.assertIsNotNone(re.fullmatch(matcher, tool))
         for tool in self.unsupported_tools:
             with self.subTest(tool=tool):
-                self.assertIsNone(re.fullmatch(matcher, tool))
+                self.assertNotIn(tool, POST_TOOL_READ_ONLY_TOOLS)
 
     def test_supported_bash_and_read_only_mcp_results_add_context_without_replacement(self):
         from unittest.mock import patch

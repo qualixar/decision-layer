@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .. import __version__
-from ..common import AutoError, canonical, decode, digest, home_root
+from ..common import AutoError, canonical, decode, digest, home_root, require_clean
 from .approvals import (
     ApprovalStore,
     build_elicitation_request,
@@ -33,19 +33,25 @@ from .approvals import (
     resolve_approvals_db_path,
     supports_elicitation,
 )
+from .decision_cache import DecisionCache, resolve_cache_db_path
 from .gd2 import GD2_MODEL, GD2Client
 from . import ledger as _ledger_mod
 from .ledger import SpendLedger
 from .media import validate_media_path
+from .outcomes import HumanSelectionResolver, record_resolved_outcome
 from .pack_glue import prepare_recipe_inputs, recipe_requires_media
 from .providers_v2 import select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
 from .router import FROZEN_16Q_SHAPE_SHA256, build_route_approval_extra, decide_route
-from .runner import run_v2_multi_item, run_v2_recipe
+from .runner import run_v2_multi_item, run_v2_recipe, run_v2_sweep
+from .runtime_integrity import verify_runtime_manifest
 from .schema import compile_frozen_pack, load_overlay_packs, validate_v2_recipe
 from .user_policy import (
     DEFAULT_MONTHLY_CAP_USD,
+    _canonical_fs_path,
+    _is_equal_or_inside,
     check_media_egress,
+    effective_classification,
     normalize_policy,
     resolve_effective_policy,
 )
@@ -179,7 +185,9 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "workspace_path": wp,
                     "untrusted_content": {"type": ["string", "object", "array"]},
                     "trusted_state_only": {"type": ["string", "object", "array"]},
-                    "verification_contract": {"type": "object"},
+                    "verification_contract_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+                    "interactive_only": {"type": "boolean"},
+                    "cascade": {"type": "boolean"},
                     "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
                 },
                 "required": ["recipe", "input"],
@@ -372,6 +380,40 @@ def _egress_stop(recipe_id: str, egress: Mapping[str, Any]) -> dict[str, Any]:
     })
 
 
+def _compact_multi_item_result(res: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact multi-item output to `{index: {qid: round(p, 4)}}` + status + receipt (F-039)."""
+    compact_items: dict[str, dict[str, Any]] = {}
+    for item in res.get("items") or ():
+        if not isinstance(item, Mapping):
+            continue
+        idx_k = str(item.get("index", len(compact_items)))
+        ans_map = item.get("answers") or {}
+        row: dict[str, Any] = {}
+        if isinstance(ans_map, Mapping):
+            for qid, aval in ans_map.items():
+                if isinstance(aval, Mapping):
+                    if isinstance(aval.get("noul"), (int, float)):
+                        row[str(qid)] = round(float(aval["noul"]), 4)
+                    elif "choice" in aval:
+                        row[str(qid)] = aval["choice"]
+                    elif isinstance(aval.get("score"), (int, float)):
+                        row[str(qid)] = round(float(aval["score"]), 4)
+        compact_items[idx_k] = row
+    out: dict[str, Any] = {
+        "recipe_id": res.get("recipe_id"),
+        "status": res.get("status"),
+        "item_count": res.get("item_count"),
+        "items": compact_items,
+        "receipt_sha256": res.get("receipt_sha256"),
+        "execution_authorized": False,
+    }
+    if res.get("flagged_indices"):
+        out["flagged_indices"] = list(res["flagged_indices"])
+    if res.get("reasons"):
+        out["reasons"] = list(res["reasons"])[:4]
+    return out
+
+
 def dispatch_v2(
     name: str,
     args: Mapping[str, Any],
@@ -390,6 +432,9 @@ def dispatch_v2(
     approval_store: ApprovalStore | None = None,
     console_base_url: str | None = None,
     laya_socket_path: Path | None = None,
+    allowed_roots: Sequence[Path] | None = None,
+    default_workspace: Path | None = None,
+    decision_cache: DecisionCache | None = None,
 ) -> dict[str, Any]:
     """Validate and dispatch one v2 MCP tool call (or legacy call if profile='legacy')."""
     chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
@@ -415,6 +460,13 @@ def dispatch_v2(
 
     clean = _validate_args(args, v2_defs[name]["inputSchema"])
     workspace_path = clean.get("workspace_path")
+    if workspace_path is None and default_workspace is not None:
+        workspace_path = str(default_workspace)
+    # F-007: Enforce workspace_path is inside server launch_cwd or client-declared MCP roots
+    if allowed_roots is not None and workspace_path is not None:
+        canon_ws = _canonical_fs_path(workspace_path)
+        if not any(_is_equal_or_inside(canon_ws, _canonical_fs_path(r)) for r in allowed_roots):
+            raise AutoError("WORKSPACE_OUTSIDE_HOST_ROOTS")
 
     if name == "decide_record":
         s_ledger = spend_ledger
@@ -430,22 +482,18 @@ def dispatch_v2(
             label_source=clean["label_source"],
             attestation=clean.get("attestation"),
         )
-        cert = c_ledger.evaluate_certification(recorded["cell_id"], promote=False)
+        # F-015: Never return pooled unsplit Clopper-Pearson LCB or sample counts from decide_record
         return {
             "recorded": True,
             "receipt_sha256": recorded["receipt_sha256"],
             "cell_id": recorded["cell_id"],
-            "correct": recorded["correct"],
-            "cell_samples": cert["n"],
-            "clopper_pearson_lcb": round(float(cert["clopper_pearson_lcb"]), 4),
-            "cell_status": cert["status"],
+            "cell_status": c_ledger.get_cell_status(recorded["cell_id"]),
             "execution_authorized": False,
         }
 
     eff_policy = dict(normalize_policy(policy_override)) if policy_override is not None else dict(
         resolve_effective_policy(workspace_path, base=base)["policy"]
     )
-    default_class = eff_policy.get("default_data_classification", "restricted")
     s_ledger = spend_ledger
     c_ledger = calibration_ledger
     if s_ledger is None or c_ledger is None:
@@ -458,7 +506,7 @@ def dispatch_v2(
     if name == "decide_route":
         req_approval_id = clean.get("approval_id")
         provided_args = dict(clean.get("provided_args") or {})
-        route_data_class = clean.get("data_classification", default_class)
+        route_data_class, route_clamped = effective_classification(eff_policy, clean.get("data_classification"))
         route_bound_extra = build_route_approval_extra(
             clean["need"],
             clean["candidates"],
@@ -493,7 +541,38 @@ def dispatch_v2(
                 valid_ids = {c["id"] for c in clean["candidates"]}
                 if not picked_id or picked_id not in valid_ids:
                     raise AutoError("APPROVAL_INVALID")
-                return _compact_route_result({
+                # F-012 + STRAT-01: Append router.human_selection receipt AND label Stage-1 receipt!
+                existing_sum = existing.get("summary") or {}
+                stage1_rsha = existing_sum.get("stage1_receipt_sha256")
+                stage1_top = existing_sum.get("stage1_top_id")
+                hs_rec = c_ledger.append_receipt(
+                    recipe_id="router.human_selection",
+                    version="2.0.0",
+                    shape_sha256=FROZEN_16Q_SHAPE_SHA256,
+                    provider="human_console",
+                    model_requested="human_console",
+                    model_served="human_console",
+                    verdict={
+                        "action": picked_id,
+                        "raw_action": picked_id,
+                        "status": "HUMAN_SELECTED",
+                        "matched_rule_id": "human_shortlist_pick",
+                        "rule_kind": "human_selection",
+                        "reasons": ["HUMAN_SHORTLIST_SELECTED", f"stage1:{stage1_rsha or 'none'}"],
+                    },
+                    data_classification=route_data_class,
+                )
+                if isinstance(stage1_rsha, str) and len(stage1_rsha) == 64 and isinstance(stage1_top, str) and stage1_top:
+                    resolved_out = HumanSelectionResolver().resolve(
+                        {"receipt_sha256": stage1_rsha},
+                        {"picked_id": picked_id, "stage1_top_id": stage1_top},
+                    )
+                    if resolved_out is not None:
+                        try:
+                            record_resolved_outcome(c_ledger, stage1_rsha, resolved_out)
+                        except AutoError:
+                            pass
+                out_hs = _compact_route_result({
                     "mode": "DISPATCH",
                     "status": "HUMAN_SELECTED",
                     "selected_id": picked_id,
@@ -502,9 +581,12 @@ def dispatch_v2(
                     "missing_args": [],
                     "stage": "human_console_choice",
                     "reasons": ["HUMAN_SHORTLIST_SELECTED"],
-                    "receipt_sha256": None,
+                    "receipt_sha256": hs_rec["receipt_sha256"],
                     "execution_authorized": False,
                 })
+                if route_clamped:
+                    out_hs["classification_clamped"] = True
+                return out_hs
             if existing["kind"] == "must_ask":
                 consumed = a_store.verify_and_consume(req_approval_id, route_args_digest)
                 supplied = (consumed.get("payload") or {}).get("args")
@@ -529,7 +611,7 @@ def dispatch_v2(
             provided_args=provided_args or None,
             context_summary=clean.get("context_summary"),
             house_companions=house_companions,
-            data_classification=clean.get("data_classification", default_class),
+            data_classification=route_data_class,
             workspace_path=workspace_path,
             base=base,
             gd2_client=gd2_client,
@@ -540,16 +622,35 @@ def dispatch_v2(
             approval_store=a_store,
             console_base_url=console_base_url,
         )
+        # F-035: Safe need_preview (omitted for restricted) + candidate descriptions in approval summary
+        safe_need_preview: str | None = None
+        if route_data_class != "restricted":
+            raw_np = str(clean["need"])[:240]
+            try:
+                require_clean(raw_np, (), allow_context=(route_data_class != "public"))
+                safe_need_preview = raw_np
+            except AutoError:
+                safe_need_preview = None
+        desc_by_id = {
+            str(c.get("id", "")): str(c.get("description", ""))[:160]
+            for c in clean["candidates"]
+            if isinstance(c, Mapping)
+        }
         if res.get("mode") == "MUST_ASK" and not res.get("approval_id"):
+            ma_summary: dict[str, Any] = {
+                "selected_id": res.get("selected_id"),
+                "missing_args": list(res.get("missing_args") or ()),
+                "need_sha256": digest(clean["need"]),
+                "data_classification": route_data_class,
+                "stage1_receipt_sha256": res.get("receipt_sha256"),
+                "reason": "MUST_ASK_REQUIRED_ARGS",
+            }
+            if safe_need_preview is not None:
+                ma_summary["need_preview"] = safe_need_preview
             pending = a_store.create_pending(
                 kind="must_ask",
                 request_digest=route_args_digest,
-                summary={
-                    "selected_id": res.get("selected_id"),
-                    "missing_args": list(res.get("missing_args") or ()),
-                    "need_sha256": digest(clean["need"]),
-                    "reason": "MUST_ASK_REQUIRED_ARGS",
-                },
+                summary=ma_summary,
                 workspace_path=str(workspace_path) if workspace_path else None,
                 recipe_id="router.frozen16q",
                 console_base_url=console_base_url,
@@ -561,14 +662,29 @@ def dispatch_v2(
                 "ui_resource": pending["ui_resource"],
             }
         elif res.get("mode") == "SHORTLIST" and not res.get("approval_id"):
+            enriched_cands = [
+                {
+                    **dict(c),
+                    "description": desc_by_id.get(str(c.get("id", "")), ""),
+                }
+                for c in (res.get("candidates") or ())
+                if isinstance(c, Mapping)
+            ]
+            top_id = str(enriched_cands[0]["id"]) if enriched_cands else None
+            sl_summary: dict[str, Any] = {
+                "candidates": enriched_cands,
+                "need_sha256": digest(clean["need"]),
+                "data_classification": route_data_class,
+                "stage1_receipt_sha256": res.get("receipt_sha256"),
+                "stage1_top_id": top_id,
+                "reason": "HUMAN_SHORTLIST_SELECTION",
+            }
+            if safe_need_preview is not None:
+                sl_summary["need_preview"] = safe_need_preview
             pending = a_store.create_pending(
                 kind="shortlist",
                 request_digest=route_choice_digest,
-                summary={
-                    "candidates": list(res.get("candidates") or ()),
-                    "need_sha256": digest(clean["need"]),
-                    "reason": "HUMAN_SHORTLIST_SELECTION",
-                },
+                summary=sl_summary,
                 workspace_path=str(workspace_path) if workspace_path else None,
                 recipe_id="router.frozen16q",
                 console_base_url=console_base_url,
@@ -579,7 +695,10 @@ def dispatch_v2(
                 "approval_url": pending["approval_url"],
                 "ui_resource": pending["ui_resource"],
             }
-        return _compact_route_result(res)
+        out_r = _compact_route_result(res)
+        if route_clamped:
+            out_r["classification_clamped"] = True
+        return out_r
 
     # name == "decide_run"
     eff_overlay_dir = overlay_dir if overlay_dir is not None else eff_policy.get("overlay_packs_dir")
@@ -587,14 +706,22 @@ def dispatch_v2(
     recipe = catalog.get(clean["recipe"])
     if recipe is None:
         raise AutoError("RECIPE_NOT_FOUND")
+    if clean.get("interactive_only") is True and recipe.get("interactive", True) is False:
+        raise AutoError("RECIPE_OFFLINE_ONLY")
 
-    # Validate any caller-supplied file paths through symlink-safe media gate
+    # Validate any caller-supplied file paths through symlink-safe media gate (F-007 confinement!)
     files = clean.get("files") or ()
     validated_files: list[str] = []
     if files:
         deny_globs = eff_policy.get("deny_globs", ())
         deny_dirs = [Path(p) for p in eff_policy.get("deny_paths", ())]
-        allow_dirs = [Path(p) for p in eff_policy.get("allow_paths", ())]
+        policy_allow = [Path(p) for p in eff_policy.get("allow_paths", ())]
+        if policy_allow:
+            allow_dirs = policy_allow
+        elif workspace_path:
+            allow_dirs = [Path(workspace_path)]
+        else:
+            allow_dirs = []
         for raw_file in files:
             resolved = validate_media_path(
                 raw_file,
@@ -604,18 +731,37 @@ def dispatch_v2(
             )
             validated_files.append(str(resolved))
 
-    data_class = clean.get("data_classification", default_class)
+    data_class, run_clamped = effective_classification(eff_policy, clean.get("data_classification"))
     media_uri = clean.get("media_uri")
     has_any_media = bool(validated_files) or bool(media_uri)
 
     def _media_missing() -> dict[str, Any]:
-        return _compact_run_result({
+        out_m = _compact_run_result({
             "recipe_id": recipe["id"],
             "status": "ABSTAIN_MEDIA_REQUIRED",
             "action": "abstain",
             "raw_action": "abstain",
             "reasons": ["MEDIA_REQUIRED"],
         })
+        if run_clamped:
+            out_m["classification_clamped"] = True
+        return out_m
+
+    if recipe.get("mode") == "sweep":
+        sw_res = run_v2_sweep(
+            recipe,
+            clean["input"],
+            data_classification=data_class,
+            workspace_path=workspace_path,
+            base=base,
+            gd2_client=gd2_client,
+            spend_ledger=s_ledger,
+            calibration_ledger=c_ledger,
+            policy_override=eff_policy,
+        )
+        if run_clamped:
+            sw_res["classification_clamped"] = True
+        return sw_res
 
     if clean.get("items") is not None:
         if has_any_media or recipe_requires_media(recipe):
@@ -626,7 +772,7 @@ def dispatch_v2(
                 "raw_action": "abstain",
                 "reasons": ["MULTI_ITEM_MEDIA_UNSUPPORTED"],
             })
-        return run_v2_multi_item(
+        mi_res = run_v2_multi_item(
             recipe,
             clean["items"],
             data_classification=data_class,
@@ -637,9 +783,12 @@ def dispatch_v2(
             calibration_ledger=c_ledger,
             policy_override=eff_policy,
         )
+        compact_mi = _compact_multi_item_result(mi_res)
+        if run_clamped:
+            compact_mi["classification_clamped"] = True
+        return compact_mi
 
     # Single canonical local-only preparation snapshot (ZERO network uploads because defer_upload=True).
-    # Both approval display/HMAC binding AND execution consume this exact prepared snapshot.
     prepared = prepare_recipe_inputs(
         recipe,
         clean["input"],
@@ -648,6 +797,8 @@ def dispatch_v2(
         eff_policy,
         media_uri=media_uri,
         defer_upload=True,
+        calibration_ledger=c_ledger,
+        workspace_path=workspace_path,
     )
     if prepared["media_required_missing"]:
         return _media_missing()
@@ -730,6 +881,7 @@ def dispatch_v2(
     })
 
     approved_egress = False
+    pending_mcp_consume: tuple[str, str] | None = None
     if not egress["allowed"]:
         if egress.get("action") == "ask":
             kind = "egress_ask" if has_any_media else "provider_folder"
@@ -752,7 +904,9 @@ def dispatch_v2(
                 },
             )
             if run_approval_id is not None:
-                a_store.verify_and_consume(run_approval_id, req_digest)
+                # F-037: Verify before call, consume ONLY after provider call completes
+                a_store.verify_approval(run_approval_id, req_digest)
+                pending_mcp_consume = (run_approval_id, req_digest)
                 approved_egress = True
             elif a_store.has_folder_provider_grant(
                 workspace_path, selected_provider, require_media=has_any_media
@@ -768,7 +922,14 @@ def dispatch_v2(
                         "provider": selected_provider,
                         "data_classification": data_class,
                         "media_present": has_any_media,
-                        "media_files": media_file_descriptors,
+                        "media_files": [
+                            {
+                                **mf,
+                                "name": Path(mf["path"]).name if mf.get("path") else "",
+                                "masked": bool(d.get("masked", False)),
+                            }
+                            for mf, d in zip(media_file_descriptors, prepared.get("media_descriptors") or ())
+                        ] or media_file_descriptors,
                         "estimated_tokens": est_tokens,
                         "estimated_cost_nano_usd": est_cost_nano,
                         "reason": egress["reason"],
@@ -778,7 +939,7 @@ def dispatch_v2(
                     recipe_id=recipe["id"],
                     console_base_url=console_base_url,
                 )
-                return _egress_stop(
+                stop_out = _egress_stop(
                     recipe["id"],
                     {
                         **egress,
@@ -787,8 +948,14 @@ def dispatch_v2(
                         "ui_resource": pending["ui_resource"],
                     },
                 )
+                if run_clamped:
+                    stop_out["classification_clamped"] = True
+                return stop_out
         else:
-            return _egress_stop(recipe["id"], egress)
+            stop_out = _egress_stop(recipe["id"], egress)
+            if run_clamped:
+                stop_out["classification_clamped"] = True
+            return stop_out
 
     runner_policy = dict(eff_policy)
     if approved_egress:
@@ -807,6 +974,8 @@ def dispatch_v2(
         media_metadata=prepared["media_metadata"] if has_any_media else None,
         media_descriptors=prepared.get("media_descriptors"),
         media_materializer=prepared.get("materialize_media_parts"),
+        uploaded_file_names=prepared.get("uploaded_file_names"),
+        fact_provenance=prepared.get("fact_provenance"),
         data_classification=data_class,
         provider=selected_provider,
         workspace_path=workspace_path,
@@ -821,9 +990,16 @@ def dispatch_v2(
         console_base_url=console_base_url,
         laya_socket_path=laya_socket_path,
         pre_gates=prepared.get("gates_run") or (),
-        verification_contract=clean.get("verification_contract"),
+        verification_contract_id=clean.get("verification_contract_id"),
+        decision_cache=decision_cache,
+        cascade=bool(clean.get("cascade", False)),
     )
-    return _compact_run_result(res)
+    if pending_mcp_consume is not None:
+        a_store.consume_approval(pending_mcp_consume[0], pending_mcp_consume[1])
+    out_run = _compact_run_result(res)
+    if run_clamped:
+        out_run["classification_clamped"] = True
+    return out_run
 
 
 def _drain_oversized_line(stream) -> bool:
@@ -938,15 +1114,43 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
 
     initialized = False
     client_elicitation = False
+    client_roots_capable = False
+    launch_cwd = Path.cwd().resolve()
+    cached_roots: list[Path] = [launch_cwd]
+    integrity = verify_runtime_manifest()
+    runtime_tampered = not bool(integrity.get("ok", True))
     reader = _FramedStdioReader(sys.stdin.buffer)
     pending_requests: collections.deque[dict[str, Any]] = collections.deque()
 
     def _send(obj: Mapping[str, Any]) -> None:
         print(canonical(obj).decode(), flush=True)
 
+    def _parse_root_paths(roots_list: Any) -> list[Path]:
+        from urllib.parse import unquote, urlparse
+
+        out: list[Path] = [launch_cwd]
+        if isinstance(roots_list, list):
+            for entry in roots_list:
+                uri = entry.get("uri") if isinstance(entry, Mapping) else None
+                if isinstance(uri, str) and uri.startswith("file://"):
+                    p = Path(unquote(urlparse(uri).path)).resolve()
+                    if p not in out:
+                        out.append(p)
+        return out
+
+    def _refresh_client_roots() -> None:
+        nonlocal cached_roots
+        if not client_roots_capable:
+            return
+        req_id = f"roots-{int(time.time() * 1000)}"
+        _send({"jsonrpc": "2.0", "id": req_id, "method": "roots/list", "params": {}})
+        reply = _await_elicitation_reply(req_id, 5.0)
+        if isinstance(reply, Mapping) and isinstance(reply.get("result"), Mapping):
+            cached_roots = _parse_root_paths(reply["result"].get("roots"))
+
     def _handle_non_tool(req: Mapping[str, Any]) -> bool:
         """Handle control/read JSON-RPC methods immediately; return True if handled."""
-        nonlocal initialized, client_elicitation
+        nonlocal initialized, client_elicitation, client_roots_capable
         rid = req.get("id")
         method = req.get("method")
         params = req.get("params") or {}
@@ -956,7 +1160,9 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
         try:
             if method == "initialize":
                 proto = params.get("protocolVersion")
-                client_elicitation = supports_elicitation(params.get("capabilities"))
+                caps = params.get("capabilities") or {}
+                client_elicitation = supports_elicitation(caps)
+                client_roots_capable = isinstance(caps, Mapping) and ("roots" in caps)
                 initialized = True
                 result: Any = {
                     "protocolVersion": proto if proto in MCP_VERSIONS else MCP_VERSIONS[0],
@@ -971,6 +1177,10 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                         "All responses are advisory (execution_authorized: false)."
                     ),
                 }
+                _send({"jsonrpc": "2.0", "id": rid, "result": result})
+                if client_roots_capable:
+                    _refresh_client_roots()
+                return True
             elif method == "ping":
                 result = {}
             elif not initialized:
@@ -1087,6 +1297,8 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                 continue
 
         if "id" not in req:
+            if req.get("method") == "notifications/roots/list_changed":
+                _refresh_client_roots()
             continue
         if "method" not in req:
             continue
@@ -1095,6 +1307,16 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
 
         rid = req["id"]
         params = req.get("params") or {}
+        if runtime_tampered:
+            _send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": "RUNTIME_MODIFIED"}],
+                    "isError": True,
+                },
+            })
+            continue
         try:
             output = dispatch_v2(
                 params.get("name", ""),
@@ -1102,6 +1324,8 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                 profile=chosen,
                 legacy=legacy,
                 base=base,
+                allowed_roots=cached_roots,
+                default_workspace=launch_cwd,
             )
             if client_elicitation and output.get("approval_id"):
                 store = ApprovalStore(resolve_approvals_db_path(base))
@@ -1135,6 +1359,7 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                                             row["approval_id"],
                                             "shortlist_pick",
                                             payload={"selected_id": str(content_map["selected_id"])},
+                                            granted_via="elicitation",
                                         )
                                         output = {**output, "elicitation_granted": True}
                                     elif kind == "must_ask" and content_map:
@@ -1142,20 +1367,25 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                                             row["approval_id"],
                                             "must_ask_args",
                                             payload={"args": dict(content_map)},
+                                            granted_via="elicitation",
                                         )
                                         output = {**output, "elicitation_granted": True}
-                                    elif content_map.get("decision") in (
-                                        "allow_once",
-                                        "always_folder_provider",
-                                        "deny",
-                                    ):
+                                    elif content_map.get("decision") in ("allow_once", "deny"):
                                         store.grant_approval(
                                             row["approval_id"],
                                             str(content_map["decision"]),
+                                            granted_via="elicitation",
                                         )
                                         output = {
                                             **output,
                                             "elicitation_granted": content_map["decision"] != "deny",
+                                        }
+                                    elif "decision" in content_map:
+                                        # F-006: Never allow elicitation to mint persistent folder/provider grants!
+                                        output = {
+                                            **output,
+                                            "elicitation_granted": False,
+                                            "reason": "PERSISTENT_GRANT_REQUIRES_CONSOLE",
                                         }
                                 except AutoError:
                                     pass

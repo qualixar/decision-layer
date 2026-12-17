@@ -4,6 +4,7 @@
   "version": "2.0.0",
   "title": "Retention cliff diagnoser",
   "pack": "analytics",
+  "interactive": false,
   "status": "SPECIFICATION_NOT_MODEL_EVALUATED",
   "allowed_actions": [
     "fix_opening_payoff",

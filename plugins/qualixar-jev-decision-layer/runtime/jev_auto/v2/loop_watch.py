@@ -178,35 +178,125 @@ class WatchEvent:
             files_tuple = tuple(_norm_path(str(f)) for f in files if f)
         else:
             files_tuple = ()
+        tool_input = data.get("tool_input") or data.get("toolInput")
+        ti: Mapping[str, Any] = tool_input if isinstance(tool_input, Mapping) else {}
+        tool_resp = data.get("tool_response") or data.get("toolResponse")
+        tr: Mapping[str, Any] = tool_resp if isinstance(tool_resp, Mapping) else {}
+
+        raw_event_name = str(
+            data.get("hook_event_name") or data.get("eventName") or data.get("event_type") or ""
+        ).strip()
+        raw_kind = str(data.get("kind") or "").strip().lower()
+        if not raw_kind:
+            if raw_event_name.lower() == "stop":
+                raw_kind = "stop"
+            elif raw_event_name in ("UserPromptSubmit", "SessionStart") and not (
+                data.get("tool") or data.get("tool_name") or data.get("toolName")
+            ):
+                raw_kind = "turn_start"
+            else:
+                raw_kind = "tool"
+
+        tool = str(data.get("tool") or data.get("tool_name") or data.get("toolName") or "")
+        target = _norm_path(
+            str(
+                data.get("target")
+                or ti.get("Path")
+                or ti.get("path")
+                or ti.get("file_path")
+                or ti.get("filePath")
+                or ti.get("TargetFile")
+                or ""
+            )
+        )
+        cmd = str(data.get("command") or ti.get("CommandLine") or ti.get("command") or "")
+        query = str(
+            data.get("query")
+            or ti.get("Query")
+            or ti.get("query")
+            or ti.get("Pattern")
+            or ti.get("pattern")
+            or ""
+        )
+
         raw_exit = data.get("exit_code")
+        if raw_exit is None:
+            raw_exit = data.get("exitCode")
+        if raw_exit is None and tr:
+            raw_exit = tr.get("exit_code") if tr.get("exit_code") is not None else tr.get("exitCode")
         exit_code = raw_exit if type(raw_exit) is int else None
+
+        err_code = str(
+            data.get("error_code")
+            or data.get("errorCode")
+            or data.get("error")
+            or tr.get("error_code")
+            or tr.get("error")
+            or ("TOOL_ERROR" if tr.get("isError") is True else "")
+        )
+
         raw_ctx = data.get("context_pct")
+        if raw_ctx is None:
+            raw_ctx = data.get("contextPct")
         ctx_pct = float(raw_ctx) if isinstance(raw_ctx, (int, float)) and not isinstance(raw_ctx, bool) else None
-        cmd = str(data.get("command") or "")
+
+        _WRITE_TOOLS = {
+            "edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
+            "write_to_file", "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch",
+        }
+        _READ_TOOLS = {
+            "read_file", "view_file", "view_code_item", "Read", "mcp__filesystem__read_file",
+        }
+        _SEARCH_TOOLS = {
+            "grep_search", "find_by_name", "search_web", "Grep", "Glob", "WebSearch",
+        }
+        is_write = bool(data.get("is_write", False)) or (tool in _WRITE_TOOLS)
+        is_read = bool(data.get("is_read", False)) or (tool in _READ_TOOLS)
+        is_search = bool(data.get("is_search", False)) or (tool in _SEARCH_TOOLS)
+
+        content_hash = str(data.get("content_hash") or data.get("contentHash") or "")
+        if not content_hash and is_write and ti:
+            raw_c = ti.get("Replacement") or ti.get("Content") or ti.get("new_string") or ti.get("content") or ti.get("Edits")
+            if raw_c is not None and str(raw_c):
+                content_hash = hashlib.sha256(str(raw_c).encode("utf-8", errors="replace")).hexdigest()[:12]
+
+        line_range = str(data.get("line_range") or data.get("lineRange") or "")
+        if not line_range and is_read and ti:
+            sl = ti.get("StartLine") or ti.get("offset") or ""
+            el = ti.get("EndLine") or ti.get("limit") or ""
+            if sl or el:
+                line_range = f"{sl}:{el}"
+
         is_pub = bool(data.get("is_publish", False)) or is_publish_command(cmd)
         is_vpass = bool(data.get("is_verify_pass", False)) or (
-            is_verification_command(cmd) and exit_code == 0 and not str(data.get("error_code") or "")
+            is_verification_command(cmd) and exit_code == 0 and not err_code
+        )
+        cont_active = bool(
+            data.get(
+                "continuation_active",
+                data.get("continuationActive", data.get("stop_hook_active", False)),
+            )
         )
         return cls(
-            kind=str(data.get("kind") or "tool"),
+            kind=raw_kind,
             step=int(data.get("step") or 0),
-            tool=str(data.get("tool") or ""),
-            target=_norm_path(str(data.get("target") or "")),
+            tool=tool,
+            target=target,
             command=cmd,
-            query=str(data.get("query") or ""),
+            query=query,
             exit_code=exit_code,
-            error_code=str(data.get("error_code") or ""),
-            content_hash=str(data.get("content_hash") or ""),
-            line_range=str(data.get("line_range") or ""),
-            is_write=bool(data.get("is_write", False)),
-            is_read=bool(data.get("is_read", False)),
-            is_search=bool(data.get("is_search", False)),
+            error_code=err_code,
+            content_hash=content_hash,
+            line_range=line_range,
+            is_write=is_write,
+            is_read=is_read,
+            is_search=is_search,
             is_publish=is_pub,
             has_fresh_receipt=bool(data.get("has_fresh_receipt", False)),
             is_verify_pass=is_vpass,
             context_pct=ctx_pct,
             skillsight_ambiguous=bool(data.get("skillsight_ambiguous", False)),
-            continuation_active=bool(data.get("continuation_active", False)),
+            continuation_active=cont_active,
             phase=str(data.get("phase") or ""),
             files_touched=files_tuple,
         )

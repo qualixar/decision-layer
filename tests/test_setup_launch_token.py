@@ -183,6 +183,8 @@ class SetupLaunchAnnouncementTests(unittest.TestCase):
                     patch.object(sys, "stdout", output), \
                     patch.object(sys, "argv", ["open-setup", "--workspace", str(workspace)]):
                 os.environ.pop("ADL_SETUP_NO_BROWSER", None)
+                for _var in setup_server._AGENT_ENV_VARS:
+                    os.environ.pop(_var, None)
                 try:
                     setup_server.main()
                     code = 0
@@ -357,14 +359,17 @@ class WorkbenchLaunchTokenTests(unittest.TestCase):
 
     def test_the_workbench_command_prints_the_link_only_to_a_terminal(self):
         from jev_auto import cli
+        from src.adl.api import setup_server
 
+        clean_env = {k: v for k, v in os.environ.items() if k not in setup_server._AGENT_ENV_VARS}
         for tty in (False, True):
             with self.subTest(tty=tty), tempfile.TemporaryDirectory() as directory:
                 server = Mock()
                 server.launch_url = "http://127.0.0.1:54321/?t=" + "W" * 43
                 output = io.StringIO()
                 output.isatty = lambda tty=tty: tty
-                with patch("src.adl.api.recipe_workbench_server.WorkbenchServer", return_value=server), \
+                with patch.dict(os.environ, clean_env, clear=True), \
+                        patch("src.adl.api.recipe_workbench_server.WorkbenchServer", return_value=server), \
                         patch("jev_auto.recipe_workbench.RecipeWorkbench"), \
                         patch("src.adl.api.setup_server._private_forwarding_page", lambda url: url), \
                         patch("webbrowser.open", return_value=True) as browser, \

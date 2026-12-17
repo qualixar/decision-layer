@@ -1663,9 +1663,11 @@ class SetupServerRateLimitAndRoutingTests(unittest.TestCase):
                                bridge=lambda *_: None, start=lambda *_: None)
 
     def test_the_101st_request_is_rejected_with_a_fixed_rate_limit_code(self):
+        import time as _time
         server = _serve_setup(self, self._controller())
         cookie, csrf, _page = _get_setup_page(server.server_port, server.launch_path)
-        server.request_count = 100
+        # F-038: 60 POSTs per rolling 60-second window.
+        server._post_timestamps = [_time.monotonic()] * 60
         # Reading the page is not a consent attempt and is never limited.
         status, _headers, _body = _http_request(server.server_port, "GET", "/setup", cookie=cookie)
         self.assertEqual(status, 200)
@@ -1955,9 +1957,9 @@ class SetupServerChoiceAndRouteTests(unittest.TestCase):
                 self.assertIn(b"SETUP_FORM_INVALID", body)
 
     def test_post_request_count_over_the_limit_is_also_rate_limited(self):
-        """Covers do_POST's OWN call site for _limited() (a second, separately-executed line
-        from the one GET already exercises)."""
-        self.server.request_count = 100
+        """Covers do_POST's OWN call site for _limited() under the F-038 60/min rolling limit."""
+        import time as _time
+        self.server._post_timestamps = [_time.monotonic()] * 60
         status, _headers, body = self._post("/preview", provider="typesafe", mode="jev-public",
                                             days="1", daily_calls="2", daily_bytes="2000")
         self.assertEqual(status, 429)

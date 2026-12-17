@@ -9,4 +9,12 @@ export PYTHONDONTWRITEBYTECODE=1
 [ -f "$JEV_PLUGIN_ROOT/scripts/find-python.sh" ] || { printf '%s\n' 'PLUGIN_FILE_MISSING' >&2; exit 3; }
 . "$JEV_PLUGIN_ROOT/scripts/find-python.sh"
 jev_find_python || exit 3
+# STRAT-10: verify RUNTIME_MANIFEST.json at launch-jev startup (also enforced by serve_v2)
+if [ "${DECISION_LAYER_SKIP_MANIFEST_CHECK:-0}" != "1" ]; then
+  MODIFIED_LIST=$("$JEV_PYTHON" -I -S -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from jev_auto.v2.runtime_integrity import verify_runtime_manifest; r=verify_runtime_manifest(sys.argv[1]); print(",".join(r.get("modified",[]))) if not r.get("ok") else None' "$JEV_PLUGIN_ROOT/runtime" 2>/dev/null || true)
+  if [ -n "$MODIFIED_LIST" ]; then
+    printf 'RUNTIME_MODIFIED: %s\n' "$MODIFIED_LIST" >&2
+    export JEV_RUNTIME_MODIFIED_FILES="$MODIFIED_LIST"
+  fi
+fi
 exec "$JEV_PYTHON" -I -S -B -c 'import runpy,sys; root=sys.argv[1]; sys.path.insert(0,root); sys.argv=[root+"/auto_entry.py","mcp"]; runpy.run_path(root+"/auto_entry.py",run_name="__main__")' "$JEV_PLUGIN_ROOT/runtime"

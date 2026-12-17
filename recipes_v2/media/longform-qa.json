@@ -4,6 +4,7 @@
   "version": "2.0.0",
   "title": "Chaptered long-form video QA gate",
   "pack": "media",
+  "interactive": false,
   "status": "SPECIFICATION_NOT_MODEL_EVALUATED",
   "allowed_actions": [
     "ready_to_publish",

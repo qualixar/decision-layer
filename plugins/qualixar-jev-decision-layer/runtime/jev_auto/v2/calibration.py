@@ -127,15 +127,15 @@ def _reliability_bins(records: Sequence[Mapping[str, Any]], num_bins: int = 5) -
 
 
 def _build_pooled_observations(records: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[float, float]]]:
-    """Build per-question `(raw_p, y)` groups strictly from raw uncalibrated observations (HIGH-09)."""
+    """Build per-condition `(raw_condition_conf, y)` groups from release conditions ONLY (F-020)."""
     obs: dict[str, list[tuple[float, float]]] = {}
     for rec in records:
         y = 1.0 if bool(rec.get("correct")) else 0.0
-        raw_qprobs = rec.get("raw_question_probs")
-        if isinstance(raw_qprobs, Mapping) and raw_qprobs:
-            for qid, pval in sorted(raw_qprobs.items()):
+        rel_conds = rec.get("release_condition_probs")
+        if isinstance(rel_conds, Mapping) and rel_conds:
+            for cid, pval in sorted(rel_conds.items()):
                 if isinstance(pval, (int, float)) and not isinstance(pval, bool):
-                    obs.setdefault(str(qid), []).append((float(pval), y))
+                    obs.setdefault(str(cid), []).append((float(pval), y))
         else:
             raw_gp = rec.get("raw_governing_prob")
             if isinstance(raw_gp, (int, float)) and not isinstance(raw_gp, bool):
@@ -144,12 +144,12 @@ def _build_pooled_observations(records: Sequence[Mapping[str, Any]]) -> dict[str
 
 
 def _recalibrated_governing_prob(model: Mapping[str, Any], rec: Mapping[str, Any]) -> float:
-    """Apply fitted pooled-isotonic model to a record's RAW provider probabilities identically to runtime."""
-    raw_qprobs = rec.get("raw_question_probs")
-    if isinstance(raw_qprobs, Mapping) and raw_qprobs:
+    """Apply fitted pooled-isotonic model to a record's oriented release conditions identically to runtime (F-020)."""
+    rel_conds = rec.get("release_condition_probs")
+    if isinstance(rel_conds, Mapping) and rel_conds:
         vals = [
-            apply_pooled_isotonic(model, str(qid), float(pval))
-            for qid, pval in raw_qprobs.items()
+            apply_pooled_isotonic(model, str(cid), float(pval))
+            for cid, pval in rel_conds.items()
             if isinstance(pval, (int, float)) and not isinstance(pval, bool)
         ]
         if vals:
@@ -186,7 +186,7 @@ def certify_cell(
     if dry_run:
         promote = False
 
-    raw_records = ledger.get_cell_outcomes_with_receipts(cell_id)
+    raw_records = ledger.get_cell_outcomes_with_receipts(cell_id, for_certification=True)
     records = [
         r for r in raw_records
         if (
@@ -480,22 +480,11 @@ def apply_pooled_isotonic(model: Mapping[str, Any], question_id: str, p: float) 
     raw_knots = model.get("knots") or ()
     knots = [(float(k[0]), float(k[1])) for k in raw_knots]
     shifts = model.get("shifts") if isinstance(model.get("shifts"), Mapping) else {}
-    alpha_q = float(shifts.get(question_id, 0.0))
+    if question_id in shifts:
+        alpha_q = float(shifts[question_id])
+    elif ":" in question_id and question_id.rsplit(":", 1)[-1] in shifts:
+        alpha_q = float(shifts[question_id.rsplit(":", 1)[-1]])
+    else:
+        alpha_q = 0.0
     base_val = _eval_monotone_knots(knots, max(0.0, min(1.0, float(p))))
     return max(0.0, min(1.0, base_val + alpha_q))
-
-
-def recalibrate_noul_answers(
-    answers: Mapping[str, Any],
-    model: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return a copy of GD2 answers with all `noul` probabilities recalibrated via `model`."""
-    out: dict[str, Any] = {}
-    for qid, ans in answers.items():
-        if isinstance(ans, Mapping) and ans.get("type") == "noul" and isinstance(ans.get("noul"), (int, float)):
-            p_raw = float(ans["noul"])
-            p_cal = apply_pooled_isotonic(model, qid, p_raw)
-            out[qid] = {**ans, "noul": p_cal, "raw_noul": p_raw, "recalibrated": True}
-        else:
-            out[qid] = dict(ans) if isinstance(ans, Mapping) else ans
-    return out

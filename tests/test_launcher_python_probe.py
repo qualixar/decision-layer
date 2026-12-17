@@ -109,7 +109,7 @@ class SharedProbeTests(unittest.TestCase):
         config = json.loads((PLUGIN / "hooks" / "codex-hooks.json").read_text())
         commands = [hook["command"] for groups in config["hooks"].values() for group in groups
                     for hook in group["hooks"]]
-        self.assertEqual(len(commands), 4)
+        self.assertEqual(len(commands), 5)
         for command in commands:
             self.assertEqual(command, '"${PLUGIN_ROOT}/scripts/launch-codex-hook"')
 

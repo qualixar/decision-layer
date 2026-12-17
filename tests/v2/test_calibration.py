@@ -61,11 +61,15 @@ def _seed_outcomes(
             now=1_700_000_000.0 + i,
         )
         cell_id = rec["cell_id"]
-        att = cal.mint_human_ui_attestation(rec["receipt_sha256"])
+        is_ok = i >= errors
+        obs_str = "ok" if is_ok else "err"
+        att = cal.mint_human_ui_attestation(
+            rec["receipt_sha256"], correct=is_ok, observed_outcome=obs_str
+        )
         cal.record_outcome(
             receipt_sha256=rec["receipt_sha256"],
-            observed_outcome="ok" if i >= errors else "err",
-            correct=(i >= errors),
+            observed_outcome=obs_str,
+            correct=is_ok,
             label_source="human_ui",
             attestation=att,
             now=1_700_000_000.0 + i,
@@ -228,8 +232,8 @@ def test_runner_applies_persisted_recalibration_and_marks_receipt(tmp_path: Path
                 "model_served": None,
                 "answers": {
                     "q_ok": {"type": "noul", "noul": 0.90},
-                    "_sentinel_pos": {"type": "noul", "noul": 0.99},
-                    "_sentinel_neg": {"type": "noul", "noul": 0.01},
+                    "__sentinel_pos": {"type": "noul", "noul": 0.99},
+                    "__sentinel_neg": {"type": "noul", "noul": 0.01},
                 },
                 "usage": {"input_tokens": 100, "output_tokens": 0, "by_modality": {"text": 100}},
                 "elapsed_ms": 5,

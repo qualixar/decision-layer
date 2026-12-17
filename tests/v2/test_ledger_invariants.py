@@ -178,13 +178,16 @@ class LedgerAndMoneyPathInvariantTests(unittest.TestCase):
     def test_under_reservation_latches_and_stale_sweeper_settles_conservative(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ledger = SpendLedger(Path(td) / DEFAULT_SPEND_DB, monthly_cap_usd=3.0)
-            r = ledger.reserve(request_id="under-res", estimated_tokens=100, category="engineering_critical")
-            settled = ledger.settle(r["reservation_id"], actual_input_tokens=500, http_sent=True)
-            self.assertTrue(settled["under_reserved"])
-            self.assertEqual(settled["settled_nano_usd"], 50_000)
+            # F-008: single small non-cap-breaching under-reservation does NOT DoS-latch the month;
+            # >= 3 under-reservations in 24h DOES trip UNDER_RESERVATION latch.
+            for idx in range(3):
+                r = ledger.reserve(request_id=f"under-res-{idx}", estimated_tokens=100, category="engineering_critical")
+                settled = ledger.settle(r["reservation_id"], actual_input_tokens=500, http_sent=True)
+                self.assertTrue(settled["under_reserved"])
+                self.assertEqual(settled["settled_nano_usd"], 50_000)
             summary = ledger.summary()
             self.assertTrue(summary["latched"])
-            self.assertEqual(summary["latch_reason"], "UNDER_RESERVATION")
+            self.assertTrue(str(summary["latch_reason"]).startswith("UNDER_RESERVATION"))
 
             # Stale sweeper transitions >15-min open reservations to settled_conservative
             ledger.clear_latch()
@@ -196,7 +199,7 @@ class LedgerAndMoneyPathInvariantTests(unittest.TestCase):
             s_after = ledger.summary(now=t0 + 1_000.0)
             self.assertEqual(s_after["open_reservations"], 0)
             self.assertEqual(s_after["settled_conservative_count"], 1)
-            self.assertEqual(s_after["spent_nano_usd"], 50_000 + r_old["reserved_nano_usd"])
+            self.assertEqual(s_after["spent_nano_usd"], 150_000 + r_old["reserved_nano_usd"])
 
     def test_legacy_spend_db_migration_and_engine_v2_contract(self) -> None:
         with tempfile.TemporaryDirectory() as td:

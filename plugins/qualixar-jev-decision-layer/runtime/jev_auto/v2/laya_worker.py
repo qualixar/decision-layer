@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
-from ..common import AutoError, canonical, decode, home_root, private_dir, read_private, safe_path
+from ..common import AutoError, canonical, decode, home_root, private_dir, read_private, safe_path, write_private
 from ..mlx_preflight import options, preflight
 from ..platform_fs import file_lock, verify_private_dir
 from ..protocol import validate_questions
@@ -980,7 +980,86 @@ class LayaUDSClient:
                 raise
 
 
-def _resolve_local_mlx_config(config_path: Path | None = None, base: Path | None = None) -> dict[str, Any]:
+def _laya_binding_path(base: Path | None = None) -> Path:
+    root = Path(base) if base is not None else home_root()
+    return root / "laya-uds" / "laya-binding.json"
+
+
+def _bind_local_mlx_manifest(cfg: dict[str, Any], *, base: Path | None = None) -> dict[str, Any]:
+    """TOFU-bind `manifest_sha256` from installer's `artifact_manifest` + `weight_sha256` (F-031)."""
+    if isinstance(cfg.get("manifest_sha256"), str) and len(cfg["manifest_sha256"]) == 64:
+        return dict(cfg)
+    raw_manifest = cfg.get("artifact_manifest")
+    expected_weight = cfg.get("weight_sha256")
+    if not isinstance(raw_manifest, str) or not raw_manifest.strip():
+        raise AutoError("MLX_MANIFEST_UNBOUND")
+    manifest_p = Path(raw_manifest).expanduser()
+    if manifest_p.is_symlink() or not manifest_p.is_file():
+        raise AutoError("MLX_MANIFEST_UNBOUND")
+    manifest_bytes = manifest_p.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    try:
+        manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise AutoError("MLX_MANIFEST_INVALID") from None
+    files_map = manifest_doc.get("files") if isinstance(manifest_doc, dict) else None
+    if isinstance(expected_weight, str) and expected_weight:
+        manifest_weight = files_map.get("model.safetensors") if isinstance(files_map, dict) else None
+        if not isinstance(manifest_weight, str) or manifest_weight != expected_weight:
+            raise AutoError("MLX_MANIFEST_CHANGED")
+
+    binding_path = _laya_binding_path(base)
+    if binding_path.is_file() and not binding_path.is_symlink():
+        stored = read_private(binding_path, 4096)
+        if isinstance(stored, dict):
+            stored_sha = stored.get("manifest_sha256")
+            if isinstance(stored_sha, str) and stored_sha != manifest_sha:
+                raise AutoError("MLX_MANIFEST_CHANGED")
+    else:
+        private_dir(binding_path.parent)
+        write_private(
+            binding_path,
+            {
+                "manifest_sha256": manifest_sha,
+                "weight_sha256": str(expected_weight or ""),
+                "bound_at": time.time(),
+            },
+        )
+    return {**cfg, "manifest_sha256": manifest_sha}
+
+
+def resolve_mlx_python_executable(
+    *,
+    config_path: Path | None = None,
+    base: Path | None = None,
+) -> str | None:
+    """Return the validated `mlx-env/bin/python` recorded by the local MLX installer (F-031)."""
+    try:
+        cfg = _resolve_local_mlx_config(config_path=config_path, base=base, bind_manifest=False)
+    except AutoError:
+        return None
+    py_raw = cfg.get("python")
+    if not isinstance(py_raw, str) or not py_raw.strip():
+        return None
+    py_path = Path(py_raw).expanduser()
+    # Allow symlinks inside mlx-env/bin/ (venv python points to base interpreter), verify regular target
+    try:
+        resolved_parent = py_path.parent.resolve()
+        if not (py_path.exists() and os.access(py_path, os.X_OK) and py_path.resolve().is_file()):
+            return None
+        if "mlx-env" not in str(resolved_parent):
+            return None
+        return str(py_path)
+    except OSError:
+        return None
+
+
+def _resolve_local_mlx_config(
+    config_path: Path | None = None,
+    base: Path | None = None,
+    *,
+    bind_manifest: bool = True,
+) -> dict[str, Any]:
     candidates: list[Path] = []
     if config_path is not None:
         candidates.append(Path(config_path))
@@ -992,7 +1071,7 @@ def _resolve_local_mlx_config(config_path: Path | None = None, base: Path | None
         if cand.is_file() and not cand.is_symlink():
             cfg = read_private(cand, _MAX_CONFIG_BYTES)
             if isinstance(cfg, dict):
-                return cfg
+                return _bind_local_mlx_manifest(cfg, base=base) if bind_manifest else cfg
     raise AutoError("MLX_CONFIG_NOT_FOUND")
 
 

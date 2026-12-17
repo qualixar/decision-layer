@@ -424,7 +424,7 @@ def test_decide_record_schema_requires_label_source():
     tool = next(t for t in mcp_v2.v2_tool_definitions() if t["name"] == "decide_record")
     schema = tool["inputSchema"]
     assert "label_source" in schema["required"]
-    assert schema["properties"]["label_source"]["enum"] == ["deterministic_test", "human_ui"]
+    assert set(schema["properties"]["label_source"]["enum"]) >= {"deterministic_test", "human_ui", "human_selection", "deferred_metric", "host_completion"}
     assert "attestation" in schema["properties"]
     assert "rejects model self-labeling" not in tool["description"]
 
@@ -479,9 +479,10 @@ def test_probe_f_human_ui_needs_a_valid_single_use_token(tmp_path):
             {**base, "attestation": cal.mint_human_ui_attestation(rid, secret_key=b"k" * 32)},
         )
 
-    token = cal.mint_human_ui_attestation(rid)
+    token = cal.mint_human_ui_attestation(rid, correct=True, observed_outcome="shipped")
     first = _record(tmp_path, cal, {**base, "attestation": token})
-    assert first["recorded"] is True and first["cell_samples"] == 1
+    assert first["recorded"] is True
+    assert "clopper_pearson_lcb" not in first and "cell_samples" not in first
     with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_INVALID"):
         _record(tmp_path, cal, {**base, "attestation": token})
     assert cal.evaluate_certification(_cell_of(cal, rid))["n"] == 1
@@ -490,7 +491,7 @@ def test_probe_f_human_ui_needs_a_valid_single_use_token(tmp_path):
 def test_attestation_is_not_consumed_by_a_failed_write(tmp_path):
     _, cal = _ledgers(tmp_path)
     missing = "f" * 64
-    token = cal.mint_human_ui_attestation(missing)
+    token = cal.mint_human_ui_attestation(missing, correct=True, observed_outcome="ok")
     with pytest.raises(AutoError, match="RECEIPT_NOT_FOUND"):
         cal.record_outcome(
             receipt_sha256=missing,

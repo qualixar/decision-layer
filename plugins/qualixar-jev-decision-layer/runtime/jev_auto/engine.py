@@ -333,8 +333,19 @@ class Engine:
             media_mat_in=None
             pre_gates_in=()
 
+        from .v2.providers_v2 import select_provider as _select_provider_v2
+        from .v2.user_policy import effective_classification
+
         spend=SpendLedger.from_policy(base,eff_policy)
         cal=CalibrationLedger(resolve_cal_db_path(base))
+        eff_cls,_clamped=effective_classification(eff_policy,req.get('data_classification'))
+        selected_prov=_select_provider_v2(
+            eff_policy,
+            eff_cls,
+            256,
+            media_present=bool(media_parts_in or media_mat_in),
+            base=self.base,
+        )
         return run_v2_recipe(
             recipe,
             state_in,
@@ -345,8 +356,8 @@ class Engine:
             media_materializer=media_mat_in,
             pre_gates=pre_gates_in,
             dynamic_candidates=req.get('dynamic_candidates'),
-            data_classification=req.get('data_classification',eff_policy.get('default_data_classification','restricted')),
-            provider=req.get('provider','gemini-decision-2'),
+            data_classification=eff_cls,
+            provider=selected_prov,
             workspace_path=self.workspace,
             base=self.base,
             spend_ledger=spend,

@@ -20,7 +20,7 @@ def test_selftest_passes_offline_zero_network():
     res = run_selftest()
     assert res["ok"] is True
     assert res["offline"] is True
-    assert res["builtin_v2_recipes_verified"] == 12
+    assert res["builtin_v2_recipes_verified"] == 15
     assert res["clopper_pearson_checks"] == 5
     assert res["skillsight_smoke"] == "passed"
 
@@ -29,13 +29,13 @@ def test_doctor_and_policy_set_roundtrip(tmp_path, capsys):
     # Initially user policy is absent & disabled
     doc0 = run_doctor(base=tmp_path, overlay_dir=tmp_path / "empty_overlays")
     assert doc0["ok"] is True
-    assert doc0["catalog"]["builtin_recipes"] == 12
+    assert doc0["catalog"]["builtin_recipes"] == 15
     assert doc0["user_policy"]["present"] is False
     assert doc0["overlays"]["count"] == 0
     assert doc0["legacy_grants"]["count"] == 0
 
-    # Configure user-global policy cleanly via CLI
-    rc = main([
+    # F-004 A1: Escalating policy via CLI without interactive TTY is refused fail-closed
+    rc_esc = main([
         "policy", "set",
         "--base", str(tmp_path),
         "--enable",
@@ -44,15 +44,26 @@ def test_doctor_and_policy_set_roundtrip(tmp_path, capsys):
         "--provider", "gemini-decision-2",
         "--monthly-cap", "5.0",
     ])
+    assert rc_esc == 2
+    _ = capsys.readouterr()
+
+    # Non-escalating tightening (e.g. lowering cap / keeping restricted + disabled) succeeds without TTY
+    rc = main([
+        "policy", "set",
+        "--base", str(tmp_path),
+        "--classification", "restricted",
+        "--media-egress", "deny",
+        "--monthly-cap", "2.0",
+    ])
     assert rc == 0
     saved = json.loads(capsys.readouterr().out)
     assert saved["saved"] is True
-    assert saved["policy"]["enabled"] is True
-    assert saved["policy"]["cloud_providers_enabled"] == ["gemini-decision-2"]
+    assert saved["policy"]["enabled"] is False
+    assert saved["policy"]["monthly_cap_usd"] == 2.0
 
     doc1 = run_doctor(base=tmp_path, overlay_dir=tmp_path / "empty_overlays")
     assert doc1["user_policy"]["present"] is True
-    assert doc1["user_policy"]["enabled"] is True
+    assert doc1["user_policy"]["enabled"] is False
 
 
 def test_doctor_detects_legacy_jev_maximum_grants_read_only(tmp_path):
@@ -94,7 +105,7 @@ def test_catalog_and_overlays_cli_commands(tmp_path, capsys):
     rc = main(["catalog", "--overlay-dir", str(ov_dir)])
     assert rc == 0
     cat_out = json.loads(capsys.readouterr().out)
-    assert cat_out["builtin_count"] == 12
+    assert cat_out["builtin_count"] == 15
     assert cat_out["overlay_count"] == 1
 
     rc2 = main(["overlays", "--overlay-dir", str(ov_dir)])
@@ -121,4 +132,4 @@ def test_qdecide_shell_launcher_runs_selftest():
     assert proc.returncode == 0, proc.stderr
     parsed = json.loads(proc.stdout)
     assert parsed["ok"] is True
-    assert parsed["builtin_v2_recipes_verified"] == 12
+    assert parsed["builtin_v2_recipes_verified"] == 15

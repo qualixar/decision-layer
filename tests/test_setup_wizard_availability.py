@@ -120,13 +120,17 @@ class SetupWizardAvailabilityTests(unittest.TestCase):
 
     def test_the_limit_still_holds_for_posts_that_carry_the_session(self):
         cookie, csrf = self._open_session()
-        for _ in range(100):
+        # F-038: 60 POSTs per rolling 60-second window (not a 100-lifetime cap).
+        for _ in range(60):
             self.assertEqual(self._preview(cookie, csrf)[0], 200)
         status, _headers, body = self._preview(cookie, csrf)
         self.assertEqual(status, 429)
         self.assertIn(b"SETUP_REQUEST_LIMIT", body)
         # Reloading the page with the session is not a consent attempt.
         self.assertEqual(_request(self.port, "GET", "/setup", headers={"Cookie": cookie})[0], 200)
+        # Advancing the rolling window beyond 60s admits new POSTs (long-running console).
+        self.server._post_timestamps = [t - 61.0 for t in self.server._post_timestamps]
+        self.assertEqual(self._preview(cookie, csrf)[0], 200)
 
     def test_concurrent_connections_are_bounded(self):
         from src.adl.api.setup_server import SetupServer

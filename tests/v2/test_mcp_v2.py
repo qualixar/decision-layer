@@ -104,12 +104,27 @@ def test_decide_run_and_decide_record_end_to_end(tmp_path):
         "q_canary_neg": {"type": "noul", "noul": 0.01},
     })
 
+    # F-016: Seed genuine broker passing test evidence + fresh prior receipt so broker derives both facts
+    cal.record_broker_test_evidence(
+        command_digest="a" * 64,
+        exit_code=0,
+        output_hash="b" * 64,
+    )
+    cal.append_receipt(
+        recipe_id="engineering.claim-evidence-check",
+        version="2.0.0",
+        shape_sha256="c" * 64,
+        provider="gemini-decision-2",
+        model_requested="gemini-decision-2",
+        model_served=None,
+        verdict={"action": "verify", "raw_action": "supported", "status": "DECIDED"},
+    )
     run_res = dispatch_v2(
         "decide_run",
         {
             "recipe": "engineering.ship-readiness-gate",
             "input": {"summary": "all 241 tests green"},
-            "facts": {"tests_passed": True, "has_fresh_receipt": True},
+            "facts": {"has_fresh_receipt": True},
             "data_classification": "internal-minimized",
         },
         base=tmp_path,
@@ -135,14 +150,16 @@ def test_decide_run_and_decide_record_end_to_end(tmp_path):
             "outcome": "shipped_cleanly",
             "correct": True,
             "label_source": "human_ui",
-            "attestation": cal.mint_human_ui_attestation(run_res["receipt_sha256"]),
+            "attestation": cal.mint_human_ui_attestation(
+                run_res["receipt_sha256"], correct=True, observed_outcome="shipped_cleanly"
+            ),
         },
         base=tmp_path,
         calibration_ledger=cal,
         spend_ledger=spend,
     )
     assert rec_res["recorded"] is True
-    assert rec_res["cell_samples"] == 1
+    assert "clopper_pearson_lcb" not in rec_res and "cell_samples" not in rec_res
     assert rec_res["execution_authorized"] is False
 
     # Self-labeling from GD2 must be rejected fail-closed

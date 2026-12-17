@@ -23,6 +23,7 @@ from ..settings import enrollment_binding
 USER_POLICY_SCHEMA_VERSION = 2
 MEDIA_EGRESS_MODES = ("deny", "ask", "allow_paid_cloud")
 DATA_CLASSIFICATIONS = ("public", "internal-minimized", "restricted")
+CLASSIFICATION_RANK = {"public": 0, "internal-minimized": 1, "restricted": 2}
 VALID_PROVIDERS = ("gemini-decision-2", "typesafe", "openrouter", "laya-mlx")
 # Providers with a working v2 adapter. A v1 workspace grant for any other provider
 # never silently enables a v2 cloud call.
@@ -69,6 +70,7 @@ def default_user_policy() -> dict[str, Any]:
         "allow_paths": [],
         "allow_files_api_upload": False,
         "allow_remote_media_uris": False,
+        "allow_agent_classification_downgrade": False,
         "overlay_packs_dir": str(Path.home() / DEFAULT_OVERLAY_DIR_NAME),
     }
 
@@ -141,6 +143,14 @@ def validate_user_policy(policy: Any) -> dict[str, Any]:
 
     allow_remote = policy.get("allow_remote_media_uris", False)
     if not isinstance(allow_remote, bool):
+        raise AutoError("USER_POLICY_INVALID")
+
+    allow_downgrade = policy.get("allow_agent_classification_downgrade", False)
+    if not isinstance(allow_downgrade, bool):
+        raise AutoError("USER_POLICY_INVALID")
+
+    console_saved_at = policy.get("console_saved_at")
+    if console_saved_at is not None and not _is_finite_number(console_saved_at):
         raise AutoError("USER_POLICY_INVALID")
 
     overlay_dir = policy.get("overlay_packs_dir")
@@ -220,12 +230,22 @@ def v1_grant_to_v2_policy(grant: Mapping[str, Any]) -> dict[str, Any]:
     """
     provider = grant.get("provider") if isinstance(grant, Mapping) else None
     enabled_providers = [provider] if isinstance(provider, str) and provider else []
+    raw_cls = grant.get("data_classification") if isinstance(grant, Mapping) else None
+    raw_mode = str(grant.get("mode") or "").strip().lower() if isinstance(grant, Mapping) else ""
+    if raw_cls in CLASSIFICATION_RANK:
+        v1_default_cls = str(raw_cls)
+    elif raw_mode == "public":
+        v1_default_cls = "public"
+    elif raw_mode in ("internal", "internal-minimized", "maximum"):
+        v1_default_cls = "internal-minimized"
+    else:
+        v1_default_cls = "restricted"
     base = default_user_policy()
     adapted: dict[str, Any] = {
         "schema_version": USER_POLICY_SCHEMA_VERSION,
         "scope": "workspace",
         "enabled": bool(grant.get("enabled", True)) if isinstance(grant, Mapping) else False,
-        "default_data_classification": "restricted",
+        "default_data_classification": v1_default_cls,
         "media_egress": "deny",
         "cloud_providers_enabled": enabled_providers,
         "monthly_cap_usd": DEFAULT_MONTHLY_CAP_USD,
@@ -314,14 +334,46 @@ def resolve_effective_policy(
     }
 
 
+def effective_classification(
+    policy: Mapping[str, Any],
+    requested: str | None = None,
+) -> tuple[str, bool]:
+    """Return `(effective_classification, was_clamped)` enforcing the policy floor.
+
+    By default, an agent may upgrade sensitivity (e.g. `public` -> `restricted`)
+    but cannot downgrade below `policy['default_data_classification']` unless
+    `policy['allow_agent_classification_downgrade'] is True`.
+    """
+    pol = normalize_policy(policy)
+    default_cls = str(pol.get("default_data_classification") or "restricted")
+    if default_cls not in CLASSIFICATION_RANK:
+        default_cls = "restricted"
+    if requested is None or not str(requested).strip():
+        return default_cls, False
+    req = str(requested).strip()
+    if req not in CLASSIFICATION_RANK:
+        return req, False
+    if pol.get("allow_agent_classification_downgrade") is True:
+        return req, False
+    if CLASSIFICATION_RANK[req] < CLASSIFICATION_RANK[default_cls]:
+        return default_cls, True
+    return req, False
+
+
 def check_cloud_egress(
     policy: Mapping[str, Any],
     *,
     data_classification: str,
     provider: str,
 ) -> dict[str, Any]:
-    """Egress gate for text-only calls: classification first, then provider approval."""
+    """Egress gate for text-only calls: policy enabled first, classification next, then provider."""
     policy = normalize_policy(policy)
+    if policy.get("enabled") is not True and provider != "laya-mlx":
+        return {
+            "allowed": False,
+            "action": "deny",
+            "reason": "POLICY_DISABLED",
+        }
     if not isinstance(data_classification, str) or data_classification not in DATA_CLASSIFICATIONS:
         return {
             "allowed": False,

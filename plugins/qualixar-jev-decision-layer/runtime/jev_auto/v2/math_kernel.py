@@ -324,6 +324,7 @@ def paired_t_drift_canary(
     info_linf_floor: float = 1e-7,
     polarity_high: float = 0.85,
     polarity_low: float = 0.15,
+    tolerances: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Three-statistic weekly silent-drift canary gate.
 
@@ -360,7 +361,15 @@ def paired_t_drift_canary(
         if (b >= polarity_high and c <= polarity_low) or (b <= polarity_low and c >= polarity_high)
     ]
     polarity_flip_tripped = bool(polarity_flip_indices)
-    linf_tripped = linf > max_linf
+    if tolerances is not None:
+        if len(tolerances) != n:
+            raise ValueError("tolerances must match baseline length")
+        linf_tripped = any(
+            abs_d > max(max_linf, max(0.0, float(tol)))
+            for abs_d, tol in zip(abs_diffs, tolerances)
+        )
+    else:
+        linf_tripped = linf > max_linf
     paired_t_tripped = (abs(mean_diff) >= min_paired_t_effect) and (abs(t_stat) > t_crit)
     mean_abs_tripped = mean_abs > max_mean_abs_shift
 

@@ -25,7 +25,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from ..common import AutoError, canonical, digest
+from ..common import AutoError, canonical, digest, require_clean
 from .approvals import ApprovalStore, compute_request_digest, resolve_approvals_db_path
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
@@ -1128,25 +1128,33 @@ def decide_route(
         if spend_ledger is not None:
             m = _HTTP_STATUS_RE.match(str(err))
             if m:
-                spend_ledger.record_provider_error(status_code=int(m.group(1)))
+                spend_ledger.record_provider_error(
+                    status_code=int(m.group(1)),
+                    retry_after_seconds=getattr(err, "retry_after_seconds", None),
+                )
             if reservation_id is not None:
                 http_sent = bool(getattr(err, "http_sent", False))
+                settle_fn = getattr(spend_ledger, "settle_with_retry", spend_ledger.settle)
                 try:
-                    spend_ledger.settle(reservation_id, actual_input_tokens=None, http_sent=http_sent)
+                    settle_fn(reservation_id, actual_input_tokens=None, http_sent=http_sent)
                 except TypeError:
                     spend_ledger.settle(reservation_id, actual_input_tokens=None)
         raise
 
+    settle_deferred = False
     if spend_ledger is not None and reservation_id is not None:
         actual_in = raw_res.get("usage", {}).get("input_tokens")
         by_mod = raw_res.get("usage", {}).get("by_modality")
+        settle_fn = getattr(spend_ledger, "settle_with_retry", spend_ledger.settle)
         try:
-            spend_ledger.settle(
+            s_out = settle_fn(
                 reservation_id,
                 actual_input_tokens=actual_in,
                 http_sent=True,
                 by_modality=by_mod,
             )
+            if isinstance(s_out, Mapping) and s_out.get("deferred"):
+                settle_deferred = True
         except TypeError:
             spend_ledger.settle(reservation_id, actual_input_tokens=actual_in)
 
@@ -1176,11 +1184,25 @@ def decide_route(
         else None
     )
     diag = mece.get("diagnostics") or {}
-    stage1_gov_prob: float | None = None
+    raw_stage1_gov_prob: float | None = None
     if isinstance(diag.get("p_top"), (int, float)):
-        stage1_gov_prob = float(diag["p_top"])
+        raw_stage1_gov_prob = float(diag["p_top"])
     elif mece.get("candidates"):
-        stage1_gov_prob = float(mece["candidates"][0].get("score", 0.0))
+        raw_stage1_gov_prob = float(mece["candidates"][0].get("score", 0.0))
+
+    # F-020: Apply saved pooled isotonic recalibration model to p_top identically to certify_cell
+    stage1_gov_prob = raw_stage1_gov_prob
+    stage1_recalibrated = False
+    stage1_cal_epoch = 0
+    if calibration_ledger is not None and raw_stage1_gov_prob is not None:
+        recal_model = calibration_ledger.load_recalibration_model(stage1_cell_id)
+        if recal_model is not None:
+            from .calibration import apply_pooled_isotonic
+
+            stage1_gov_prob = apply_pooled_isotonic(recal_model, "default", raw_stage1_gov_prob)
+            stage1_recalibrated = True
+            stage1_cal_epoch = int(recal_model.get("epoch", 1) or 1)
+
     stage1_sentinel_failed = any(
         isinstance(r, str) and ("SENTINEL" in r.upper() or "CANARY" in r.upper())
         for r in mece.get("reasons", ())
@@ -1197,6 +1219,8 @@ def decide_route(
     final_mode = mece["mode"]
     final_selected = mece["selected_id"]
     final_reasons = list(mece["reasons"]) + list(env_check["warnings"])
+    if settle_deferred:
+        final_reasons.append("LEDGER_SETTLE_DEFERRED")
     if drift_codes:
         final_reasons.append("CONFIDENCE_DRIFT_DETECTED")
     if mece["mode"] == "DISPATCH" and stage1_cal_status != CALIBRATION_STATUS_CERTIFIED:
@@ -1215,14 +1239,31 @@ def decide_route(
         final_selected = None
         final_reasons.append(f"RELEASE_BELOW_CERTIFIED_THRESHOLD:{float(stage1_threshold):.4f}")
 
+    # F-023: Safe context preview for Calibration Studio labeling (never for restricted)
+    cand_ids_str = ", ".join(str(c.get("id", "")) for c in stage1_cands[:6])
+    ctx_sha = digest({"need": need, "candidates": [str(c.get("id", "")) for c in stage1_cands]})
+    ctx_preview: str | None = None
+    if data_classification != "restricted":
+        raw_prev = f"{need[:160]} | cands: {cand_ids_str}"[:240]
+        try:
+            require_clean(raw_prev, (), allow_context=(data_classification != "public"))
+            ctx_preview = raw_prev
+        except AutoError:
+            ctx_preview = None
+
     verdict_for_receipt = {
         "action": final_selected if final_mode == "DISPATCH" else final_mode.lower(),
         "raw_action": mece["selected_id"] or mece["mode"].lower(),
         "status": "CAPPED_UNCERTIFIED" if capped else f"STAGE1_{final_mode}",
         "matched_rule_id": mece["reasons"][0] if mece["reasons"] else mece["mode"],
+        "rule_kind": "router",
         "calibration_status": stage1_cal_status,
         "capped_by_calibration": capped,
         "governing_prob": stage1_gov_prob,
+        "raw_governing_prob": raw_stage1_gov_prob,
+        "release_condition_probs": {"default": raw_stage1_gov_prob} if raw_stage1_gov_prob is not None else {},
+        "recalibrated": stage1_recalibrated,
+        "calibrator_epoch": stage1_cal_epoch,
         "sentinel_failed": stage1_sentinel_failed,
         "confidence_drift_codes": drift_codes,
         "reasons": final_reasons,
@@ -1236,6 +1277,8 @@ def decide_route(
         usage=raw_res.get("usage"),
         elapsed_ms=raw_res.get("elapsed_ms"),
         data_classification=data_classification,
+        context_preview=ctx_preview,
+        context_sha256=ctx_sha,
     )
 
     return {
@@ -1263,6 +1306,8 @@ def _record_route_receipt(
     usage: Mapping[str, Any] | None,
     elapsed_ms: float | None,
     data_classification: str,
+    context_preview: str | None = None,
+    context_sha256: str | None = None,
 ) -> str:
     if calibration_ledger is not None:
         rec = calibration_ledger.append_receipt(
@@ -1276,6 +1321,8 @@ def _record_route_receipt(
             usage=usage,
             elapsed_ms=elapsed_ms,
             data_classification=data_classification,
+            context_preview=context_preview,
+            context_sha256=context_sha256,
         )
     else:
         rec = build_receipt_v2(
@@ -1290,6 +1337,8 @@ def _record_route_receipt(
             usage=usage,
             elapsed_ms=elapsed_ms,
             data_classification=data_classification,
+            context_preview=context_preview,
+            context_sha256=context_sha256,
         )
     return str(rec["receipt_sha256"])
 

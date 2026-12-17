@@ -1,6 +1,7 @@
 {
   "suite_id": "default_canary_n30",
   "schema_version": "adl.canary.v2",
+  "baseline_source": "synthetic_placeholder",
   "default_cell_id": "default-canary-n30",
   "description": "Pinned N=30 silent-drift canary suite for weekly 3-statistic drift checks.",
   "cases": [

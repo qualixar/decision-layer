@@ -155,6 +155,66 @@ def guidance(event_name: str, binding: dict[str, Any], here: Path) -> str:
     return _guidance(event_name, binding, here)
 
 
+def _pending_cue_path(event: dict[str, Any]) -> Path:
+    import hashlib
+    from .common import home_root as _home_root
+
+    env_dir = os.environ.get("JEV_HOOK_STATE_DIR", "").strip()
+    root = Path(env_dir) if (env_dir and "\x00" not in env_dir) else (_home_root() / "hook_watch")
+    sess = str(
+        event.get("session_id")
+        or event.get("sessionId")
+        or event.get("cwd")
+        or "default"
+    )
+    key = hashlib.sha256(sess.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return root / key / "pending_loop_cue.txt"
+
+
+def _write_pending_cue(event: dict[str, Any], cue: str) -> None:
+    import tempfile
+
+    target = _pending_cue_path(event)
+    fd = -1
+    tmp = ""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".pending-cue-", dir=str(target.parent))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(cue.strip() + "\n")
+            fh.flush()
+        os.replace(tmp, target)
+        tmp = ""
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _consume_pending_cue(event: dict[str, Any]) -> str:
+    target = _pending_cue_path(event)
+    try:
+        if not target.is_file():
+            return ""
+        text = target.read_text(encoding="utf-8").strip()
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        return text
+    except OSError:
+        return ""
+
+
 def handle(
     event: Any,
     *,
@@ -170,9 +230,12 @@ def handle(
         _log(f"UNHANDLED-EVENT {name!r} keys={sorted(event)}")
         return ""
 
-    if name in ("PostToolUse", "Stop"):
-        # Tier-0 deterministic LoopWatch cue on PostToolUse/Stop (strictly advisory, zero network).
-        if not any(k in event for k in ("tool_name", "toolName", "exit_code", "error", "stderr", "event_type")):
+    if name == "PostToolUse":
+        # Tier-0 deterministic LoopWatch cue on PostToolUse (strictly advisory, zero network).
+        if not any(
+            k in event
+            for k in ("tool_name", "toolName", "tool", "exit_code", "error", "stderr", "event_type", "tool_input", "toolInput")
+        ):
             return ""
         try:
             from .v2.agy_hook_v2 import handle_loop_event
@@ -184,8 +247,27 @@ def handle(
             _log(f"LOOP-WATCH-FAILED {type(exc).__name__}: {exc}")
         return ""
 
+    if name == "Stop":
+        # F-032: Honour stop_hook_active; never inject on Stop (would force continuation).
+        # Instead persist any triggered cue and emit on the next UserPromptSubmit.
+        if event.get("stop_hook_active") is True:
+            return ""
+        try:
+            from .v2.agy_hook_v2 import handle_loop_event
+            res = handle_loop_event(event)
+            lw = res.get("loop_watch") if isinstance(res, dict) else None
+            if isinstance(lw, dict) and lw.get("triggered") and isinstance(lw.get("cue"), str):
+                _write_pending_cue(event, lw["cue"])
+        except Exception as exc:  # noqa: BLE001
+            _log(f"LOOP-WATCH-FAILED {type(exc).__name__}: {exc}")
+        return ""
+
+    pending_cue = _consume_pending_cue(event) if name == "UserPromptSubmit" else ""
+
     raw_path = _workspace_path(event)
     if raw_path is None:
+        if pending_cue:
+            return pending_cue
         _log(f"NO-CWD-FIELD event={name} keys={sorted(event)}")
         return ""
 
@@ -194,23 +276,26 @@ def handle(
         state = (state_loader or enrollment_state)(here)
     except Exception as exc:  # noqa: BLE001 - never propagate into the host
         _log(f"POLICY-LOAD-FAILED {type(exc).__name__}: {exc}")
-        return ""
+        return pending_cue
 
     kind = state.get("state")
+    body = ""
     if kind == "enrolled":
-        return _guidance(name, state, here)
-    if kind in ("not_enrolled", "expired") and name == "SessionStart":
-        return _UNENROLLED
-    return ""  # withdrawn, or a quiet event: silent by design, not a failure
+        body = _guidance(name, state, here)
+    elif kind in ("not_enrolled", "expired") and name == "SessionStart":
+        body = _UNENROLLED
+    if pending_cue and body:
+        return f"{pending_cue}\n{body}"
+    return pending_cue or body
 
 
 def emit(event_name: Any, text: str) -> str:
-    """Render guidance in the shape each registered event documents."""
-    if not text:
+    """Render guidance in the shape each registered event documents (F-032)."""
+    if not text or event_name == "Stop":
         return ""
-    if event_name == "SubagentStart":
+    if event_name in ("SubagentStart", "PostToolUse"):
         return json.dumps({"hookSpecificOutput": {
-            "hookEventName": "SubagentStart", "additionalContext": text}}) + "\n"
+            "hookEventName": event_name, "additionalContext": text}}) + "\n"
     return text + "\n"
 
 

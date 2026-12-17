@@ -42,23 +42,29 @@ def _load_agy_hook():
 
 
 class AgyPretoolGapTests(unittest.TestCase):
-    def test_root_hooks_json_declares_only_pre_invocation(self):
+    def test_root_hooks_json_declares_advisory_pre_invocation_pretool_and_stop(self):
         config = json.loads(HOOKS_JSON.read_text())
         self.assertEqual(set(config), {"qualixar-jev"})
-        self.assertEqual(set(config["qualixar-jev"]), {"PreInvocation"})
-        self.assertNotIn("PreToolUse", config["qualixar-jev"])
+        self.assertEqual(set(config["qualixar-jev"]), {"PreInvocation", "PreToolUse", "Stop"})
         self.assertNotIn("PostToolUse", config["qualixar-jev"])
         handler = config["qualixar-jev"]["PreInvocation"][0]
         self.assertEqual(handler["type"], "command")
         self.assertEqual(handler["command"], "./scripts/launch-agy-hook")
         self.assertEqual(handler["timeout"], 5)
+        pretool = config["qualixar-jev"]["PreToolUse"][0]
+        self.assertEqual(pretool["type"], "command")
+        self.assertEqual(pretool["command"], "./scripts/launch-agy-hook")
+        self.assertEqual(pretool["matcher"], ".*")
+        stop = config["qualixar-jev"]["Stop"][0]
+        self.assertEqual(stop["type"], "command")
+        self.assertEqual(stop["command"], "./scripts/launch-agy-hook")
         self.assertTrue((PLUGIN / "scripts" / "launch-agy-hook").is_file())
 
-    def test_agy_hook_source_has_no_pretool_or_permission_surface(self):
+    def test_agy_hook_source_has_no_permission_decision_surface(self):
         source = AGY_HOOK.read_text()
         tree = ast.parse(source, filename=str(AGY_HOOK))
-        # Inspect executable identifiers only. The module docstring may name the
-        # rejected PreToolUse contract without implementing it.
+        # Inspect executable identifiers only. PreToolUse/Stop are routed strictly
+        # to advisory-only injectSteps loop-watch and must NEVER emit permission fields.
         executable = []
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Assign, ast.AnnAssign)):
@@ -73,7 +79,6 @@ class AgyPretoolGapTests(unittest.TestCase):
             if isinstance(node, ast.Constant) and isinstance(node.value, str)
         }
         forbidden = {
-            "PreToolUse",
             "decision",
             "permissionOverrides",
             "permissionDecision",
@@ -85,7 +90,7 @@ class AgyPretoolGapTests(unittest.TestCase):
         }
         self.assertTrue(forbidden.isdisjoint(names | attrs), sorted((names | attrs) & forbidden))
         self.assertTrue(all("permissionOverrides" not in value for value in string_consts))
-        self.assertTrue(all("PreToolUse" not in value for value in string_consts))
+        self.assertTrue(all("permissionDecision" not in value for value in string_consts))
         self.assertIn("PreInvocation", source)
         self.assertIn("injectSteps", source)
         self.assertIn("native permissions", source)

@@ -252,12 +252,21 @@ class V2ClaimsBackedByCode(unittest.TestCase):
         legacy_tools = self._probe_launch_jev_tools("legacy")
         self.assertEqual(len(legacy_tools), 23)
 
-        # 2. 12 built-in v2 starter recipes match catalog
+        # 2. 15 built-in v2 starter recipes (12 single-shot + 3 sweeps) match catalog
         v2_catalog = json.loads((self.RUNTIME / "recipe_catalog_v2.json").read_text())
-        self.assertEqual(len(v2_catalog["recipes"]), 12)
-        self.assertIn("12 new generic v2 starter recipes", readme)
-        self.assertIn("12 starter recipes", overlays)
-        self.assertIn("12 generic starter recipes", changelog)
+        self.assertEqual(len(v2_catalog["recipes"]), 15)
+        self.assertIn("15 generic v2 starter recipes", readme)
+        self.assertIn("15 starter recipes", overlays)
+        self.assertIn("15 generic starter recipes", changelog)
+        # F-034 executable doc-truth probes: sweeps, classification downgrade, presence helper, OCR
+        sweep_ids = [r["id"] for r in v2_catalog["recipes"] if r.get("mode") == "sweep"]
+        self.assertEqual(len(sweep_ids), 3)
+        self.assertIn("policy-sweep", readme)
+        self.assertIn("temporal-defect-sweep", readme)
+        self.assertIn("claim-sweep", readme)
+        self.assertIn("allow_agent_classification_downgrade", security)
+        self.assertFalse(user_policy.default_user_policy()["allow_agent_classification_downgrade"])
+        self.assertIn("qdl-presence", security)
 
         # 3. Default policy values: $3.00 cap, restricted, separate text vs media egress
         pol = user_policy.default_user_policy()

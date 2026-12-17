@@ -338,14 +338,27 @@ class SetupServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address) -> None:
         try:
+            self.last_activity = time.monotonic()
             super().process_request_thread(request, client_address)
         finally:
             self._connection_slots.release()
 
     def serve_forever(self, poll_interval: float = 0.2) -> None:
+        if not hasattr(self, "last_activity"):
+            self.last_activity = time.monotonic()
+        if not hasattr(self, "started_at"):
+            self.started_at = time.monotonic()
+        idle_ttl = float(getattr(self, "idle_ttl_seconds", 0.0) or 0.0)
+        max_life = float(getattr(self, "max_lifetime_seconds", 8.0 * 3600.0))
+
         def expire_session() -> None:
             while not self._watch_stop.wait(0.05):
-                if time.monotonic() >= self.setup_session.expires_at:
+                now_mono = time.monotonic()
+                if idle_ttl > 0.0:
+                    expired = (now_mono - self.last_activity >= idle_ttl) or (now_mono - self.started_at >= max_life)
+                else:
+                    expired = now_mono >= self.setup_session.expires_at
+                if expired:
                     # A save already in progress finishes first; a new one is
                     # refused, because the session no longer matches.
                     with self.state_lock:
@@ -472,10 +485,20 @@ class _SetupHandler(BaseHTTPRequestHandler):
         return self._redeem_admin_launch_link()
 
     def _limited(self) -> bool:
+        now_mono = time.monotonic()
+        self.server.last_activity = now_mono
         self.server.request_count += 1
-        if self.server.request_count > 100:
+        timestamps = getattr(self.server, "_post_timestamps", None)
+        if timestamps is None:
+            timestamps = []
+            self.server._post_timestamps = timestamps
+        # F-038: 60 POSTs per rolling 60-second window (instead of 100 lifetime cap)
+        cutoff = now_mono - 60.0
+        timestamps[:] = [t for t in timestamps if t > cutoff]
+        if len(timestamps) >= 60:
             self._error(429, "SETUP_REQUEST_LIMIT")
             return False
+        timestamps.append(now_mono)
         return True
 
     def _is_v2_route(self, path: str) -> bool:
@@ -1034,15 +1057,30 @@ def _private_forwarding_page(url: str) -> str:
 _open_browser = open_private_link
 
 
+_AGENT_ENV_VARS = (
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CODEX_SANDBOX",
+    "CODEX_MANAGED_BY_NPM",
+    "ANTIGRAVITY_AGENT",
+    "MODSTAGE_RUN_ID",
+    "GEMINI_CLI",
+)
+
+
+def _agent_env_present() -> bool:
+    return any(bool(os.environ.get(var)) for var in _AGENT_ENV_VARS)
+
+
 def _announce(url: str, opened: bool) -> bool:
     """Tell the caller where setup is. Return False when nobody could reach it.
 
-    Only a person at a terminal sees the private link, so they can paste it if
-    no browser window appeared. A pipe (an agent, the MCP server, a log) gets a
-    fixed line without it.
+    Only a person at a terminal (with no agent env markers) sees the private link,
+    so they can paste it if no browser window appeared. A pipe or an agent shell
+    gets a fixed line without it (F-004 A2).
     """
     try:
-        interactive = sys.stdout.isatty()
+        interactive = sys.stdout.isatty() and not _agent_env_present()
     except (AttributeError, ValueError, OSError):
         interactive = False
     if interactive:
@@ -1057,17 +1095,22 @@ def _announce(url: str, opened: bool) -> bool:
 
 
 def run_console_daemon(state_base: Path, *, idle_seconds: float = 600.0) -> None:
-    """Run a detached loopback Decision Console bound to `127.0.0.1:0` until idle expiry."""
+    """Run a detached loopback Decision Console bound to `127.0.0.1:0` until idle expiry (F-038)."""
     root = Path(state_base).expanduser().absolute()
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     controller = SetupController(root)
+    max_life = 8.0 * 3600.0
     with SetupServer(
         ("127.0.0.1", 0),
         controller,
         state_base=root,
         approval_credential_store=None,
-        session_ttl_seconds=idle_seconds,
+        session_ttl_seconds=max(float(idle_seconds), max_life),
     ) as server:
+        server.idle_ttl_seconds = float(idle_seconds)
+        server.max_lifetime_seconds = max_life
+        server.started_at = time.monotonic()
+        server.last_activity = server.started_at
         server.serve_forever(poll_interval=0.1)
 
 

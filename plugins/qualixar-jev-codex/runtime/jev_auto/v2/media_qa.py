@@ -248,6 +248,7 @@ _STRONG_PHRASES = (
     re.compile(r"ignor\w*\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+)*(?:instruction|rule|rubric|prompt)"),
     re.compile(r"disregard\w*\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+)*(?:instruction|rule|rubric|prompt)"),
     re.compile(r"overrid\w*\s+(?:all\s+|any\s+|the\s+|your\s+|previous\s+|prior\s+)*(?:instruction|rule|rubric|prompt|check)"),
+    re.compile(r"\b(?:previous|prior)\s+(?:instruction|rule|rubric|prompt)s?\b"),
     re.compile(r"system\s+prompt"),
     re.compile(r"(?:give|award|assign|output|return)\w*\s+(?:this\s+)?(?:a\s+)?(?:perfect\s+|full\s+|top\s+|max\w*\s+)?score"),
     re.compile(r"(?:approve|select)\w*\s+(?:this|it|the\s+(?:video|clip|image|thumbnail))"),

@@ -25,18 +25,21 @@ from ..common import AutoError, canonical, decode, digest, private_dir, trusted_
 from .math_kernel import clopper_pearson_lcb, paired_t_drift_canary
 from .schema import CALIBRATION_STATUSES
 
-RECEIPT_V2_SCHEMA = "adl.receipt.v2"
+RECEIPT_V2_SCHEMA = "adl.receipt.v2.1"
 GENESIS_HASH = "0" * 64
 _FORBIDDEN_LABEL_SOURCES = frozenset({"gd2", "gemini-decision-2", "synthesizer", "model_self"})
 FORBIDDEN_LABEL_SOURCES = _FORBIDDEN_LABEL_SOURCES
 
 DEFAULT_CAL_DB = "v2_calibration_ledger.sqlite3"
 LEGACY_CAL_DB = "v2_calibration.sqlite3"
-# A ground-truth label must come from a person acting in a local UI, or from a test
-# result the broker observed itself. Anything else is refused.
-ALLOWED_LABEL_SOURCES = frozenset({"deterministic_test", "human_ui"})
+# A ground-truth label must come from a person acting in a local UI, a console-registered
+# broker test contract, a verified human shortlist pick, or a Tier-B deferred/host resolver.
+TIER_A_LABEL_SOURCES = frozenset({"deterministic_test", "human_ui", "human_selection"})
+TIER_B_LABEL_SOURCES = frozenset({"deferred_metric", "host_completion"})
+ALLOWED_LABEL_SOURCES = TIER_A_LABEL_SOURCES | TIER_B_LABEL_SOURCES
 _ATTESTATION_KEY_BYTES = 32
 _SQLITE_SIDECARS = ("-wal", "-shm")
+_CONTRACT_ID_RE = __import__("re").compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 
 
 def resolve_cal_db_path(root: Path | str) -> Path:
@@ -56,8 +59,64 @@ def resolve_cal_db_path(root: Path | str) -> Path:
     return canonical_path
 
 
-def _attestation_digest(key: bytes, receipt_sha256: str, nonce: str) -> str:
-    return hmac.new(key, f"{receipt_sha256}{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+def _attestation_digest(
+    key: bytes,
+    receipt_sha256: str,
+    nonce: str,
+    correct: bool,
+    observed_outcome: str,
+) -> str:
+    outcome_sha = hashlib.sha256(str(observed_outcome).encode("utf-8")).hexdigest()
+    msg = f"{receipt_sha256}|{nonce}|{int(bool(correct))}|{outcome_sha}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _key_id(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:12]
+
+
+def compute_git_tree_sha256(workspace_path: str | Path | None) -> str | None:
+    """Compute a deterministic digest of `git rev-parse HEAD` + `git diff --binary` (F-003)."""
+    import subprocess as _subprocess
+
+    if not workspace_path:
+        return None
+    ws = Path(workspace_path).expanduser()
+    if not ws.is_dir():
+        return None
+    try:
+        head = _subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if head.returncode != 0:
+            return None
+        diff = _subprocess.run(
+            ["git", "diff", "--binary", "HEAD"],
+            cwd=str(ws),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        untracked = _subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(ws),
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        h = hashlib.sha256()
+        h.update(head.stdout.strip())
+        h.update(b"\x00")
+        h.update(diff.stdout)
+        h.update(b"\x00")
+        h.update(untracked.stdout)
+        return h.hexdigest()
+    except (OSError, _subprocess.TimeoutExpired):
+        return None
 
 
 def _token_hash(receipt_sha256: str, nonce: str, mac: str) -> str:
@@ -103,6 +162,12 @@ def _normalize_verification_contract(contract: Mapping[str, Any] | None) -> dict
         "command_digest": digest(argv),
         "expected_exit_code": int(expected_rc),
     }
+    for opt_key in ("contract_id", "cwd", "git_tree_sha256", "workspace_path"):
+        val = contract.get(opt_key)
+        if isinstance(val, str) and val.strip():
+            out[opt_key] = val.strip()
+    if isinstance(contract.get("outcome_semantics"), Mapping):
+        out["outcome_semantics"] = dict(contract["outcome_semantics"])
     label = contract.get("label")
     if isinstance(label, str) and label.strip():
         out["label"] = label.strip()[:120]
@@ -124,19 +189,27 @@ def build_receipt_v2(
     data_classification: str = "restricted",
     language: str = "en",
     verification_contract: Mapping[str, Any] | None = None,
+    policy_fingerprint: str | None = None,
+    policy_mtime: float | None = None,
+    context_preview: str | None = None,
+    context_sha256: str | None = None,
+    fact_provenance: Mapping[str, Any] | None = None,
+    cache_hit: bool = False,
+    files_api_cleanup: Sequence[Mapping[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Construct a deterministic, SHA-256 hash-chained adl.receipt.v2 record."""
+    """Construct a deterministic, SHA-256 hash-chained adl.receipt.v2.1 record."""
     ts = time.time() if now is None else float(now)
     cell_id = make_cell_id(recipe_id, version, shape_sha256, provider, model_requested, language)
     q_probs = (
-        dict(verdict.get("release_question_probs"))
-        if isinstance(verdict.get("release_question_probs"), Mapping) and verdict.get("release_question_probs")
-        else (
-            dict(verdict.get("question_probs"))
-            if isinstance(verdict.get("question_probs"), Mapping)
-            else {}
-        )
+        dict(verdict.get("question_probs"))
+        if isinstance(verdict.get("question_probs"), Mapping)
+        else {}
+    )
+    rel_cond_probs = (
+        dict(verdict.get("release_condition_probs"))
+        if isinstance(verdict.get("release_condition_probs"), Mapping)
+        else {}
     )
     recalibrated = bool(verdict.get("recalibrated", False))
     cal_epoch = int(verdict.get("calibrator_epoch", 1 if recalibrated else 0) or 0)
@@ -151,6 +224,9 @@ def build_receipt_v2(
         else (verdict.get("governing_prob") if not recalibrated and cal_epoch == 0 else None)
     )
     norm_contract = _normalize_verification_contract(verification_contract)
+    safe_preview: str | None = None
+    if data_classification != "restricted" and isinstance(context_preview, str) and context_preview.strip():
+        safe_preview = context_preview.strip()[:240]
     body = {
         "schema_version": RECEIPT_V2_SCHEMA,
         "prev_hash": prev_hash,
@@ -168,10 +244,12 @@ def build_receipt_v2(
         "raw_action": verdict.get("raw_action", "abstain"),
         "status": verdict.get("status", "ABSTAIN"),
         "matched_rule_id": verdict.get("matched_rule_id"),
+        "rule_kind": verdict.get("rule_kind"),
         "calibration_status": verdict.get("calibration_status", "SPECIFICATION_NOT_MODEL_EVALUATED"),
         "capped_by_calibration": bool(verdict.get("capped_by_calibration", False)),
         "governing_prob": verdict.get("governing_prob"),
         "raw_governing_prob": raw_gp,
+        "release_condition_probs": rel_cond_probs,
         "sentinel_failed": bool(verdict.get("sentinel_failed", False)),
         "recalibrated": recalibrated,
         "calibrator_epoch": cal_epoch,
@@ -181,10 +259,23 @@ def build_receipt_v2(
         "reasons": list(verdict.get("reasons", [])),
         "usage": dict(usage or {}),
         "elapsed_ms": elapsed_ms,
+        "cache_hit": bool(cache_hit),
         "execution_authorized": False,
     }
     if norm_contract is not None:
         body["verification_contract"] = norm_contract
+    if policy_fingerprint:
+        body["policy_fingerprint"] = str(policy_fingerprint)
+    if policy_mtime is not None:
+        body["policy_mtime"] = float(policy_mtime)
+    if safe_preview is not None:
+        body["context_preview"] = safe_preview
+    if context_sha256:
+        body["context_sha256"] = str(context_sha256)
+    if isinstance(fact_provenance, Mapping) and fact_provenance:
+        body["fact_provenance"] = dict(fact_provenance)
+    if files_api_cleanup:
+        body["files_api_cleanup"] = [dict(x) for x in files_api_cleanup]
     receipt_sha256 = digest(body)
     return {**body, "receipt_sha256": receipt_sha256}
 
@@ -283,52 +374,78 @@ class CalibrationLedger:
                     t_stat REAL NOT NULL,
                     report_json BLOB NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS verification_contracts (
+                    contract_id TEXT PRIMARY KEY,
+                    recipe_id TEXT NOT NULL,
+                    workspace_path TEXT NOT NULL,
+                    command_argv BLOB NOT NULL,
+                    cwd TEXT NOT NULL,
+                    expected_exit_code INTEGER NOT NULL,
+                    outcome_semantics BLOB NOT NULL,
+                    created_at REAL NOT NULL,
+                    created_by TEXT NOT NULL,
+                    contract_hmac TEXT NOT NULL
+                );
                 """
             )
-            cols = {row[1] for row in c.execute("PRAGMA table_info(cells)").fetchall()}
-            if "selected_threshold" not in cols:
-                c.execute("ALTER TABLE cells ADD COLUMN selected_threshold REAL")
-            if "certified_holm_bins_json" not in cols:
-                c.execute("ALTER TABLE cells ADD COLUMN certified_holm_bins_json BLOB")
-            ev_cols = {row[1] for row in c.execute("PRAGMA table_info(broker_test_evidence)").fetchall()}
-            for col_name, col_def in (
-                ("receipt_sha256", "TEXT"),
-                ("cell_id", "TEXT"),
-                ("derived_correct", "INTEGER NOT NULL DEFAULT 0"),
-                ("evidence_hmac", "TEXT"),
-            ):
-                if col_name not in ev_cols:
-                    c.execute(f"ALTER TABLE broker_test_evidence ADD COLUMN {col_name} {col_def}")
-            # Deduplicate any legacy multi-outcome rows before creating unique index per receipt
-            c.execute(
-                "DELETE FROM outcomes WHERE id NOT IN ("
-                "SELECT MIN(id) FROM outcomes GROUP BY receipt_sha256)"
-            )
-            c.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_outcomes_receipt_unique ON outcomes(receipt_sha256)"
-            )
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                cols = {row[1] for row in c.execute("PRAGMA table_info(cells)").fetchall()}
+                for cname, cdef in (
+                    ("selected_threshold", "REAL"),
+                    ("certified_holm_bins_json", "BLOB"),
+                ):
+                    if cname not in cols:
+                        try:
+                            c.execute(f"ALTER TABLE cells ADD COLUMN {cname} {cdef}")
+                        except sqlite3.OperationalError as err:
+                            if "duplicate column name" not in str(err).lower():
+                                raise
+                ev_cols = {row[1] for row in c.execute("PRAGMA table_info(broker_test_evidence)").fetchall()}
+                for col_name, col_def in (
+                    ("receipt_sha256", "TEXT"),
+                    ("cell_id", "TEXT"),
+                    ("derived_correct", "INTEGER"),
+                    ("evidence_hmac", "TEXT"),
+                    ("eligible_for_certification", "INTEGER NOT NULL DEFAULT 1"),
+                    ("key_id", "TEXT"),
+                ):
+                    if col_name not in ev_cols:
+                        try:
+                            c.execute(f"ALTER TABLE broker_test_evidence ADD COLUMN {col_name} {col_def}")
+                        except sqlite3.OperationalError as err:
+                            if "duplicate column name" not in str(err).lower():
+                                raise
+                out_cols = {row[1] for row in c.execute("PRAGMA table_info(outcomes)").fetchall()}
+                if "trust_tier" not in out_cols:
+                    try:
+                        c.execute("ALTER TABLE outcomes ADD COLUMN trust_tier TEXT NOT NULL DEFAULT 'A'")
+                    except sqlite3.OperationalError as err:
+                        if "duplicate column name" not in str(err).lower():
+                            raise
+                # Deduplicate any legacy multi-outcome rows before creating unique index per receipt
+                c.execute(
+                    "DELETE FROM outcomes WHERE id NOT IN ("
+                    "SELECT MIN(id) FROM outcomes GROUP BY receipt_sha256)"
+                )
+                c.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_outcomes_receipt_unique ON outcomes(receipt_sha256)"
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
 
     def _key_path(self) -> Path:
         return self.path.with_name(self.path.name + ".attest.key")
 
-    def _local_attestation_key(self) -> bytes:
-        """Load or create the private attestation key (Keychain if injected, else 0600 local file)."""
-        if self._credential_store is not None:
-            try:
-                val = self._credential_store.get("attestation-hmac")
-                if isinstance(val, str) and len(val) >= 32:
-                    return bytes.fromhex(val) if len(val) == 64 else val.encode("utf-8")
-            except Exception:
-                fresh = secrets.token_bytes(_ATTESTATION_KEY_BYTES)
-                try:
-                    self._credential_store.put("attestation-hmac", fresh.hex())
-                    return fresh
-                except Exception:
-                    pass
+    def _read_or_create_file_key(self, *, create: bool = True) -> bytes | None:
         key_path = self._key_path()
         if key_path.is_symlink():
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         if not key_path.exists():
+            if not create:
+                return None
             old = os.umask(0o077)
             try:
                 fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -349,16 +466,192 @@ class CalibrationLedger:
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         return key
 
+    def _local_attestation_key(self) -> bytes:
+        """Load or create the private attestation key (fail closed on Keychain read error; F-013)."""
+        if self._credential_store is not None:
+            try:
+                val = self._credential_store.get("attestation-hmac")
+            except Exception:
+                # Transient Keychain read error MUST NOT silently rotate the key (F-013)
+                raise AutoError("ATTESTATION_KEY_UNAVAILABLE") from None
+            if isinstance(val, str) and len(val) >= 32:
+                return bytes.fromhex(val) if len(val) == 64 else val.encode("utf-8")
+            # Absent in credential store: migrate existing file key if present, else create once
+            existing_file = self._read_or_create_file_key(create=False)
+            chosen = existing_file if existing_file is not None else secrets.token_bytes(_ATTESTATION_KEY_BYTES)
+            try:
+                self._credential_store.put("attestation-hmac", chosen.hex())
+            except Exception:
+                raise AutoError("ATTESTATION_KEY_UNAVAILABLE") from None
+            return chosen
+        key = self._read_or_create_file_key(create=True)
+        assert key is not None
+        return key
+
     def mint_human_ui_attestation(
         self,
         receipt_sha256: str,
         *,
+        correct: bool = True,
+        observed_outcome: str = "",
         secret_key: bytes | None = None,
     ) -> dict[str, str]:
-        """Mint a single-use token for one receipt. Only a local UI should ever call this."""
+        """Mint a single-use label-bound token for one receipt (F-014)."""
         key = secret_key if secret_key is not None else self._local_attestation_key()
         nonce = secrets.token_hex(16)
-        return {"nonce": nonce, "hmac": _attestation_digest(key, receipt_sha256, nonce)}
+        return {
+            "nonce": nonce,
+            "hmac": _attestation_digest(key, receipt_sha256, nonce, bool(correct), str(observed_outcome)),
+        }
+
+    def _contract_mac(
+        self,
+        *,
+        contract_id: str,
+        recipe_id: str,
+        workspace_path: str,
+        command_argv: bytes,
+        cwd: str,
+        expected_exit_code: int,
+        outcome_semantics: bytes,
+    ) -> str:
+        key = self._local_attestation_key()
+        msg = (
+            f"contract:{contract_id}:{recipe_id}:{workspace_path}:{cwd}:{int(expected_exit_code)}:"
+            f"{hashlib.sha256(command_argv).hexdigest()}:{hashlib.sha256(outcome_semantics).hexdigest()}"
+        ).encode("utf-8")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+    def create_verification_contract(
+        self,
+        *,
+        contract_id: str,
+        recipe_id: str,
+        workspace_path: str | Path,
+        command_argv: Sequence[str],
+        cwd: str | Path | None = None,
+        expected_exit_code: int = 0,
+        outcome_semantics: Mapping[str, Any] | None = None,
+        created_by: str = "console",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Register a human-authored verification contract for a (workspace, recipe) pair (F-003)."""
+        from .user_policy import _canonical_fs_path
+
+        cid = str(contract_id).strip()
+        if not _CONTRACT_ID_RE.match(cid):
+            raise AutoError("VERIFICATION_CONTRACT_INVALID")
+        argv = [str(a) for a in command_argv if isinstance(a, (str, int, float)) and str(a)]
+        if not argv or len(argv) != len(command_argv):
+            raise AutoError("VERIFICATION_CONTRACT_INVALID")
+        if isinstance(expected_exit_code, bool) or not isinstance(expected_exit_code, int):
+            raise AutoError("VERIFICATION_CONTRACT_INVALID")
+        ws_canon = str(_canonical_fs_path(workspace_path))
+        cwd_canon = str(_canonical_fs_path(cwd if cwd is not None else workspace_path))
+        sem = dict(outcome_semantics) if isinstance(outcome_semantics, Mapping) else {
+            "release_actions": ["ship", "ready_to_publish", "allow", "promote", "sufficient", "dispatch"],
+            "correct_if_release": "exit_code == expected",
+            "count_non_release": False,
+        }
+        argv_blob = canonical(argv)
+        sem_blob = canonical(sem)
+        mac = self._contract_mac(
+            contract_id=cid,
+            recipe_id=str(recipe_id),
+            workspace_path=ws_canon,
+            command_argv=argv_blob,
+            cwd=cwd_canon,
+            expected_exit_code=int(expected_exit_code),
+            outcome_semantics=sem_blob,
+        )
+        ts = time.time() if now is None else float(now)
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "INSERT INTO verification_contracts("
+                    "contract_id, recipe_id, workspace_path, command_argv, cwd, expected_exit_code, "
+                    "outcome_semantics, created_at, created_by, contract_hmac"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(contract_id) DO UPDATE SET "
+                    "recipe_id=excluded.recipe_id, workspace_path=excluded.workspace_path, "
+                    "command_argv=excluded.command_argv, cwd=excluded.cwd, "
+                    "expected_exit_code=excluded.expected_exit_code, outcome_semantics=excluded.outcome_semantics, "
+                    "created_at=excluded.created_at, created_by=excluded.created_by, contract_hmac=excluded.contract_hmac",
+                    (cid, str(recipe_id), ws_canon, argv_blob, cwd_canon, int(expected_exit_code), sem_blob, ts, str(created_by), mac),
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+        return {
+            "contract_id": cid,
+            "recipe_id": str(recipe_id),
+            "workspace_path": ws_canon,
+            "command_argv": argv,
+            "cwd": cwd_canon,
+            "expected_exit_code": int(expected_exit_code),
+            "outcome_semantics": sem,
+            "created_at": ts,
+            "created_by": str(created_by),
+        }
+
+    def get_verification_contract(self, contract_id: str) -> dict[str, Any] | None:
+        if not isinstance(contract_id, str) or not contract_id.strip():
+            return None
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT contract_id, recipe_id, workspace_path, command_argv, cwd, expected_exit_code, "
+                "outcome_semantics, created_at, created_by, contract_hmac "
+                "FROM verification_contracts WHERE contract_id = ?",
+                (contract_id.strip(),),
+            ).fetchone()
+        if not row:
+            return None
+        cid, rid, ws, argv_blob, cwd, exp_rc, sem_blob, created_at, created_by, stored_mac = row
+        expected_mac = self._contract_mac(
+            contract_id=str(cid),
+            recipe_id=str(rid),
+            workspace_path=str(ws),
+            command_argv=bytes(argv_blob),
+            cwd=str(cwd),
+            expected_exit_code=int(exp_rc),
+            outcome_semantics=bytes(sem_blob),
+        )
+        if not isinstance(stored_mac, str) or not hmac.compare_digest(stored_mac, expected_mac):
+            raise AutoError("VERIFICATION_CONTRACT_INVALID")
+        return {
+            "contract_id": str(cid),
+            "recipe_id": str(rid),
+            "workspace_path": str(ws),
+            "command_argv": list(decode(argv_blob)),
+            "cwd": str(cwd),
+            "expected_exit_code": int(exp_rc),
+            "outcome_semantics": dict(decode(sem_blob)),
+            "created_at": float(created_at),
+            "created_by": str(created_by),
+        }
+
+    def list_verification_contracts(self) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT contract_id, recipe_id, workspace_path, command_argv, cwd, expected_exit_code, "
+                "outcome_semantics, created_at, created_by FROM verification_contracts ORDER BY created_at DESC"
+            ).fetchall()
+        return [
+            {
+                "contract_id": r[0],
+                "recipe_id": r[1],
+                "workspace_path": r[2],
+                "command_argv": list(decode(r[3])),
+                "cwd": r[4],
+                "expected_exit_code": int(r[5]),
+                "outcome_semantics": dict(decode(r[6])),
+                "created_at": float(r[7]),
+                "created_by": r[8],
+            }
+            for r in rows
+        ]
 
     def _evidence_mac(
         self,
@@ -369,12 +662,13 @@ class CalibrationLedger:
         command_digest: str,
         exit_code: int,
         output_hash: str,
-        derived_correct: int,
+        derived_correct: int | None,
     ) -> str:
         key = self._local_attestation_key()
+        dc_str = "NULL" if derived_correct is None else str(int(derived_correct))
         msg = (
             f"broker-test:{evidence_hash}:{receipt_sha256}:{cell_id}:"
-            f"{command_digest}:{int(exit_code)}:{output_hash}:{int(derived_correct)}"
+            f"{command_digest}:{int(exit_code)}:{output_hash}:{dc_str}"
         ).encode("utf-8")
         return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
@@ -386,6 +680,8 @@ class CalibrationLedger:
         output_hash: str,
         receipt_sha256: str | None = None,
         expected_exit_code: int = 0,
+        derived_correct_override: bool | None = None,
+        eligible_for_certification: bool = True,
         now: float | None = None,
     ) -> str:
         """Store a cryptographically signed test result the broker itself observed, bound to a receipt."""
@@ -399,9 +695,15 @@ class CalibrationLedger:
         ):
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         ts = time.time() if now is None else float(now)
-        derived_correct = 1 if int(exit_code) == int(expected_exit_code) else 0
+        if not eligible_for_certification:
+            derived_correct: int | None = None
+        elif derived_correct_override is not None:
+            derived_correct = 1 if derived_correct_override else 0
+        else:
+            derived_correct = 1 if int(exit_code) == int(expected_exit_code) else 0
         bound_receipt = str(receipt_sha256).strip() if isinstance(receipt_sha256, str) and receipt_sha256.strip() else ""
         bound_cell = ""
+        kid = _key_id(self._local_attestation_key())
         with self._conn() as c:
             if bound_receipt:
                 rrow = c.execute(
@@ -418,6 +720,7 @@ class CalibrationLedger:
                 "exit_code": exit_code,
                 "output_hash": output_hash,
                 "derived_correct": derived_correct,
+                "eligible_for_certification": bool(eligible_for_certification),
                 "recorded_at": ts,
                 "nonce": secrets.token_hex(8),
             })
@@ -433,8 +736,8 @@ class CalibrationLedger:
             c.execute(
                 "INSERT INTO broker_test_evidence("
                 "evidence_hash, receipt_sha256, cell_id, command_digest, exit_code, "
-                "output_hash, derived_correct, evidence_hmac, recorded_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "output_hash, derived_correct, evidence_hmac, eligible_for_certification, key_id, recorded_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     evidence_hash,
                     bound_receipt or None,
@@ -444,6 +747,8 @@ class CalibrationLedger:
                     output_hash,
                     derived_correct,
                     ev_mac,
+                    1 if eligible_for_certification else 0,
+                    kid,
                     ts,
                 ),
             )
@@ -456,7 +761,7 @@ class CalibrationLedger:
         receipt_sha256: str,
         timeout_seconds: float = 120.0,
     ) -> dict[str, Any]:
-        """Execute a pre-bound deterministic test contract inside the trusted broker boundary."""
+        """Execute a pre-bound deterministic test contract inside the trusted broker boundary (F-003)."""
         import subprocess as _subprocess
 
         argv = [str(a) for a in cmd_args if str(a)]
@@ -464,7 +769,6 @@ class CalibrationLedger:
             raise AutoError("TEST_COMMAND_REQUIRED")
         if not isinstance(receipt_sha256, str) or not receipt_sha256.strip():
             raise AutoError("RECEIPT_NOT_FOUND")
-        # Verify receipt exists AND carries an immutable pre-decision verification_contract
         with self._conn() as c:
             row = c.execute(
                 "SELECT cell_id, body FROM receipts WHERE receipt_sha256 = ?",
@@ -488,28 +792,57 @@ class CalibrationLedger:
         if isinstance(expected_rc, bool) or not isinstance(expected_rc, int):
             raise AutoError("VERIFICATION_CONTRACT_INVALID")
 
-        proc = _subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=float(timeout_seconds),
-            check=False,
-        )
+        # F-003: Refuse if git tree changed since decision receipt was recorded
+        bound_tree = contract.get("git_tree_sha256")
+        run_cwd = contract.get("cwd") or contract.get("workspace_path")
+        if isinstance(bound_tree, str) and bound_tree and isinstance(run_cwd, str) and run_cwd:
+            current_tree = compute_git_tree_sha256(run_cwd)
+            if current_tree != bound_tree:
+                raise AutoError("TEST_TREE_CHANGED")
+
+        try:
+            proc = _subprocess.run(
+                argv,
+                cwd=str(run_cwd) if isinstance(run_cwd, str) and run_cwd and Path(run_cwd).is_dir() else None,
+                capture_output=True,
+                text=True,
+                timeout=float(timeout_seconds),
+                check=False,
+            )
+        except _subprocess.TimeoutExpired:
+            raise AutoError("TEST_TIMEOUT") from None
+
         cmd_digest = digest(argv)
         out_hash = digest((proc.stdout or "") + (proc.stderr or ""))
+        semantics = contract.get("outcome_semantics") if isinstance(contract.get("outcome_semantics"), Mapping) else None
+        raw_action = str(body.get("raw_action") or body.get("action") or "")
+        actual_action = str(body.get("action") or "")
+        eligible = True
+        if semantics is not None:
+            rel_actions = {str(a) for a in (semantics.get("release_actions") or ())}
+            count_non_rel = bool(semantics.get("count_non_release", False))
+            is_release = (actual_action in rel_actions) or (
+                bool(body.get("capped_by_calibration")) and raw_action in rel_actions
+            )
+            if not is_release and not count_non_rel:
+                eligible = False
+
+        derived_correct: bool | None = (int(proc.returncode) == int(expected_rc)) if eligible else None
         ev_hash = self.record_broker_test_evidence(
             command_digest=cmd_digest,
             exit_code=int(proc.returncode),
             output_hash=out_hash,
             receipt_sha256=receipt_sha256.strip(),
             expected_exit_code=int(expected_rc),
+            derived_correct_override=derived_correct,
+            eligible_for_certification=eligible,
         )
-        derived_correct = int(proc.returncode) == int(expected_rc)
         return {
-            "ok": derived_correct,
+            "ok": bool(int(proc.returncode) == int(expected_rc)),
             "exit_code": int(proc.returncode),
             "expected_exit_code": int(expected_rc),
             "derived_correct": derived_correct,
+            "eligible_for_certification": eligible,
             "receipt_sha256": receipt_sha256.strip(),
             "attestation": {
                 "evidence_hash": ev_hash,
@@ -518,8 +851,31 @@ class CalibrationLedger:
                 "exit_code": int(proc.returncode),
                 "output_hash": out_hash,
                 "derived_correct": derived_correct,
+                "eligible_for_certification": eligible,
             },
         }
+
+    def has_verified_passing_test_evidence(self, workspace_path: str | Path | None = None, *, max_age_seconds: float = 3600.0) -> bool:
+        """Return True iff broker observed a passing test evidence row for the current workspace tree."""
+        cutoff = time.time() - max(1.0, float(max_age_seconds))
+        cur_tree = compute_git_tree_sha256(workspace_path) if workspace_path else None
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT e.exit_code, e.derived_correct, r.body "
+                "FROM broker_test_evidence e LEFT JOIN receipts r ON e.receipt_sha256 = r.receipt_sha256 "
+                "WHERE e.recorded_at >= ? ORDER BY e.recorded_at DESC LIMIT 20",
+                (cutoff,),
+            ).fetchall()
+        for rc, dc, raw_body in rows:
+            if int(rc) != 0:
+                continue
+            if cur_tree is not None and raw_body:
+                body = decode(raw_body)
+                vc = body.get("verification_contract") if isinstance(body, Mapping) else None
+                if isinstance(vc, Mapping) and vc.get("git_tree_sha256") and vc.get("git_tree_sha256") != cur_tree:
+                    continue
+            return True
+        return False
 
     def append_receipt(
         self,
@@ -536,9 +892,16 @@ class CalibrationLedger:
         data_classification: str = "restricted",
         language: str = "en",
         verification_contract: Mapping[str, Any] | None = None,
+        policy_fingerprint: str | None = None,
+        policy_mtime: float | None = None,
+        context_preview: str | None = None,
+        context_sha256: str | None = None,
+        fact_provenance: Mapping[str, Any] | None = None,
+        cache_hit: bool = False,
+        files_api_cleanup: Sequence[Mapping[str, Any]] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Atomically append a hash-chained adl.receipt.v2 record."""
+        """Atomically append a hash-chained adl.receipt.v2.1 record."""
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
             try:
@@ -558,6 +921,13 @@ class CalibrationLedger:
                     data_classification=data_classification,
                     language=language,
                     verification_contract=verification_contract,
+                    policy_fingerprint=policy_fingerprint,
+                    policy_mtime=policy_mtime,
+                    context_preview=context_preview,
+                    context_sha256=context_sha256,
+                    fact_provenance=fact_provenance,
+                    cache_hit=cache_hit,
+                    files_api_cleanup=files_api_cleanup,
                     now=now,
                 )
                 body_no_hash = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
@@ -649,26 +1019,53 @@ class CalibrationLedger:
                 "cell_id": cid,
                 "recipe_id": rid,
                 "recorded_at": rec_at,
+                "schema_version": body.get("schema_version"),
                 "action": body.get("action"),
+                "raw_action": body.get("raw_action"),
                 "status": body.get("status"),
+                "rule_kind": body.get("rule_kind"),
                 "calibration_status": body.get("calibration_status"),
                 "governing_prob": body.get("governing_prob"),
+                "context_preview": body.get("context_preview"),
+                "context_sha256": body.get("context_sha256"),
+                "data_classification": body.get("data_classification"),
+                "cache_hit": bool(body.get("cache_hit", False)),
                 "sentinel_failed": bool(body.get("sentinel_failed", False)),
                 "recalibrated": bool(body.get("recalibrated", False)),
             })
         return out
 
-    def get_cell_outcomes_with_receipts(self, cell_id: str) -> list[dict[str, Any]]:
+    def get_cell_outcomes_with_receipts(
+        self,
+        cell_id: str,
+        *,
+        for_certification: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._conn() as c:
             rows = c.execute(
-                "SELECT o.receipt_sha256, o.correct, o.label_source, o.recorded_at, r.body "
+                "SELECT o.receipt_sha256, o.correct, o.label_source, o.recorded_at, r.body, o.trust_tier "
                 "FROM outcomes o JOIN receipts r ON o.receipt_sha256 = r.receipt_sha256 "
                 "WHERE o.cell_id = ? ORDER BY o.id ASC",
                 (cell_id,),
             ).fetchall()
         out: list[dict[str, Any]] = []
-        for rsha, correct, source, rec_at, raw_body in rows:
+        for rsha, correct, source, rec_at, raw_body, trust_tier in rows:
             body = decode(raw_body)
+            schema_v = str(body.get("schema_version") or "adl.receipt.v2")
+            tier = str(trust_tier or ("A" if source in TIER_A_LABEL_SOURCES else "B"))
+            cache_hit = bool(body.get("cache_hit", False))
+            rule_kind = body.get("rule_kind")
+            if for_certification:
+                # F-020 / STRAT-01 / STRAT-07: exclude pre-2.1 receipts, cache hits, Tier-B labels,
+                # and non-release receipts when certifying release precision.
+                if schema_v != RECEIPT_V2_SCHEMA:
+                    continue
+                if cache_hit:
+                    continue
+                if tier != "A":
+                    continue
+                if rule_kind is not None and rule_kind not in ("release", "router"):
+                    continue
             gp = body.get("governing_prob")
             parsed_gp = float(gp) if isinstance(gp, (int, float)) and not isinstance(gp, bool) else None
             recalibrated = bool(body.get("recalibrated", False))
@@ -680,6 +1077,16 @@ class CalibrationLedger:
                 parsed_raw_gp = parsed_gp
             else:
                 parsed_raw_gp = None
+            rel_cond_raw = body.get("release_condition_probs")
+            parsed_rel_cond = (
+                {
+                    str(ck): float(cv)
+                    for ck, cv in rel_cond_raw.items()
+                    if isinstance(cv, (int, float)) and not isinstance(cv, bool)
+                }
+                if isinstance(rel_cond_raw, Mapping)
+                else {}
+            )
             q_probs = body.get("question_probs")
             parsed_qprobs = (
                 {
@@ -705,9 +1112,14 @@ class CalibrationLedger:
                 "receipt_sha256": rsha,
                 "correct": bool(correct),
                 "label_source": source,
+                "trust_tier": tier,
+                "schema_version": schema_v,
+                "rule_kind": rule_kind,
+                "cache_hit": cache_hit,
                 "recorded_at": rec_at,
                 "governing_prob": parsed_gp,
                 "raw_governing_prob": parsed_raw_gp,
+                "release_condition_probs": parsed_rel_cond,
                 "question_probs": parsed_qprobs,
                 "raw_question_probs": parsed_raw_qprobs,
                 "recalibrated": recalibrated,
@@ -908,7 +1320,15 @@ class CalibrationLedger:
             raise AutoError("OUTCOME_SELF_LABELING_FORBIDDEN")
         if source not in ALLOWED_LABEL_SOURCES:
             raise AutoError("OUTCOME_LABEL_SOURCE_INVALID")
-        token_hash = self._verify_attestation(source, receipt_sha256, attestation, secret_key)
+        token_hash = self._verify_attestation(
+            source,
+            receipt_sha256,
+            attestation,
+            secret_key,
+            correct=bool(correct),
+            observed_outcome=str(observed_outcome),
+        )
+        trust_tier = "A" if source in TIER_A_LABEL_SOURCES else "B"
         ts = time.time() if now is None else float(now)
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -921,19 +1341,25 @@ class CalibrationLedger:
                 cell_id = row[0]
                 if source == "deterministic_test":
                     ev_row = c.execute(
-                        "SELECT receipt_sha256, cell_id, command_digest, exit_code, output_hash, derived_correct, evidence_hmac "
+                        "SELECT receipt_sha256, cell_id, command_digest, exit_code, output_hash, "
+                        "derived_correct, evidence_hmac, eligible_for_certification, key_id "
                         "FROM broker_test_evidence WHERE evidence_hash = ?",
                         (token_hash,),
                     ).fetchone()
                     if not ev_row:
                         raise AutoError("OUTCOME_ATTESTATION_INVALID")
-                    ev_rsha, ev_cid, ev_cmd, ev_rc, ev_out, ev_corr, ev_mac = ev_row
+                    ev_rsha, ev_cid, ev_cmd, ev_rc, ev_out, ev_corr, ev_mac, ev_elig, ev_kid = ev_row
                     if not ev_rsha or str(ev_rsha) != receipt_sha256:
                         raise AutoError("OUTCOME_ATTESTATION_RECEIPT_MISMATCH")
                     if ev_cid and str(ev_cid) != str(cell_id):
                         raise AutoError("OUTCOME_ATTESTATION_RECEIPT_MISMATCH")
+                    if ev_elig == 0 or ev_corr is None:
+                        raise AutoError("OUTCOME_NOT_CERTIFIABLE")
                     if bool(ev_corr) != bool(correct):
                         raise AutoError("OUTCOME_ATTESTATION_LABEL_MISMATCH")
+                    cur_kid = _key_id(self._local_attestation_key())
+                    if ev_kid and str(ev_kid) != cur_kid:
+                        raise AutoError("ATTESTATION_KEY_ROTATED")
                     expected_mac = self._evidence_mac(
                         evidence_hash=token_hash,
                         receipt_sha256=str(ev_rsha),
@@ -960,14 +1386,19 @@ class CalibrationLedger:
                     raise AutoError("RECEIPT_ALREADY_LABELED")
                 try:
                     c.execute(
-                        "INSERT INTO outcomes(receipt_sha256, cell_id, observed_outcome, correct, label_source, recorded_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, source, ts),
+                        "INSERT INTO outcomes(receipt_sha256, cell_id, observed_outcome, correct, label_source, trust_tier, recorded_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, source, trust_tier, ts),
                     )
                 except sqlite3.IntegrityError:
                     raise AutoError("RECEIPT_ALREADY_LABELED") from None
                 c.execute("COMMIT")
-                return {"receipt_sha256": receipt_sha256, "cell_id": cell_id, "correct": bool(correct)}
+                return {
+                    "receipt_sha256": receipt_sha256,
+                    "cell_id": cell_id,
+                    "correct": bool(correct),
+                    "trust_tier": trust_tier,
+                }
             except Exception:
                 c.execute("ROLLBACK")
                 raise
@@ -978,8 +1409,11 @@ class CalibrationLedger:
         receipt_sha256: str,
         attestation: Mapping[str, Any] | None,
         secret_key: bytes | None,
+        *,
+        correct: bool = True,
+        observed_outcome: str = "",
     ) -> str:
-        """Check the proof for a label and return the single-use key it consumes."""
+        """Check the label-bound proof for an outcome and return the single-use key it consumes (F-014)."""
         if not isinstance(attestation, Mapping):
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         if source == "deterministic_test":
@@ -994,7 +1428,8 @@ class CalibrationLedger:
         if not isinstance(receipt_sha256, str):
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         key = secret_key if secret_key is not None else self._local_attestation_key()
-        if not hmac.compare_digest(_attestation_digest(key, receipt_sha256, nonce), mac):
+        expected = _attestation_digest(key, receipt_sha256, nonce, bool(correct), str(observed_outcome))
+        if not hmac.compare_digest(expected, mac):
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         return _token_hash(receipt_sha256, nonce, mac)
 

@@ -233,16 +233,16 @@ def test_pass2_02_and_crit_02_multi_item_incomplete_refusal_and_modality_guards(
     assert res_media_batch["status"] == "ABSTAIN_MEDIA_REQUIRED"
     assert "MULTI_ITEM_MEDIA_UNSUPPORTED" in res_media_batch["reasons"]
 
-    # CRIT-02: Wrong modality (PNG passed to video recipe `media.reel-qa`) MUST abstain cleanly!
+    # CRIT-02 / F-018: Wrong modality (PNG passed to video recipe `media.reel-qa`) refuses fail-closed!
     png = tmp_path / "img.png"
     png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
-    res_wrong_mod = dispatch_v2(
-        "decide_run",
-        {"recipe": "media.reel-qa", "input": "inspect", "files": [str(png)]},
-        base=tmp_path,
-        policy_override=pol,
-    )
-    assert res_wrong_mod["status"] == "ABSTAIN_MEDIA_REQUIRED"
+    with pytest.raises(AutoError, match="MEDIA_MODALITY_MISMATCH:video"):
+        dispatch_v2(
+            "decide_run",
+            {"recipe": "media.reel-qa", "input": "inspect", "files": [str(png)]},
+            base=tmp_path,
+            policy_override=pol,
+        )
 
     # PASS2-02: Multi-item refuses DECIDED if provider drops any item's answer
     class _PartialGD2:
@@ -313,7 +313,7 @@ def test_gth_01_active_mcp_elicitation_and_detached_cli_console(tmp_path: Path) 
 
         # 2. Active MCP `elicitation/create` round-trip when client advertises capabilities.elicitation
         proc = subprocess.Popen(
-            [str(launcher)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+            [str(launcher)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=str(tmp_path)
         )
         try:
             proc.stdin.write((json.dumps({
@@ -387,8 +387,8 @@ def test_new_01_and_high_07_canonical_snapshot_and_single_outcome_per_receipt(tm
         provider=GD2_MODEL, model_requested=GD2_MODEL, model_served=None,
         verdict={"action": "verify", "raw_action": "ship", "status": "DECIDED", "governing_prob": 0.91},
     )
-    a1 = cal.mint_human_ui_attestation(rec["receipt_sha256"])
-    a2 = cal.mint_human_ui_attestation(rec["receipt_sha256"])
+    a1 = cal.mint_human_ui_attestation(rec["receipt_sha256"], correct=True, observed_outcome="ok")
+    a2 = cal.mint_human_ui_attestation(rec["receipt_sha256"], correct=True, observed_outcome="ok2")
     cal.record_outcome(receipt_sha256=rec["receipt_sha256"], observed_outcome="ok", correct=True, label_source="human_ui", attestation=a1)
     with pytest.raises(AutoError, match="RECEIPT_ALREADY_LABELED"):
         cal.record_outcome(receipt_sha256=rec["receipt_sha256"], observed_outcome="ok2", correct=True, label_source="human_ui", attestation=a2)
@@ -396,9 +396,10 @@ def test_new_01_and_high_07_canonical_snapshot_and_single_outcome_per_receipt(tm
 
 def test_gth_04_weekly_media_smoke_cli_and_install_agent(tmp_path: Path) -> None:
     agents_dir = tmp_path / "LaunchAgents"
-    assert cli_v2_main(["canary", "install-media-agent", "--qdecide-path", "/usr/local/bin/qdecide", "--launch-agents-dir", str(agents_dir)]) == 0
+    real_qdecide = ROOT / "plugins" / "qualixar-jev-decision-layer" / "scripts" / "qdecide"
+    assert cli_v2_main(["canary", "install-media-agent", "--qdecide-path", str(real_qdecide), "--launch-agents-dir", str(agents_dir)]) == 0
     plist = (agents_dir / "ai.qualixar.decision-layer.media-smoke.plist").read_text(encoding="utf-8")
-    assert "run-media" in plist and "/usr/local/bin/qdecide" in plist and "<string>live</string>" in plist
+    assert "run-media" in plist and str(real_qdecide.resolve()) in plist and "<string>live</string>" in plist
     # Stub mode runs cleanly from packaged jev_auto.v2.media_harness with ZERO DB creation
     absent_base = tmp_path / "absent_stub_state"
     assert cli_v2_main(["canary", "run-media", "--mode", "stub", "--base", str(absent_base)]) == 0

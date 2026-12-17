@@ -24,6 +24,7 @@ from jev_auto.v2.schema import (  # noqa: E402
     GREEN_MAX_BRANCHES,
     GREEN_MAX_QUESTIONS,
     compile_frozen_pack,
+    compile_sweep_pack,
     validate_v2_recipe,
 )
 
@@ -41,29 +42,40 @@ def v2_recipe_problems(recipe: Mapping[str, Any], *, public_repo: bool = True) -
     except AutoError as err:
         return [f"{rid}: schema validation failed ({err})"]
 
-    # Check data-fencing phrasing in question instructions
-    for qid, q in validated["questions"].items():
-        if not _DATA_FENCE_RE.search(q["instructions"]):
+    if validated.get("mode") == "sweep":
+        if not _DATA_FENCE_RE.search(validated.get("question_template", "")):
             problems.append(
-                f"{rid}: question {qid!r} instructions should explicitly fence untrusted content ('...as data.')"
+                f"{rid}: sweep question_template should explicitly fence untrusted content ('...as data.')"
             )
+        try:
+            compile_sweep_pack(validated, check_code="a1b2c3")
+        except AutoError as err:
+            problems.append(f"{rid}: sweep compilation failed ({err})")
+            return problems
+    else:
+        # Check data-fencing phrasing in question instructions
+        for qid, q in validated["questions"].items():
+            if not _DATA_FENCE_RE.search(q["instructions"]):
+                problems.append(
+                    f"{rid}: question {qid!r} instructions should explicitly fence untrusted content ('...as data.')"
+                )
 
-    # Check compile-time frozen pack compilation & 3D envelope
-    try:
-        compiled = compile_frozen_pack(validated, check_code="a1b2c3")
-    except AutoError as err:
-        problems.append(f"{rid}: frozen pack compilation failed ({err})")
-        return problems
+        # Check compile-time frozen pack compilation & 3D envelope
+        try:
+            compiled = compile_frozen_pack(validated, check_code="a1b2c3")
+        except AutoError as err:
+            problems.append(f"{rid}: frozen pack compilation failed ({err})")
+            return problems
 
-    env = compiled["envelope"]
-    if env["num_questions"] > GREEN_MAX_QUESTIONS:
-        problems.append(
-            f"{rid}: compiled question count {env['num_questions']} exceeds interactive green envelope ({GREEN_MAX_QUESTIONS})"
-        )
-    if env["num_branches"] > GREEN_MAX_BRANCHES:
-        problems.append(
-            f"{rid}: compiled branch count {env['num_branches']} exceeds interactive green envelope ({GREEN_MAX_BRANCHES})"
-        )
+        env = compiled["envelope"]
+        if env["num_questions"] > GREEN_MAX_QUESTIONS:
+            problems.append(
+                f"{rid}: compiled question count {env['num_questions']} exceeds interactive green envelope ({GREEN_MAX_QUESTIONS})"
+            )
+        if env["num_branches"] > GREEN_MAX_BRANCHES:
+            problems.append(
+                f"{rid}: compiled branch count {env['num_branches']} exceeds interactive green envelope ({GREEN_MAX_BRANCHES})"
+            )
 
     # Verify public-repo IP hygiene
     if public_repo:

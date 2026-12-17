@@ -2,6 +2,12 @@
   "qualixar-jev": {
     "PreInvocation": [
       {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}
+    ],
+    "PreToolUse": [
+      {"type": "command", "command": "./scripts/launch-agy-hook", "matcher": ".*", "timeout": 5}
+    ],
+    "Stop": [
+      {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}
     ]
   }
 }

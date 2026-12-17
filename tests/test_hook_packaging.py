@@ -27,7 +27,7 @@ class HookPackagingTests(unittest.TestCase):
         config_path = PORTABLE / overlay["hooks"]
         self.assertTrue(config_path.is_file())
         hooks = json.loads(config_path.read_text())["hooks"]
-        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse"})
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse", "Stop"})
         self.assertNotIn("PreToolUse", hooks)
 
     def test_codex_build_rejects_stale_legacy_hook_path(self):

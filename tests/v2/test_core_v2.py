@@ -301,7 +301,9 @@ class ReceiptAndCalibrationLedgerTests(unittest.TestCase):
 
             # Record 59 zero-error human_ui attested outcomes -> exact Clopper-Pearson LCB >= 0.95 -> CERTIFIED
             for r in receipts:
-                att = ledger.mint_human_ui_attestation(r["receipt_sha256"])
+                att = ledger.mint_human_ui_attestation(
+                    r["receipt_sha256"], correct=True, observed_outcome="tool_alpha"
+                )
                 ledger.record_outcome(
                     receipt_sha256=r["receipt_sha256"],
                     observed_outcome="tool_alpha",

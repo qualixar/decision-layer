@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from ..common import canonical, decode
+from ..common import canonical, decode, home_root as _home_root
 from .loop_watch import LoopWatch, LoopWatchState, WatchEvent
 from .user_policy import resolve_effective_policy
 
@@ -230,6 +230,33 @@ def _save_loop_state(state_dir: Path, state_file: Path, state: LoopWatchState) -
                 pass
 
 
+def _resolve_loop_state_dir(
+    event: Mapping[str, Any],
+    state_dir_override: Path | None,
+    base: Path | None = None,
+) -> Path:
+    """Resolve persistent per-session directory for LoopWatchState across hook subprocesses (F-032)."""
+    explicit = _resolve_state_dir(event, state_dir_override)
+    if explicit is not None:
+        return explicit
+    env_dir = os.environ.get("JEV_HOOK_STATE_DIR", "").strip()
+    if env_dir and "\x00" not in env_dir:
+        root = Path(env_dir)
+    else:
+        root = (Path(base) if base is not None else _home_root()) / "hook_watch"
+    sess = str(
+        event.get("session_id")
+        or event.get("sessionId")
+        or event.get("conversationId")
+        or event.get("turn_id")
+        or event.get("cwd")
+        or event.get("workspacePath")
+        or "default"
+    )
+    key = hashlib.sha256(sess.encode("utf-8", errors="replace")).hexdigest()[:16]
+    return root / key
+
+
 def handle_loop_event(
     event: Any,
     *,
@@ -239,25 +266,22 @@ def handle_loop_event(
     """Evaluate a deterministic Tier 0 TRACEPROBE event inside the existing hook process.
 
     Zero cloud network calls. Persists per-conversation LoopWatchState atomically in
-    scratch dir and emits an advisory `systemMessage` cue only when a structural
-    predicate fires. Never auto-approves, never overrides native host permissions,
-    and NEVER mints calibration ground-truth evidence from untrusted stdin hook JSON
-    (deterministic test evidence is minted exclusively by `qdecide test-run` inside
-    the broker's own subprocess execution boundary).
+    scratch dir (or persistent hook_watch dir) and emits an advisory `systemMessage` cue
+    only when a structural predicate fires. Never auto-approves, never overrides native
+    host permissions, and NEVER mints calibration ground-truth evidence from untrusted
+    stdin hook JSON.
     """
-    _ = base
     if not isinstance(event, Mapping):
         return {}
-    state_dir = _resolve_state_dir(event, state_dir_override)
-    state_file = (state_dir / LOOP_STATE_FILENAME) if state_dir is not None else None
-    state = _load_loop_state(state_file) if state_file is not None else LoopWatchState()
+    state_dir = _resolve_loop_state_dir(event, state_dir_override, base=base)
+    state_file = state_dir / LOOP_STATE_FILENAME
+    state = _load_loop_state(state_file)
 
     watcher = LoopWatch(state)
     watch_ev = WatchEvent.from_mapping(event)
     res = watcher.observe(watch_ev)
 
-    if state_dir is not None and state_file is not None:
-        _save_loop_state(state_dir, state_file, watcher.state)
+    _save_loop_state(state_dir, state_file, watcher.state)
 
     if not res["triggered"]:
         return {}

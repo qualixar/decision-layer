@@ -20,9 +20,10 @@ _ADVISORY = " Its answers are advisory and never replace native permissions or c
 
 
 def _is_loop_watch_event(event: dict[str, Any]) -> bool:
-    if event.get("hook_event_name") in ("PostToolUse", "Stop"):
+    ev_name = event.get("hook_event_name") or event.get("eventName") or event.get("event_type")
+    if ev_name in ("PreToolUse", "PostToolUse", "Stop"):
         return True
-    if any(k in event for k in ("tool_name", "toolName", "event_type", "loopWatchEvent")):
+    if any(k in event for k in ("tool_name", "toolName", "toolInput", "tool_input", "event_type", "loopWatchEvent")):
         return True
     return False
 
@@ -33,7 +34,14 @@ def handle(event: Any, *, binding_loader: Callable[[Path], dict[str, Any]] = enr
     if _is_loop_watch_event(event):
         try:
             from .v2.agy_hook_v2 import handle_loop_event
-            return handle_loop_event(event)
+            res = handle_loop_event(event)
+            # Strictly advisory: never emit permissionDecision or permissionOverrides
+            if isinstance(res, dict) and res.get("injectSteps"):
+                out: dict[str, Any] = {"injectSteps": res["injectSteps"]}
+                if isinstance(res.get("loop_watch"), dict):
+                    out["loop_watch"] = res["loop_watch"]
+                return out
+            return {}
         except Exception:
             return {}
     if type(event.get("invocationNum")) is not int or event["invocationNum"] != 0:

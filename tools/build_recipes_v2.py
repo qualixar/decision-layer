@@ -33,7 +33,7 @@ _PRIVATE_HOME_RE = re.compile(
 import recipe_contract_v2  # noqa: E402  — puts the runtime package on sys.path
 
 from jev_auto.common import AutoError  # noqa: E402
-from jev_auto.v2.schema import compile_frozen_pack  # noqa: E402
+from jev_auto.v2.schema import compile_frozen_pack, compile_sweep_pack  # noqa: E402
 from recipe_contract_v2 import v2_recipe_problems  # noqa: E402
 
 
@@ -100,7 +100,10 @@ def _collect() -> list[tuple[str, dict[str, Any], str, dict[str, Any]]]:
             _fail(f"duplicate id {rid}: {_rel(path)} and {_rel(seen[rid])}")
         seen[rid] = path
         try:
-            compiled = compile_frozen_pack(recipe, check_code=CHECK_CODE)
+            if recipe.get("mode") == "sweep":
+                compiled = compile_sweep_pack(recipe, check_code=CHECK_CODE)
+            else:
+                compiled = compile_frozen_pack(recipe, check_code=CHECK_CODE)
         except AutoError as err:
             _fail(f"{_rel(path)}: compile failed ({_safe(str(err))})")
         rows.append((rid, recipe, str(compiled["shape_sha256"]), dict(compiled["envelope"])))

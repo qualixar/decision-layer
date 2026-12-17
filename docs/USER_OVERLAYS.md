@@ -1,6 +1,6 @@
 # User overlay packs
 
-An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 12 starter recipes do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
+An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 15 starter recipes (12 single-shot and 3 structured sweeps) do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
 
 A pack lives on your computer, is read only by you, and is checked before it is used. It can add a recipe. It cannot replace a built-in recipe, widen your data policy, or authorize an action.
 
@@ -92,7 +92,8 @@ A file may hold one recipe object, as above, or an object with a `recipes` list 
 | `status` | `SPECIFICATION_NOT_MODEL_EVALUATED` (the default), `SHADOW`, `CERTIFIED` or `SUSPENDED`. A new recipe starts as the first one |
 | `allowed_actions` | 1 to 64 actions, and it must include `abstain` |
 | `high_impact_actions` | Optional. Actions that need the counterfactual provenance check. Each must also be in `allowed_actions` |
-| `questions` | 1 to 64 questions for interactive recipes, or up to 100 questions for offline/multi-item recipes (plus 2 automatic `CHECK CODE` sentinels). Each question is a `noul` (yes/no probability), a `choice` (2 to 64 options) or a `score` (3 to 10 levels). Each carries instructions that tell the model to treat supplied material as data |
+| `questions` | 1 to 64 questions for interactive recipes, up to 100 questions for offline/multi-item recipes, or up to 998 grid questions in `"mode": "sweep"` (plus 2 automatic `CHECK CODE` sentinels). Each question ID is at most 54 characters so derived multi-item and reversed twin keys stay within Gemini Decision 2's 64-character limit. Each question is a `noul` (yes/no probability), a `choice` (2 to 64 options) or a `score` (3 to 10 levels). Each carries instructions that tell the model to treat supplied material as data |
+| `fact_producers` | Optional declarative measurement producers (`ffmpeg_color_fraction`, `ffmpeg_black_frames`, `ffmpeg_freeze`, `ffmpeg_loudness`, `ffmpeg_ssim_to_reference`, `image_dimensions`, `ocr_region_text`) executed locally by the broker on admitted media files. High-impact `release` rules must read broker-measured facts rather than `caller_facts` |
 | `rules` | 1 to 128 rules, each with a unique `id`, a `kind` of `restrain` or `release`, a `when` condition, an `action` and an optional `reason` |
 
 **Why recipe caps are narrower than the raw provider API.** Gemini Decision 2 accepts up to 255 options on `choice` and 255 levels on `score`, and up to 1,000 questions in a single request. Qualixar Decision Layer deliberately caps `choice` at **64 options**, `score` at **3 to 10 levels** (rejecting `K=2`, where a `noul` question is the right type), interactive packs at **64 questions** (32,768-token envelope), and offline multi-item packs at **100 questions** (plus 2 sentinels, evaluated in one HTTP call — not a provider job queue). Tighter caps keep probability distributions inspectable, prevent prompt dilution, and keep spend predictable.

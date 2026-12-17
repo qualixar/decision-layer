@@ -10,9 +10,9 @@ Harnesses expose different plugin, hook, and tool surfaces. Four adapters includ
 
 | Harness | Adapter | Surface it attaches to |
 |---|---|---|
-| Codex | `jev_auto/hooks.py`, `hooks/codex-hooks.json` | Optional `PostToolUse` matcher over documented read-only tools; native hook trust and firing require separate evidence |
-| Claude Code | `jev_auto/claude_hook.py`, `hooks/claude-hooks.json` | Claude-specific hook and plugin MCP surfaces. Uses `${CLAUDE_PLUGIN_ROOT}`, not `${PLUGIN_ROOT}`; hook behavior depends on native trust and settings |
-| Antigravity | `jev_auto/agy_hook.py`, root `hooks.json` | `PreInvocation` advisory only. Deliberately not `PreToolUse`, whose documented contract requires a permission decision |
+| Codex | `jev_auto/codex_hook_v2.py` + `jev_auto/hooks.py`, `hooks/codex-hooks.json` | Advisory `PostToolUse` and `Stop` loop-watch cues (`hookSpecificOutput.additionalContext`) alongside v1 Laya reduction |
+| Claude Code | `jev_auto/claude_hook.py`, `hooks/claude-hooks.json` | Claude-specific hook and plugin MCP surfaces (`PostToolUse` JSON `additionalContext`; `Stop` defers cues to `UserPromptSubmit`). Uses `${CLAUDE_PLUGIN_ROOT}`, not `${PLUGIN_ROOT}` |
+| Antigravity | `jev_auto/agy_hook.py`, root `hooks.json` | Advisory `PreInvocation`, `PreToolUse`, and `Stop` emitting `injectSteps` only (never `permissionDecision` or `permissionOverrides`) |
 | Hermes | `jev_auto/hermes_hook.py`, `jev_auto/hermes_tool.py` | Separate hook and tool entry points |
 | VS Code | `jev_auto/vscode_adapter.py` | No hook surface at all. Registers the stdio launcher as a workspace MCP server in `.vscode/mcp.json` |
 
@@ -176,6 +176,18 @@ Answers are advisory. They never replace judgment, the permission prompt, tests 
 | **VS Code** | Adapter writes a valid `.vscode/mcp.json` against the documented `servers` format; merge, refusal and symlink behaviour covered by tests. The registered server uses the shared enrollment binding | No live Copilot agent-mode turn has been run. No extension ships; registration is the whole integration. `native_status` remains `NOT_RUN` |
 
 `native_adapter` in the host inventory means this package ships a shim for that harness. It is derived from files in this repository and never from probing a host, and it is not a conformance claim — `native_status` stays `NOT_RUN` for every row until someone runs one.
+
+## Host consent and hook-delivery matrix (v2.0.0)
+
+Generated and verified locally by `python3 tools/host_consent_matrix.py`:
+
+| Harness | v2 MCP Surface | Consent / Elicitation | Approval UI | Loop-Watch Hook Delivery |
+|---|---|---|---|---|
+| **Claude Code** | 3 tools (`decide_route`, `decide_run`, `decide_record`) | optional (`allow_once`/`deny` only; console fallback) | `ui://qualixar-decision/approval/<id>` + `approval_url` | Verified via launcher (`PostToolUse` JSON `additionalContext`; `Stop` defers to `UserPromptSubmit`) |
+| **Codex** | 3 tools (`decide_route`, `decide_run`, `decide_record`) | console fallback (`approval_url`) | `approval_url` fallback | Verified via launcher (`codex_hook_v2` `PostToolUse` JSON `additionalContext`; `Stop` defers to `UserPromptSubmit`) |
+| **Antigravity** | 3 tools (`decide_route`, `decide_run`, `decide_record`) | console fallback (`approval_url`) | `ui://qualixar-decision/approval/<id>` + `approval_url` | Verified via launcher (`PreToolUse`/`Stop` `injectSteps` advisory-only, zero permission fields) |
+| **Hermes** | 3 tools (`decide_route`, `decide_run`, `decide_record`) | console fallback (`approval_url`) | `approval_url` fallback | v1 `pre_llm_call` guidance only |
+| **VS Code** | 3 tools (`decide_route`, `decide_run`, `decide_record`) | optional (`allow_once`/`deny` only; console fallback) | `approval_url` fallback | No hook surface (MCP server only) |
 
 ## Check it before you spend anything
 

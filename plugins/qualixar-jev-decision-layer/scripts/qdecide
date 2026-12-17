@@ -3,8 +3,21 @@
 # Mirrors `scripts/jev` interpreter discovery (`find-python.sh`) and invokes
 # `jev_auto.v2.cli_v2`. The `jev` script remains available as a v2.x alias.
 set -eu
-case "$0" in
-  */*) JEV_SCRIPT_DIR=${0%/*} ;;
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self="$link" ;;
+    *)
+      case "$self" in
+        */*) self="${self%/*}/$link" ;;
+        *) self="$link" ;;
+      esac
+      ;;
+  esac
+done
+case "$self" in
+  */*) JEV_SCRIPT_DIR=${self%/*} ;;
   *) printf '%s\n' 'PLUGIN_LAUNCH_PATH_REQUIRED' >&2; exit 2 ;;
 esac
 JEV_PLUGIN_ROOT=$(CDPATH= cd -- "$JEV_SCRIPT_DIR/.." && pwd -P) || exit 3

@@ -85,6 +85,8 @@ _KEY_LINE = re.compile(
 )
 _SECRETS_READ_LIMIT = 1_048_576
 _RESPONSE_READ_LIMIT = 1_000_000
+_SWEEP_RESPONSE_READ_LIMIT = 8_000_000
+_GD2_QUESTION_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
 def _read_gd2_from_credential_store(credential_store: Any | None = None) -> tuple[str, str] | None:
@@ -248,6 +250,12 @@ class GD2Client:
         *,
         media_parts: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        # F-030: Validate every compiled question key locally before reservation or HTTP
+        if not isinstance(questions, Mapping) or not questions:
+            raise _gd2_error("GD2_QUESTION_KEY_INVALID", http_sent=False)
+        for qkey in questions:
+            if not isinstance(qkey, str) or not _GD2_QUESTION_KEY_RE.fullmatch(qkey):
+                raise _gd2_error("GD2_QUESTION_KEY_INVALID", http_sent=False)
         text = state if isinstance(state, str) else canonical(state).decode("utf-8")
         blocks: list[Any] = [{"type": "text", "text": text}]
         if media_parts:
@@ -282,13 +290,17 @@ class GD2Client:
         headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         url = f"https://{GD2_HOST}{GD2_PATH}"
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        read_limit = _SWEEP_RESPONSE_READ_LIMIT if len(questions) > 102 else _RESPONSE_READ_LIMIT
         started = time.monotonic()
         try:
-            status, raw_body = self._exchange(url, headers, body, float(timeout))
+            status, raw_body, retry_after = self._exchange_ext(url, headers, body, float(timeout), read_limit=read_limit)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             if status != 200:
-                raise _gd2_error(_classify_http_error(status, raw_body), http_sent=True)
-            validated = validate_gd2_response(decode(raw_body, _RESPONSE_READ_LIMIT), questions)
+                err = _gd2_error(_classify_http_error(status, raw_body), http_sent=True)
+                if retry_after is not None:
+                    err.retry_after_seconds = retry_after  # type: ignore[attr-defined]
+                raise err
+            validated = validate_gd2_response(decode(raw_body, read_limit), questions)
             result = {**validated, "provider": "gemini-decision-2", "elapsed_ms": elapsed_ms}
             require_clean(result, (key,), allow_context=allow_context)
             return result
@@ -297,12 +309,26 @@ class GD2Client:
                 err.http_sent = True  # type: ignore[attr-defined]
             raise
 
-    def _exchange(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+    def _exchange_ext(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: bytes,
+        timeout: float,
+        *,
+        read_limit: int = _RESPONSE_READ_LIMIT,
+    ) -> tuple[int, bytes, float | None]:
+        retry_after: float | None = None
         try:
             if self._transport is not None:
-                status, payload = self._transport(url, headers, body, timeout)
+                res = self._transport(url, headers, body, timeout)
+                if isinstance(res, tuple) and len(res) == 3:
+                    status, payload, ra = res
+                    retry_after = float(ra) if isinstance(ra, (int, float)) else None
+                else:
+                    status, payload = res
             else:
-                status, payload = _https_post(headers, body, timeout)
+                status, payload, retry_after = _https_post_with_headers(headers, body, timeout, read_limit=read_limit)
         except AutoError as err:
             err.http_sent = True  # type: ignore[attr-defined]
             raise
@@ -312,7 +338,11 @@ class GD2Client:
             raise _gd2_error("GD2_TRANSPORT_FAILURE_NO_RETRY", http_sent=True) from None
         if isinstance(status, bool) or not isinstance(status, int) or not isinstance(payload, (bytes, bytearray)):
             raise _gd2_error("GD2_TRANSPORT_FAILURE_NO_RETRY", http_sent=True)
-        return status, bytes(payload)
+        return status, bytes(payload), retry_after
+
+    def _exchange(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        status, payload, _ = self._exchange_ext(url, headers, body, timeout)
+        return status, payload
 
 
 def _key_from_mapping(source: Mapping[str, str]) -> str:
@@ -495,17 +525,40 @@ def _usage_int(raw: Mapping[str, Any], names: tuple[str, ...]) -> int | None:
     return None
 
 
-def _https_post(headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+def _parse_retry_after(header_val: str | None) -> float | None:
+    if not header_val:
+        return None
+    raw = header_val.strip()
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _https_post_with_headers(
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+    *,
+    read_limit: int = _RESPONSE_READ_LIMIT,
+) -> tuple[int, bytes, float | None]:
     connection = http.client.HTTPSConnection(
         GD2_HOST, timeout=timeout, context=ssl.create_default_context()
     )
     try:
         connection.request("POST", GD2_PATH, body=body, headers=headers)
         response = connection.getresponse()
-        return response.status, response.read(_RESPONSE_READ_LIMIT + 1)
+        retry_after = _parse_retry_after(response.getheader("Retry-After"))
+        return response.status, response.read(read_limit + 1), retry_after
     except TimeoutError:
         raise AutoError("GD2_TIMEOUT") from None
     except (http.client.HTTPException, socket.timeout, ssl.SSLError, OSError):
         raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY") from None
     finally:
         connection.close()
+
+
+def _https_post(headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+    status, payload, _ = _https_post_with_headers(headers, body, timeout)
+    return status, payload

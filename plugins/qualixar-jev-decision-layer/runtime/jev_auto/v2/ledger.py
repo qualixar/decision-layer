@@ -50,7 +50,8 @@ _SCHEMA = (
         created_at REAL NOT NULL,
         settled_at REAL,
         by_modality TEXT,
-        reserved_by_modality TEXT
+        reserved_by_modality TEXT,
+        raw_estimate_by_modality TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS latches (
         month TEXT PRIMARY KEY,
@@ -61,6 +62,21 @@ _SCHEMA = (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at REAL NOT NULL,
         status_code INTEGER NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS cooldowns (
+        scope TEXT PRIMARY KEY,
+        until REAL NOT NULL,
+        reason TEXT NOT NULL,
+        strikes INTEGER NOT NULL DEFAULT 1
+    )""",
+    """CREATE TABLE IF NOT EXISTS under_reservation_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        month TEXT NOT NULL,
+        reservation_id TEXT NOT NULL,
+        reserved_nano_usd INTEGER NOT NULL,
+        settled_nano_usd INTEGER NOT NULL,
+        modality_json TEXT,
+        created_at REAL NOT NULL
     )""",
 )
 
@@ -129,40 +145,59 @@ def estimate_modality_breakdown(
     audio_seconds: Sequence[float] = (),
     pdfs: Sequence[Mapping[str, Any]] = (),
     num_questions: int = 1,
-) -> dict[str, int]:
-    """Return total AND per-modality reserved token breakdown (text, image, audio, pdf)."""
+    margins_by_modality: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Return total AND per-modality reserved token breakdown (text, image, audio; F-009, F-024).
+
+    - Drops the heuristic video pacing proxy: audio is `ceil(processed_seconds) * 32`
+      and image is `ceil(processed_seconds * fps) * frame_rate`.
+    - PDF pages are billed by GD2 as `image` and extracted text as `text`; no `pdf` key.
+    - Supports per-modality adaptive margins (`margins_by_modality`) and returns
+      `raw_by_modality` for p95 adaptive margin learning.
+    """
     raw_text = _text_tokens(text_bytes)
     raw_img = _image_tokens(images)
     raw_vid_img = 0
     raw_vid_aud = 0
     for clip in videos:
-        v_tot = _video_tokens(clip)
-        raw_seconds = clip.get("clip_seconds") if isinstance(clip, Mapping) else None
-        if raw_seconds is None and isinstance(clip, Mapping):
-            raw_seconds = clip.get("seconds", clip.get("duration_seconds"))
-        clip_s = float(raw_seconds or 0.0)
-        fps_v = float(clip.get("fps", 1.0)) if isinstance(clip, Mapping) else 1.0
-        res_v = clip.get("resolution", clip.get("media_resolution")) if isinstance(clip, Mapping) else "low"
-        frame_rate = _VIDEO_FRAME_RATES.get(str(res_v), 70)
-        frames_part = math.ceil(clip_s * fps_v) * frame_rate if clip_s > 0 else 0
-        pacing_part = max(0, v_tot - frames_part)
-        raw_vid_img += frames_part
-        raw_vid_aud += pacing_part
+        img_tok, aud_tok = _video_modality_tokens(clip)
+        raw_vid_img += img_tok
+        raw_vid_aud += aud_tok
     raw_aud = sum(_audio_tokens(seconds) for seconds in audio_seconds) + raw_vid_aud
-    raw_pdf = sum(_pdf_tokens(pdf) for pdf in pdfs)
+    raw_pdf_img = 0
+    raw_pdf_txt = 0
+    for pdf in pdfs:
+        p_img, p_txt = _pdf_modality_tokens(pdf)
+        raw_pdf_img += p_img
+        raw_pdf_txt += p_txt
     questions = _question_count(num_questions)
-    total_raw = raw_text + raw_img + raw_vid_img + raw_aud + raw_pdf
-    total = _ceil_margin(total_raw) + 64 * questions + 256
-    out: dict[str, int] = {"total": total}
-    text_res = _ceil_margin(raw_text) + 64 * questions + 256
+
+    eff_text_raw = raw_text + raw_pdf_txt
+    eff_img_raw = raw_img + raw_vid_img + raw_pdf_img
+    eff_aud_raw = raw_aud
+
+    m_map = margins_by_modality or {}
+    m_text = float(m_map.get("text", RESERVATION_MARGIN))
+    m_img = float(m_map.get("image", RESERVATION_MARGIN))
+    m_aud = float(m_map.get("audio", RESERVATION_MARGIN))
+
+    text_res = _ceil_margin(eff_text_raw, margin=m_text) + 64 * questions + 256
+    img_res = _ceil_margin(eff_img_raw, margin=m_img) if eff_img_raw > 0 else 0
+    aud_res = _ceil_margin(eff_aud_raw, margin=m_aud) if eff_aud_raw > 0 else 0
+    total = text_res + img_res + aud_res
+
+    out: dict[str, Any] = {"total": total}
+    raw_by_mod: dict[str, int] = {}
     if text_res > 0:
         out["text"] = text_res
-    if raw_img + raw_vid_img > 0:
-        out["image"] = _ceil_margin(raw_img + raw_vid_img)
-    if raw_aud > 0:
-        out["audio"] = _ceil_margin(raw_aud)
-    if raw_pdf > 0:
-        out["pdf"] = _ceil_margin(raw_pdf)
+        raw_by_mod["text"] = eff_text_raw + 64 * questions + 256
+    if img_res > 0:
+        out["image"] = img_res
+        raw_by_mod["image"] = eff_img_raw
+    if aud_res > 0:
+        out["audio"] = aud_res
+        raw_by_mod["audio"] = eff_aud_raw
+    out["raw_by_modality"] = raw_by_mod
     return out
 
 
@@ -262,7 +297,8 @@ class SpendLedger:
         request_id: str,
         estimated_tokens: int,
         category: str = "engineering_critical",
-        reserved_by_modality: Mapping[str, int] | None = None,
+        reserved_by_modality: Mapping[str, Any] | None = None,
+        raw_estimate_by_modality: Mapping[str, int] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         if not isinstance(request_id, str) or not request_id or "\x00" in request_id:
@@ -270,12 +306,22 @@ class SpendLedger:
         if category not in SHEDDING_ORDER:
             raise AutoError("LEDGER_CATEGORY")
         needed = tokens_to_nano_usd(estimated_tokens)
+        eff_raw = raw_estimate_by_modality
+        if eff_raw is None and isinstance(reserved_by_modality, Mapping) and isinstance(reserved_by_modality.get("raw_by_modality"), Mapping):
+            eff_raw = reserved_by_modality["raw_by_modality"]
         res_mod_json = _serialize_by_modality(reserved_by_modality)
+        raw_mod_json = _serialize_by_modality(eff_raw)
         month, stamp = _clock(now)
         with self._immediate() as conn:
             _sweep_stale_in_tx(conn, stamp, stamp - STALE_RESERVATION_SECONDS)
             if _latched(conn, month):
                 raise AutoError("LEDGER_LOCAL_ONLY_LATCHED")
+            # F-008: Check active transient cooldown (e.g. 429) without latching whole month
+            cd = conn.execute(
+                "SELECT until FROM cooldowns WHERE scope = 'provider_429'"
+            ).fetchone()
+            if cd is not None and float(cd[0]) > stamp:
+                raise AutoError("PROVIDER_COOLDOWN")
             spent = _spent(conn, month)
             soft = int(self.monthly_cap_nano_usd * self.soft_cap_ratio)
             if spent >= soft and category in _SOFT_SHED:
@@ -288,9 +334,10 @@ class SpendLedger:
             conn.execute(
                 """INSERT INTO reservations (
                     reservation_id, month, request_id, category, reserved_nano_usd,
-                    settled_nano_usd, status, created_at, settled_at, by_modality, reserved_by_modality
-                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL, NULL, ?)""",
-                (reservation_id, month, request_id, category, needed, stamp, res_mod_json),
+                    settled_nano_usd, status, created_at, settled_at, by_modality,
+                    reserved_by_modality, raw_estimate_by_modality
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL, NULL, ?, ?)""",
+                (reservation_id, month, request_id, category, needed, stamp, res_mod_json, raw_mod_json),
             )
         return {
             "reservation_id": reservation_id,
@@ -337,7 +384,23 @@ class SpendLedger:
                 amount = settled_nano
                 if amount > reserved_int:
                     under_reserved = True
-                    _write_latch(conn, reserved_month, stamp, "UNDER_RESERVATION")
+                    # F-008: Record under-reservation event; latch month ONLY on cap breach
+                    # or >=3 under-reservation events in 24h (never brick whole month on 1 spike).
+                    conn.execute(
+                        "INSERT INTO under_reservation_events("
+                        "month, reservation_id, reserved_nano_usd, settled_nano_usd, modality_json, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?)",
+                        (reserved_month, reservation_id, reserved_int, amount, mod_json, stamp),
+                    )
+                    spent_after = _spent(conn, reserved_month) - reserved_int + amount
+                    recent_ur = conn.execute(
+                        "SELECT COUNT(*) FROM under_reservation_events WHERE created_at >= ?",
+                        (stamp - 86400.0,),
+                    ).fetchone()[0]
+                    if spent_after > self.monthly_cap_nano_usd:
+                        _write_latch(conn, reserved_month, stamp, "MONTHLY_CAP_EXCEEDED")
+                    elif int(recent_ur) >= 3:
+                        _write_latch(conn, reserved_month, stamp, "UNDER_RESERVATION_REPEATED")
             updated = conn.execute(
                 """UPDATE reservations
                    SET status=?, settled_nano_usd=?, settled_at=?, by_modality=?
@@ -356,7 +419,62 @@ class SpendLedger:
             "by_modality": dict(by_modality) if isinstance(by_modality, Mapping) else None,
         }
 
-    def record_provider_error(self, *, status_code: int, now: float | None = None) -> bool:
+    def settle_with_retry(
+        self,
+        reservation_id: str,
+        *,
+        actual_input_tokens: int | None,
+        http_sent: bool | None = None,
+        by_modality: Mapping[str, int] | None = None,
+        now: float | None = None,
+        attempts: int = 6,
+        base_delay_s: float = 0.05,
+    ) -> dict[str, Any]:
+        """Post-call settle with bounded backoff so busy ledger never discards a paid answer (F-036)."""
+        import random
+
+        max_attempts = max(1, int(attempts))
+        delay = max(0.005, float(base_delay_s))
+        total_slept = 0.0
+        for attempt in range(max_attempts):
+            try:
+                return self.settle(
+                    reservation_id,
+                    actual_input_tokens=actual_input_tokens,
+                    http_sent=http_sent,
+                    by_modality=by_modality,
+                    now=now,
+                )
+            except AutoError as err:
+                if str(err) != "ABSTAIN_LEDGER_BUSY":
+                    raise
+                if attempt + 1 >= max_attempts or total_slept >= 2.0:
+                    return {
+                        "reservation_id": reservation_id,
+                        "status": "deferred",
+                        "deferred": True,
+                        "reason": "LEDGER_SETTLE_DEFERRED",
+                    }
+                sleep_s = min(0.5, delay * (2 ** attempt) + random.uniform(0.0, delay * 0.5))
+                if total_slept + sleep_s > 2.0:
+                    sleep_s = max(0.0, 2.0 - total_slept)
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                    total_slept += sleep_s
+        return {
+            "reservation_id": reservation_id,
+            "status": "deferred",
+            "deferred": True,
+            "reason": "LEDGER_SETTLE_DEFERRED",
+        }
+
+    def record_provider_error(
+        self,
+        *,
+        status_code: int,
+        retry_after_seconds: float | None = None,
+        now: float | None = None,
+    ) -> bool:
         if isinstance(status_code, bool) or not isinstance(status_code, int):
             raise AutoError("LEDGER_STATUS")
         month, stamp = _clock(now)
@@ -365,10 +483,118 @@ class SpendLedger:
                 "INSERT INTO error_events (created_at, status_code) VALUES (?, ?)",
                 (stamp, status_code),
             )
-            reason = _error_latch_reason(conn, status_code, stamp)
-            if reason is not None:
-                _write_latch(conn, month, stamp, reason)
-        return reason is not None
+            if status_code == 402:
+                _write_latch(conn, month, stamp, "http_402")
+                return True
+            if status_code == 429:
+                # F-008: Cooldown instead of whole-month latch!
+                prev = conn.execute(
+                    "SELECT strikes, until FROM cooldowns WHERE scope = 'provider_429'"
+                ).fetchone()
+                strikes = (int(prev[0]) + 1) if (prev and float(prev[1]) > stamp - 900.0) else 1
+                backoff = min(900.0, 60.0 * (2 ** (strikes - 1)))
+                if isinstance(retry_after_seconds, (int, float)) and retry_after_seconds > 0:
+                    backoff = min(900.0, max(1.0, float(retry_after_seconds)))
+                until = stamp + backoff
+                conn.execute(
+                    "INSERT INTO cooldowns(scope, until, reason, strikes) VALUES ('provider_429', ?, 'http_429_cooldown', ?) "
+                    "ON CONFLICT(scope) DO UPDATE SET until=excluded.until, reason=excluded.reason, strikes=excluded.strikes",
+                    (until, strikes),
+                )
+                return False
+        return False
+
+    def active_cooldown(self, *, scope: str = "provider_429", now: float | None = None) -> dict[str, Any] | None:
+        _, stamp = _clock(now)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT until, reason, strikes FROM cooldowns WHERE scope = ?",
+                (scope,),
+            ).fetchone()
+            if not row or float(row[0]) <= stamp:
+                return None
+            return {
+                "scope": scope,
+                "until": float(row[0]),
+                "remaining_seconds": round(float(row[0]) - stamp, 2),
+                "reason": str(row[1]),
+                "strikes": int(row[2]),
+            }
+        finally:
+            conn.close()
+
+    def modality_margin(self, modality: str, *, window: int = 50) -> float:
+        """Adaptive p95 margin per modality clamped to [1.20, 3.00] (F-009)."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT by_modality, raw_estimate_by_modality FROM reservations "
+                "WHERE status='settled' AND by_modality IS NOT NULL AND raw_estimate_by_modality IS NOT NULL "
+                "ORDER BY settled_at DESC LIMIT ?",
+                (max(1, int(window)),),
+            ).fetchall()
+        finally:
+            conn.close()
+        ratios: list[float] = []
+        for bm_str, raw_str in rows:
+            try:
+                bm = json.loads(bm_str)
+                rm = json.loads(raw_str)
+            except (TypeError, ValueError):
+                continue
+            billed = bm.get(modality)
+            raw_est = rm.get(modality)
+            if isinstance(billed, (int, float)) and isinstance(raw_est, (int, float)) and raw_est > 0 and billed > 0:
+                ratios.append(float(billed) / float(raw_est))
+        if not ratios:
+            return RESERVATION_MARGIN
+        ratios.sort()
+        idx = min(len(ratios) - 1, math.ceil(0.95 * len(ratios)) - 1)
+        p95 = ratios[idx] * 1.10
+        return max(1.20, min(3.00, p95))
+
+    def adaptive_margins(self) -> dict[str, float]:
+        return {
+            "text": self.modality_margin("text"),
+            "image": self.modality_margin("image"),
+            "audio": self.modality_margin("audio"),
+        }
+
+    def reservation_ratio(self, reservation_id: str) -> dict[str, Any]:
+        """Return overall and per-modality reserved/billed ratio for ONE reservation (F-033)."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT reserved_nano_usd, settled_nano_usd, reserved_by_modality, by_modality, status "
+                "FROM reservations WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            raise AutoError("RESERVATION_NOT_FOUND")
+        res_nano, set_nano, res_mod_s, bil_mod_s, status = row
+        overall = (float(res_nano) / float(set_nano)) if (set_nano and int(set_nano) > 0) else None
+        per_mod: dict[str, float] = {}
+        if res_mod_s and bil_mod_s:
+            try:
+                rm = json.loads(res_mod_s)
+                bm = json.loads(bil_mod_s)
+                for mk, bv in bm.items():
+                    rv = rm.get(mk)
+                    if isinstance(rv, (int, float)) and isinstance(bv, (int, float)) and bv > 0:
+                        per_mod[str(mk)] = round(float(rv) / float(bv), 4)
+            except (TypeError, ValueError):
+                pass
+        return {
+            "reservation_id": reservation_id,
+            "status": status,
+            "reserved_nano_usd": int(res_nano),
+            "settled_nano_usd": int(set_nano) if set_nano is not None else None,
+            "overall_ratio": round(overall, 4) if overall is not None else None,
+            "by_modality": per_mod,
+        }
 
     def is_local_only_latched(self, *, month: str | None = None) -> bool:
         target = _month_or_now(month)
@@ -599,13 +825,27 @@ class SpendLedger:
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
-            for statement in _SCHEMA:
-                conn.execute(statement)
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(reservations)").fetchall()}
-            if "by_modality" not in cols:
-                conn.execute("ALTER TABLE reservations ADD COLUMN by_modality TEXT")
-            if "reserved_by_modality" not in cols:
-                conn.execute("ALTER TABLE reservations ADD COLUMN reserved_by_modality TEXT")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for statement in _SCHEMA:
+                    conn.execute(statement)
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(reservations)").fetchall()}
+                for col_name, col_def in (
+                    ("by_modality", "TEXT"),
+                    ("reserved_by_modality", "TEXT"),
+                    ("raw_estimate_by_modality", "TEXT"),
+                ):
+                    if col_name not in cols:
+                        try:
+                            conn.execute(f"ALTER TABLE reservations ADD COLUMN {col_name} {col_def}")
+                        except sqlite3.OperationalError as err:
+                            if "duplicate column name" not in str(err).lower():
+                                raise
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
             _lock_sidecars(self.path)
@@ -644,13 +884,25 @@ def _image_tokens(images: Sequence[Any]) -> int:
     return total
 
 
-def _video_tokens(clip: Mapping[str, Any]) -> int:
+def _video_modality_tokens(clip: Mapping[str, Any]) -> tuple[int, int]:
+    """Return `(image_tokens, audio_tokens)` for a video clip using processed range (F-009)."""
     if not isinstance(clip, Mapping):
         raise AutoError("INVALID_MEDIA")
-    raw_seconds = clip.get("clip_seconds")
-    if raw_seconds is None:
-        raw_seconds = clip.get("seconds", clip.get("duration_seconds"))
-    seconds = _nonneg_float(raw_seconds, allow_zero=True)
+    start_off = clip.get("start_offset")
+    end_off = clip.get("end_offset")
+    if (
+        isinstance(start_off, (int, float))
+        and isinstance(end_off, (int, float))
+        and not isinstance(start_off, bool)
+        and not isinstance(end_off, bool)
+        and float(end_off) > float(start_off)
+    ):
+        seconds = _nonneg_float(float(end_off) - float(start_off), allow_zero=True)
+    else:
+        raw_seconds = clip.get("clip_seconds")
+        if raw_seconds is None:
+            raw_seconds = clip.get("seconds", clip.get("duration_seconds"))
+        seconds = _nonneg_float(raw_seconds, allow_zero=True)
     fps = _nonneg_float(clip.get("fps"), allow_zero=False)
     resolution = clip.get("resolution", clip.get("media_resolution"))
     if resolution == "ultra_high":
@@ -658,9 +910,14 @@ def _video_tokens(clip: Mapping[str, Any]) -> int:
     frame_rate = _VIDEO_FRAME_RATES.get(resolution)
     if frame_rate is None:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
-    frames = math.ceil(seconds * fps) * frame_rate
-    pacing = math.ceil(seconds) * max(32, math.ceil(9 * fps))
-    return frames + pacing
+    frames = math.ceil(seconds * fps) * frame_rate if seconds > 0 else 0
+    audio = math.ceil(seconds) * 32 if seconds > 0 else 0
+    return frames, audio
+
+
+def _video_tokens(clip: Mapping[str, Any]) -> int:
+    img_t, aud_t = _video_modality_tokens(clip)
+    return img_t + aud_t
 
 
 def _audio_tokens(seconds: float) -> int:
@@ -668,10 +925,13 @@ def _audio_tokens(seconds: float) -> int:
         raise AutoError("INVALID_MEDIA")
     if not math.isfinite(float(seconds)):
         raise AutoError("INVALID_MEDIA")
-    return math.ceil(max(0.0, float(seconds))) * 32
+    s = max(0.0, float(seconds))
+    # F-009: +2s padding on audio duration so short clips never under-reserve
+    return math.ceil(s + (2.0 if s > 0 else 0.0)) * 32
 
 
-def _pdf_tokens(pdf: Mapping[str, Any]) -> int:
+def _pdf_modality_tokens(pdf: Mapping[str, Any]) -> tuple[int, int]:
+    """Return `(page_image_tokens, extracted_text_tokens)` for a PDF (F-024)."""
     if not isinstance(pdf, Mapping):
         raise AutoError("INVALID_MEDIA")
     pages = _nonneg_int(pdf.get("pages"), "INVALID_MEDIA")
@@ -682,14 +942,21 @@ def _pdf_tokens(pdf: Mapping[str, Any]) -> int:
     rate = _PDF_RATES.get(pdf_res)
     if rate is None:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
-    return pages * rate + text
+    return pages * rate, text
 
 
-def _ceil_margin(total: int) -> int:
-    """ceil(total * 1.20) without binary-float drift. Margin is 6/5."""
-    if RESERVATION_MARGIN != 1.20:
-        return math.ceil(total * RESERVATION_MARGIN)
-    return (total * 6 + 4) // 5
+def _pdf_tokens(pdf: Mapping[str, Any]) -> int:
+    img_t, txt_t = _pdf_modality_tokens(pdf)
+    return img_t + txt_t
+
+
+def _ceil_margin(total: int, *, margin: float = RESERVATION_MARGIN) -> int:
+    """ceil(total * margin) with exact 6/5 arithmetic when margin == 1.20."""
+    if total <= 0:
+        return 0
+    if margin == 1.20:
+        return (total * 6 + 4) // 5
+    return math.ceil(total * float(margin))
 
 
 def _resolve_cap(monthly_cap_usd: float | None, monthly_cap_nano_usd: int | None) -> int:

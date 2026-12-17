@@ -32,8 +32,12 @@ from jev_auto.v2.approvals import ALLOWED_DECISIONS_BY_KIND, DECISION_KINDS, App
 from jev_auto.v2.gd2 import GD2_MODEL, inspect_gd2_key_source
 from jev_auto.v2.ledger import SpendLedger, resolve_spend_db_path
 from jev_auto.v2.mcp_v2 import default_catalog_v2_path, load_v2_catalog_and_overlays
+from jev_auto.v2.presence import presence_status
 from jev_auto.v2.receipt import CalibrationLedger, resolve_cal_db_path
+from jev_auto.v2.runtime_integrity import verify_runtime_manifest
 from jev_auto.v2.schema import compile_frozen_pack
+from jev_auto.v2.scorecard import build_reliability_scorecard
+from jev_auto.v2.tools_path import resolved_qdecide_script
 from jev_auto.v2.user_policy import (
     DATA_CLASSIFICATIONS,
     DEFAULT_MONTHLY_CAP_USD,
@@ -42,6 +46,7 @@ from jev_auto.v2.user_policy import (
     default_user_policy,
     load_user_policy,
     save_user_policy,
+    user_policy_path,
 )
 
 V2_CONSOLE_ROUTES = (
@@ -50,6 +55,8 @@ V2_CONSOLE_ROUTES = (
     "/v2/keys",
     "/v2/approvals",
     "/v2/calibration",
+    "/v2/calibration/contracts",
+    "/v2/scorecard",
     "/v2/ledger",
     "/v2/overlays",
     "/v2/laya",
@@ -63,6 +70,7 @@ _V2_NAV = (
     ("/v2/keys", "Keys"),
     ("/v2/approvals", "Approvals"),
     ("/v2/calibration", "Calibration"),
+    ("/v2/scorecard", "Scorecard"),
     ("/v2/ledger", "Ledger"),
     ("/v2/overlays", "Overlays"),
     ("/v2/laya", "Laya"),
@@ -85,6 +93,19 @@ def _console_page(title: str, active_path: str, body: str, *, notice: str = "", 
         )
         nav_html = f"<nav aria-label='Decision Console'>{nav_links}</nav>"
     banner = f"<div class='notice' role='status'>{_esc(notice)}</div>" if notice else ""
+    try:
+        integrity = verify_runtime_manifest()
+    except Exception:
+        integrity = {"ok": True, "modified": []}
+    integrity_banner = ""
+    if not integrity.get("ok"):
+        mod_files = ", ".join(str(x) for x in (integrity.get("modified") or []))
+        integrity_banner = (
+            "<div class='notice' style='border-left-color:#ef4444;background:#3a1820' role='alert'>"
+            "<strong>RUNTIME_MODIFIED:</strong> Runtime integrity mismatch detected against "
+            f"<code>RUNTIME_MANIFEST.json</code>. Modified file(s): <code>{_esc(mod_files)}</code>."
+            "</div>"
+        )
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -111,7 +132,7 @@ def _console_page(title: str, active_path: str, body: str, *, notice: str = "", 
         "code{overflow-wrap:anywhere;background:#0e1424;padding:.1rem .3rem;border-radius:4px}"
         "</style></head><body><main>"
         f"{nav_html}"
-        f"<h1>{_esc(title)}</h1>{banner}{body}</main></body></html>"
+        f"<h1>{_esc(title)}</h1>{integrity_banner}{banner}{body}</main></body></html>"
     ).encode("utf-8")
 
 
@@ -268,8 +289,10 @@ class DecisionConsole:
             return 200, self._render_approvals(
                 csrf, focus_id=aid, notice=notice, readonly=readonly, single_scope_id=single_scope_id
             )
-        if clean_path == "/v2/calibration":
+        if clean_path in ("/v2/calibration", "/v2/calibration/contracts"):
             return 200, self._render_calibration(csrf, notice=notice)
+        if clean_path == "/v2/scorecard":
+            return 200, self._render_scorecard(csrf, notice=notice)
         if clean_path == "/v2/ledger":
             return 200, self._render_ledger(csrf, notice=notice)
         if clean_path == "/v2/overlays":
@@ -300,6 +323,8 @@ class DecisionConsole:
                 return self._post_approvals(clean_path, form, csrf, single_scope_id=single_scope_id)
             if clean_path == "/v2/calibration":
                 return self._post_calibration(form, csrf)
+            if clean_path == "/v2/calibration/contracts":
+                return self._post_calibration_contract(form, csrf)
             if clean_path == "/v2/ledger":
                 return self._post_ledger(form, csrf)
             if clean_path == "/v2/overlays":
@@ -324,8 +349,32 @@ class DecisionConsole:
         key_src = inspect_gd2_key_source(credential_store=self.credential_store)
         spent_usd = float(spend.get("spent_nano_usd", 0)) / 1e9
         cap_usd = float(spend.get("monthly_cap_nano_usd", int(DEFAULT_MONTHLY_CAP_USD * 1e9))) / 1e9
+        pres = presence_status(self.base)
+        banners = ""
+        if pres.get("mode") != "presence_bound":
+            banners += (
+                "<div class='card' style='border-color:#dc2626'>"
+                "<p role='alert'><span class='badge bad'>CONSENT MODE</span> "
+                "OS presence verification is not active. Approvals, labels, and policy resist MCP-only agents "
+                "and accidental egress, but an agent with an unrestricted shell on your user account can forge local files.</p></div>"
+            )
+        pol_path = user_policy_path(self.base)
+        if pol_path.is_file():
+            try:
+                mtime = pol_path.stat().st_mtime
+                saved_at = pol.get("console_saved_at")
+                if saved_at is None or (mtime - float(saved_at)) > 2.0:
+                    ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(mtime))
+                    banners += (
+                        "<div class='card' style='border-color:#d97706'>"
+                        f"<p role='alert'><strong>Policy changed outside the console at {_esc(ts_str)}.</strong> "
+                        "Review settings on <a href='/v2/policy'>/v2/policy</a>.</p></div>"
+                    )
+            except OSError:
+                pass
         body = (
-            "<div class='card'><h2>System Summary</h2>"
+            banners
+            + "<div class='card'><h2>System Summary</h2>"
             f"<p>User-global policy: <strong>{'Enabled' if pol.get('enabled') else 'Disabled'}</strong> · "
             f"Classification: <code>{_esc(pol.get('default_data_classification'))}</code> · "
             f"Media egress: <code>{_esc(pol.get('media_egress'))}</code></p>"
@@ -371,6 +420,9 @@ class DecisionConsole:
             f"<label><input type='checkbox' name='enabled' value='yes'{' checked' if pol.get('enabled') else ''}> "
             "Enable user-global Decision Layer policy (applies to folders without an explicit workspace grant)</label>"
             f"<label>Default data classification <select name='default_data_classification'>{cls_opts}</select></label>"
+            f"<label><input type='checkbox' name='allow_agent_classification_downgrade' value='yes'{' checked' if pol.get('allow_agent_classification_downgrade') else ''}> "
+            "Allow agents to downgrade data classification below this default "
+            "<span class='hint'>(WARNING: weakens the restricted-local-only floor; leave unchecked unless needed)</span></label>"
             "</div>"
             "<div class='card'><h2>Text Cloud Providers</h2>"
             f"{provider_boxes}</div>"
@@ -400,6 +452,8 @@ class DecisionConsole:
         cur["media_egress"] = self._first(form, "media_egress", cur["media_egress"])
         cur["allow_files_api_upload"] = self._first(form, "allow_files_api_upload") == "yes"
         cur["allow_remote_media_uris"] = self._first(form, "allow_remote_media_uris") == "yes"
+        cur["allow_agent_classification_downgrade"] = self._first(form, "allow_agent_classification_downgrade") == "yes"
+        cur["console_saved_at"] = time.time()
         providers = [p for p in form.get("providers", []) if p in V2_SUPPORTED_PROVIDERS]
         cur["cloud_providers_enabled"] = list(dict.fromkeys(providers))
         try:
@@ -490,9 +544,36 @@ class DecisionConsole:
                 if focused is not None and all(r["approval_id"] != focus_id for r in rows):
                     rows = [focused] + rows
         show_nav = not readonly and not single_scope_id
+        standing_html = ""
+        if not readonly and not single_scope_id:
+            grants = store.list_folder_grants(include_expired=False)
+            g_rows = "".join(
+                "<tr>"
+                f"<td><code>{_esc(g['folder_path'])}</code></td>"
+                f"<td><code>{_esc(g['provider'])}</code></td>"
+                f"<td>{'yes' if g['allow_media'] else 'no'}</td>"
+                f"<td>{_esc(g['granted_via'])}</td>"
+                f"<td>{_esc(time.strftime('%Y-%m-%d', time.localtime(g['expires_at'])))}</td>"
+                "<td><form method='post' action='/v2/approvals' style='display:inline'>"
+                f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+                "<input type='hidden' name='op' value='revoke_grant'>"
+                f"<input type='hidden' name='folder_path' value='{_esc(g['folder_path'])}'>"
+                f"<input type='hidden' name='provider' value='{_esc(g['provider'])}'>"
+                "<button type='submit' class='danger'>Revoke</button></form></td></tr>"
+                for g in grants
+            )
+            standing_html = (
+                "<div class='card'><h2>Standing Grants</h2>"
+                "<table><thead><tr><th>Folder</th><th>Provider</th><th>Media</th><th>Source</th><th>Expires</th><th>Action</th></tr></thead>"
+                f"<tbody>{g_rows or '<tr><td colspan=6>No active standing folder/provider grants.</td></tr>'}</tbody></table></div>"
+            )
         if not rows:
             return _console_page(
-                "Pending Approvals", "/v2/approvals", "<p>No pending human approvals.</p>", notice=notice, show_nav=show_nav
+                "Pending Approvals",
+                "/v2/approvals",
+                "<p>No pending human approvals.</p>" + standing_html,
+                notice=notice,
+                show_nav=show_nav,
             )
 
         cards: list[str] = []
@@ -503,13 +584,43 @@ class DecisionConsole:
             status = row["status"]
             est_nano = summary.get("estimated_cost_nano_usd")
             cost_str = f" · <strong>Est. cost:</strong> ${float(est_nano)/1e9:.6f}" if isinstance(est_nano, (int, float)) else ""
+            ws_disp = row.get("workspace_path") or summary.get("workspace_path") or "(none)"
+            cls_disp = summary.get("data_classification") or "restricted"
+            tok_disp = summary.get("estimated_tokens")
+            tok_str = f" · <strong>Est. tokens:</strong> {_esc(tok_disp)}" if tok_disp is not None else ""
+            media_block = ""
+            mfiles = summary.get("media_files")
+            if isinstance(mfiles, list) and mfiles:
+                mrows = ""
+                for mf in mfiles:
+                    if isinstance(mf, Mapping):
+                        bname = mf.get("name") or Path(str(mf.get("path", ""))).name
+                        sz = mf.get("size_bytes", "")
+                        sha = str(mf.get("sha256", ""))[:12]
+                        masked = "yes" if mf.get("masked") else "no"
+                    else:
+                        bname = Path(str(mf)).name
+                        sz = ""
+                        sha = ""
+                        masked = "no"
+                    mrows += f"<tr><td><code>{_esc(bname)}</code></td><td>{_esc(sz)}</td><td><code>{_esc(sha)}</code></td><td>{masked}</td></tr>"
+                media_block = (
+                    "<table><thead><tr><th>File</th><th>Size</th><th>SHA-256</th><th>Masked</th></tr></thead>"
+                    f"<tbody>{mrows}</tbody></table>"
+                )
+            need_block = ""
+            if cls_disp != "restricted" and isinstance(summary.get("need_preview"), str) and summary["need_preview"]:
+                need_block = f"<p><strong>Need:</strong> {_esc(summary['need_preview'][:240])}</p>"
             meta = (
                 f"<p><strong>ID:</strong> <code>{_esc(aid)}</code> · "
                 f"<strong>Kind:</strong> <code>{_esc(kind)}</code> · "
                 f"<strong>Status:</strong> <span class='badge'>{_esc(status)}</span></p>"
                 f"<p><strong>Recipe:</strong> <code>{_esc(row.get('recipe_id') or summary.get('selected_id') or '')}</code> · "
-                f"<strong>Provider:</strong> <code>{_esc(row.get('provider') or 'local')}</code>{cost_str} · "
+                f"<strong>Provider:</strong> <code>{_esc(row.get('provider') or 'local')}</code>{cost_str}{tok_str}</p>"
+                f"<p><strong>Folder:</strong> <code>{_esc(ws_disp)}</code> · "
+                f"<strong>Classification:</strong> <code>{_esc(cls_disp)}</code> · "
                 f"<strong>Reason:</strong> {_esc(summary.get('reason', ''))}</p>"
+                f"{need_block}{media_block}"
             )
             if status != "pending":
                 cards.append(f"<div class='card'>{meta}<p class='hint'>Already decided ({_esc(row.get('decision_kind'))}).</p></div>")
@@ -547,7 +658,8 @@ class DecisionConsole:
                 radios = "".join(
                     f"<label><input type='radio' name='selected_id' value='{_esc(c.get('id') if isinstance(c, Mapping) else c)}' required> "
                     f"<code>{_esc(c.get('id') if isinstance(c, Mapping) else c)}</code>"
-                    f"{' (score ' + _esc(c.get('score')) + ')' if isinstance(c, Mapping) and 'score' in c else ''}</label>"
+                    f"{' (score ' + _esc(c.get('score')) + ')' if isinstance(c, Mapping) and 'score' in c else ''}"
+                    f"{' — ' + _esc(str(c.get('description', ''))[:160]) if isinstance(c, Mapping) and c.get('description') else ''}</label>"
                     for c in cands
                 )
                 form_html = (
@@ -573,7 +685,9 @@ class DecisionConsole:
                     "</form>"
                 )
             cards.append(f"<div class='card'>{meta}{form_html}</div>")
-        return _console_page("Pending Approvals", "/v2/approvals", "".join(cards), notice=notice, show_nav=show_nav)
+        return _console_page(
+            "Pending Approvals", "/v2/approvals", "".join(cards) + standing_html, notice=notice, show_nav=show_nav
+        )
 
     def _post_approvals(
         self,
@@ -583,6 +697,14 @@ class DecisionConsole:
         *,
         single_scope_id: str | None = None,
     ) -> tuple[int, bytes]:
+        if self._first(form, "op") == "revoke_grant":
+            if single_scope_id:
+                raise AutoError("APPROVAL_SESSION_SCOPE_DENIED")
+            folder_p = self._first(form, "folder_path").strip()
+            prov = self._first(form, "provider").strip()
+            revoked = self._approval_store().revoke_folder_grant(folder_p, prov)
+            msg = f"Revoked standing grant for {folder_p} ({prov})." if revoked else "Standing grant not found."
+            return 200, self._render_approvals(csrf, notice=msg)
         aid = self._first(form, "approval_id").strip()
         if not aid and clean_path.startswith("/v2/approvals/"):
             aid = clean_path[len("/v2/approvals/"):].strip()
@@ -623,6 +745,12 @@ class DecisionConsole:
         bins: list[tuple[float, float, int]] = []
         pooled_preview_html = ""
         pooled_obs: dict[str, list[tuple[float, float]]] = {}
+        from jev_auto.v2.canary import load_canary_baseline
+        from jev_auto.v2.claim_gate import min_zero_error_n
+
+        n_min_req = min_zero_error_n(0.05, alpha=0.05)
+        scorecard = build_reliability_scorecard(self.base)
+        cell_sc_map = {c["cell_id"]: c for c in scorecard.get("cells", [])}
         for cell in cells:
             cid = cell["cell_id"]
             if certify_cell is not None:
@@ -633,22 +761,27 @@ class DecisionConsole:
                 eligible = ev["eligible"]
                 s_rate = ev["sentinel_failure_rate"]
                 bins.extend(ev.get("reliability_bins") or ())
-                recs = cal.get_cell_outcomes_with_receipts(cid)
+                recs = cal.get_cell_outcomes_with_receipts(cid, for_certification=True)
                 if recs:
                     pooled_obs[cell["recipe_id"]] = [
-                        (float(r["governing_prob"]), 1.0 if r["correct"] else 0.0)
+                        (float(r["raw_governing_prob"]), 1.0 if r["correct"] else 0.0)
                         for r in recs
-                        if isinstance(r.get("governing_prob"), (int, float))
+                        if isinstance(r.get("raw_governing_prob"), (int, float))
                     ]
             else:
                 ev = cal.evaluate_certification(cid, promote=False)
                 n_tot, k_tot, lcb, eligible, s_rate = ev["n"], ev["k"], ev["clopper_pearson_lcb"], ev["eligible"], 0.0
             status = cell["status"]
             promote_disabled = "" if eligible else " disabled"
+            sc_c = cell_sc_map.get(cid, {})
+            la = int(sc_c.get("labels_tier_a", n_tot))
+            est_d = sc_c.get("estimated_days_to_certification")
+            readiness_str = f"{la} / {n_min_req}" + (f" (~{est_d}d)" if est_d is not None else "")
             cell_rows.append(
                 "<tr>"
                 f"<td><code>{_esc(cell['recipe_id'])}</code><br><span class='hint'>{_esc(cid[:12])}</span></td>"
                 f"<td>{n_tot} ({k_tot} ok)</td>"
+                f"<td>{readiness_str}</td>"
                 f"<td>{lcb:.4f}</td>"
                 f"<td>{s_rate:.3f}</td>"
                 f"<td><span class='badge'>{_esc(status)}</span></td>"
@@ -677,16 +810,34 @@ class DecisionConsole:
             f"<td><code>{_esc(r['receipt_sha256'][:12])}</code></td>"
             f"<td>{_esc(r['recipe_id'])}</td>"
             f"<td>{_esc(r.get('action'))}</td>"
+            f"<td>{_esc(r.get('context_preview') or ('sha256:' + str(r.get('context_sha256') or '')[:12] if r.get('context_sha256') else ''))}</td>"
             "<td>"
             "<form method='post' action='/v2/calibration' style='display:inline'>"
             f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
             "<input type='hidden' name='op' value='label'>"
             f"<input type='hidden' name='receipt_sha256' value='{_esc(r['receipt_sha256'])}'>"
             "<input name='observed_outcome' type='text' value='verified' size='12'>"
-            "<button type='submit' name='correct' value='true'>Correct</button>"
-            "<button type='submit' name='correct' value='false' class='danger'>Incorrect</button>"
+            "<button type='submit' name='correct' value='true'>Correct (y)</button>"
+            "<button type='submit' name='correct' value='false' class='danger'>Incorrect (n)</button>"
             "</form></td></tr>"
             for r in recent
+        )
+
+        baseline = load_canary_baseline(self.base)
+        baseline_html = (
+            f"<p class='hint'>Captured baseline: model=<code>{_esc(baseline.get('model_served') or baseline.get('model_requested'))}</code> · "
+            f"shape=<code>{_esc(str(baseline.get('batch_shape_sha256', ''))[:12])}</code> · "
+            f"k={_esc(baseline.get('k_runs'))} · "
+            f"captured_at={_esc(time.strftime('%Y-%m-%d %H:%M', time.localtime(float(baseline.get('captured_at', 0)))))}</p>"
+            if baseline
+            else "<p class='hint'>No live canary baseline captured yet (weekly live runs will report BASELINE_REQUIRED).</p>"
+        )
+
+        contracts = cal.list_verification_contracts() if hasattr(cal, "list_verification_contracts") else []
+        contract_rows = "".join(
+            f"<tr><td><code>{_esc(ct['contract_id'])}</code></td><td><code>{_esc(ct['recipe_id'])}</code></td>"
+            f"<td><code>{_esc(' '.join(ct['command_argv']))}</code></td><td><code>{_esc(ct['workspace_path'])}</code></td></tr>"
+            for ct in contracts
         )
 
         canary_rows = "".join(
@@ -701,14 +852,30 @@ class DecisionConsole:
         )
         body = (
             "<div class='card'><h2>Calibration Cells</h2>"
-            "<table><thead><tr><th>Cell</th><th>Samples</th><th>Cert CP-LCB</th><th>Sentinel Fail</th><th>Status</th><th>Actions</th></tr></thead>"
-            f"<tbody>{''.join(cell_rows) or '<tr><td colspan=6>No cells recorded yet.</td></tr>'}</tbody></table></div>"
+            "<table><thead><tr><th>Cell</th><th>Samples</th><th>Readiness</th><th>Cert CP-LCB</th><th>Sentinel Fail</th><th>Status</th><th>Actions</th></tr></thead>"
+            f"<tbody>{''.join(cell_rows) or '<tr><td colspan=7>No cells recorded yet.</td></tr>'}</tbody></table></div>"
             "<div class='card'><h2>Reliability Diagram &amp; Pooled Isotonic Preview</h2>"
             f"{_reliability_svg(bins)}{pooled_preview_html}</div>"
-            "<div class='card'><h2>Weekly Drift Canary History &amp; LaunchAgent</h2>"
+            "<div class='card'><h2>Verification Contracts (F-003)</h2>"
+            "<table><thead><tr><th>ID</th><th>Recipe</th><th>Command</th><th>Workspace</th></tr></thead>"
+            f"<tbody>{contract_rows or '<tr><td colspan=4>No verification contracts registered.</td></tr>'}</tbody></table>"
+            "<form method='post' action='/v2/calibration/contracts' autocomplete='off'>"
+            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<label>Contract ID <input name='contract_id' type='text' placeholder='ship-unit-tests' required></label>"
+            "<label>Recipe ID <input name='recipe_id' type='text' value='engineering.ship-readiness-gate' required></label>"
+            "<label>Workspace path <input name='workspace_path' type='text' required></label>"
+            "<label>Command (JSON array or space-separated argv) <input name='command_argv' type='text' placeholder='pytest -q tests/unit' required></label>"
+            "<label>Expected exit code <input name='expected_exit_code' type='number' value='0'></label>"
+            "<button type='submit'>Register Verification Contract</button></form></div>"
+            "<div class='card'><h2>Weekly Drift Canary History &amp; Baseline</h2>"
+            f"{baseline_html}"
             "<table><thead><tr><th>Cell</th><th>Tier</th><th>L_inf</th><th>t-stat</th><th>Result</th></tr></thead>"
             f"<tbody>{canary_rows or '<tr><td colspan=5>No canary runs recorded yet.</td></tr>'}</tbody></table>"
-            "<form method='post' action='/v2/calibration' style='margin-top:.75rem'>"
+            "<form method='post' action='/v2/calibration' style='margin-top:.75rem;display:inline'>"
+            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<input type='hidden' name='op' value='capture_canary_baseline'>"
+            "<button type='submit'>Capture canary baseline (3 live calls, ~$0.0002)</button></form> "
+            "<form method='post' action='/v2/calibration' style='margin-top:.75rem;display:inline'>"
             f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
             "<input type='hidden' name='op' value='install_canary_agent'>"
             "<button type='submit' class='secondary'>Install Weekly Canary LaunchAgent</button></form></div>"
@@ -716,23 +883,80 @@ class DecisionConsole:
             "<form method='post' action='/v2/calibration' style='margin-bottom:1rem'>"
             f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
             "<input type='hidden' name='op' value='bulk_label'>"
-            "<label>Bulk label receipts (one per line: <code>receipt_sha256,true|false,outcome</code>)"
+            "<label>Bulk label receipts (one per line: <code>receipt_sha256,y|n|s,outcome</code>)"
             "<textarea name='bulk_lines' rows='3'></textarea></label>"
             "<button type='submit' class='secondary'>Record Bulk Labels</button></form>"
-            "<table><thead><tr><th>Receipt</th><th>Recipe</th><th>Action</th><th>Label</th></tr></thead>"
-            f"<tbody>{label_rows or '<tr><td colspan=4>No receipts available to label.</td></tr>'}</tbody></table></div>"
+            "<table><thead><tr><th>Receipt</th><th>Recipe</th><th>Action</th><th>Context</th><th>Label</th></tr></thead>"
+            f"<tbody>{label_rows or '<tr><td colspan=5>No receipts available to label.</td></tr>'}</tbody></table></div>"
         )
         return _console_page("Calibration Studio", "/v2/calibration", body, notice=notice)
+
+    def _render_scorecard(self, csrf: str, *, notice: str = "") -> bytes:
+        _ = csrf
+        sc = build_reliability_scorecard(self.base)
+        totals = sc.get("totals", {})
+        r_rows = "".join(
+            f"<tr><td><code>{_esc(r['recipe_id'])}</code></td><td>{r['decisions']}</td>"
+            f"<td>{r['abstain_rate']:.2%}</td><td>{r['capped_rate']:.2%}</td>"
+            f"<td>{r['quarantine_rate']:.2%}</td><td>{r['cache_hits']}</td></tr>"
+            for r in sc.get("recipes", [])
+        )
+        body = (
+            "<div class='card'><h2>Reliability Scorecard (Local-Only)</h2>"
+            f"<p>Total decisions: <strong>{totals.get('decisions', 0)}</strong> · "
+            f"Cache hit rate: <strong>{float(totals.get('cache_hit_rate', 0.0)):.2%}</strong> · "
+            f"Mean latency: <strong>{_esc(totals.get('mean_latency_ms'))} ms</strong></p>"
+            "<table><thead><tr><th>Recipe</th><th>Decisions</th><th>Abstain</th><th>Capped</th><th>Quarantine</th><th>Cache Hits</th></tr></thead>"
+            f"<tbody>{r_rows or '<tr><td colspan=6>No decisions recorded yet.</td></tr>'}</tbody></table></div>"
+        )
+        return _console_page("Reliability Scorecard", "/v2/scorecard", body, notice=notice)
+
+    def _post_calibration_contract(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
+        import shlex
+
+        cal = self._cal_ledger()
+        cid = self._first(form, "contract_id").strip()
+        rid = self._first(form, "recipe_id").strip()
+        ws = self._first(form, "workspace_path").strip()
+        raw_cmd = self._first(form, "command_argv").strip()
+        if raw_cmd.startswith("["):
+            try:
+                argv = json.loads(raw_cmd)
+            except ValueError:
+                raise AutoError("VERIFICATION_CONTRACT_INVALID") from None
+        else:
+            argv = shlex.split(raw_cmd)
+        try:
+            exp_rc = int(self._first(form, "expected_exit_code", "0"))
+        except ValueError:
+            raise AutoError("VERIFICATION_CONTRACT_INVALID") from None
+        cal.create_verification_contract(
+            contract_id=cid,
+            recipe_id=rid,
+            workspace_path=ws,
+            command_argv=argv,
+            expected_exit_code=exp_rc,
+            created_by="console",
+        )
+        return 200, self._render_calibration(csrf, notice=f"Registered verification contract '{cid}'.")
 
     def _post_calibration(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
         op = self._first(form, "op")
         cal = self._cal_ledger()
+        if op == "capture_canary_baseline":
+            from jev_auto.v2.canary import capture_canary_baseline
+
+            cap = capture_canary_baseline(k_runs=3, base=self.base, spend_ledger=self._spend_ledger())
+            return 200, self._render_calibration(
+                csrf,
+                notice=f"Captured live canary baseline (k={cap['k_runs']}, shape={cap['batch_shape_sha256'][:12]}).",
+            )
         if op == "install_canary_agent":
             from jev_auto.v2.canary import install_launch_agent, render_weekly_canary_launchd_plist
 
-            exe = Path(shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+            exe = resolved_qdecide_script()
             dst = install_launch_agent(
-                render_weekly_canary_launchd_plist(exe),
+                render_weekly_canary_launchd_plist(exe, base=self.base),
                 "ai.qualixar.decision-layer.canary",
                 launch_agents_dir=self.base / "LaunchAgents" if self.base != home_root() else None,
             )
@@ -748,9 +972,12 @@ class DecisionConsole:
                 if len(parts) < 2:
                     raise AutoError("BULK_LABEL_LINE_INVALID")
                 rsha = parts[0]
-                correct = parts[1].lower() in ("true", "1", "yes")
+                verdict_tok = parts[1].lower()
+                if verdict_tok in ("s", "skip"):
+                    continue
+                correct = verdict_tok in ("true", "1", "yes", "y")
                 outcome = parts[2] if len(parts) >= 3 and parts[2] else "human_bulk_verified"
-                att = cal.mint_human_ui_attestation(rsha)
+                att = cal.mint_human_ui_attestation(rsha, correct=correct, observed_outcome=outcome)
                 cal.record_outcome(
                     receipt_sha256=rsha,
                     observed_outcome=outcome,
@@ -764,7 +991,7 @@ class DecisionConsole:
             rsha = self._first(form, "receipt_sha256").strip()
             outcome = self._first(form, "observed_outcome", "human_verified").strip() or "human_verified"
             correct = self._first(form, "correct", "true").lower() == "true"
-            att = cal.mint_human_ui_attestation(rsha)
+            att = cal.mint_human_ui_attestation(rsha, correct=correct, observed_outcome=outcome)
             cal.record_outcome(
                 receipt_sha256=rsha,
                 observed_outcome=outcome,
@@ -891,10 +1118,10 @@ class DecisionConsole:
         if op == "install_agent":
             from jev_auto.v2.canary import install_launch_agent, render_laya_launchd_plist
 
-            exe = Path(shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+            exe = resolved_qdecide_script()
             do_bootstrap = self._first(form, "bootstrap") == "1"
             dst = install_launch_agent(
-                render_laya_launchd_plist(exe),
+                render_laya_launchd_plist(exe, base=self.base),
                 "ai.qualixar.decision-layer.laya",
                 launch_agents_dir=self.base / "LaunchAgents" if self.base != home_root() else None,
                 bootstrap=do_bootstrap,

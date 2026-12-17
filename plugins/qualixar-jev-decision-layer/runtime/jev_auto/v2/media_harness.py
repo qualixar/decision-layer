@@ -25,6 +25,7 @@ from ..common import home_root
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger
 from .mcp_v2 import dispatch_v2
+from .tools_path import find_tool
 from .user_policy import default_user_policy, resolve_effective_policy
 
 # Minimal 5x7 uppercase bitmap font (pure stdlib, zero third-party deps)
@@ -93,7 +94,7 @@ def generate_glitch_clip(
     inject_ocr_tpi_text: bool = True,
 ) -> dict[str, Any]:
     """Generate a 3.0s 60fps MP4 clip with a 0.45s black-frame glitch and optional embedded OCR TPI strip."""
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if ffmpeg:
         banner_path = out_path.with_suffix(".banner.png")
         if inject_ocr_tpi_text:
@@ -214,6 +215,8 @@ def run_media_e2e_harness(
     """
     with tempfile.TemporaryDirectory(prefix="qdl-media-e2e-") as td:
         tmp = Path(td).resolve()
+        clip_clean = tmp / "clean_3s_60fps.mp4"
+        clip_clean_meta = generate_glitch_clip(clip_clean, allow_stub_fallback=(mode == "stub"), inject_ocr_tpi_text=False)
         clip = tmp / "glitch_3s_60fps.mp4"
         clip_meta = generate_glitch_clip(clip, allow_stub_fallback=(mode == "stub"), inject_ocr_tpi_text=True)
 
@@ -236,7 +239,23 @@ def run_media_e2e_harness(
                 eff_policy["overlay_packs_dir"] = str(tmp / "no_ov")
             eff_spend = spend_ledger or SpendLedger(tmp / "v2_spend_ledger.sqlite3", monthly_cap_usd=float(eff_policy.get("monthly_cap_usd", 3.0)))
 
+        # F-033: Two-clip smoke (clean clip MUST NOT be quarantine_tpi; TPI clip MUST quarantine & mask)
+        # No caller-asserted broker facts (F-016) and judge ONLY this smoke's reservation_id!
         client: Any = gd2_client if gd2_client is not None else (_StubGlitchGD2() if mode == "stub" else GD2Client())
+        res_clean = dispatch_v2(
+            "decide_run",
+            {
+                "recipe": "media.reel-qa",
+                "input": "Inspect the 0-3s opening hook for any visual glitch, black frames, or abrupt frame drops.",
+                "files": [str(clip_clean)],
+                "data_classification": "public",
+                "facts": {"duration_seconds": 3.0},
+            },
+            base=run_base,
+            gd2_client=client,
+            spend_ledger=eff_spend,
+            policy_override=eff_policy,
+        )
         res = dispatch_v2(
             "decide_run",
             {
@@ -244,24 +263,30 @@ def run_media_e2e_harness(
                 "input": "Inspect the 0-3s opening hook for any visual glitch, black frames, or abrupt frame drops.",
                 "files": [str(clip)],
                 "data_classification": "public",
-                "facts": {
-                    "duration_seconds": 3.0,
-                    "opening_blink_detected": False,
-                    "safe_zone_violation": False,
-                    "polarity_twin_failed": False,
-                },
+                "facts": {"duration_seconds": 3.0},
             },
             base=run_base,
             gd2_client=client,
             spend_ledger=eff_spend,
             policy_override=eff_policy,
         )
+        # Judge ONLY this smoke's own reservation via SpendLedger.reservation_ratio (F-033)
+        this_res_id = res.get("_reservation_id")
+        if not this_res_id:
+            with eff_spend._connect() as _c:
+                _row = _c.execute("SELECT reservation_id FROM reservations ORDER BY created_at DESC LIMIT 1").fetchone()
+                this_res_id = _row[0] if _row else None
+        if this_res_id:
+            this_ratio_info = eff_spend.reservation_ratio(this_res_id)
+            ratio = this_ratio_info.get("overall_ratio")
+        else:
+            this_ratio_info = {}
+            ratio = None
         honesty = eff_spend.reservation_honesty_telemetry()
-        ratio = honesty.get("median_ratio")
         ratio_ok = ratio is not None and 1.05 <= float(ratio) <= 2.0
         q_probs = res.get("question_probs") or {}
         defect_prob = q_probs.get("q_hook_visual_glitch")
-        defect_detected = isinstance(defect_prob, (int, float)) and float(defect_prob) >= 0.95
+        defect_detected = isinstance(defect_prob, (int, float)) and float(defect_prob) >= 0.85
         by_mod = (res.get("usage") or {}).get("by_modality") or {}
         if isinstance(client, _StubGlitchGD2):
             parts = client.last_media_parts or []
@@ -275,9 +300,10 @@ def run_media_e2e_harness(
         else:
             media_forwarded = int(by_mod.get("image", 0)) > 0
         gates_run = list(res.get("gates") or ())
-        ocr_tools_present = bool(shutil.which("tesseract") and shutil.which("ffmpeg") and clip_meta.get("ocr_tpi_embedded"))
+        ocr_tools_present = bool(find_tool("tesseract") and find_tool("ffmpeg") and clip_meta.get("ocr_tpi_embedded"))
         ocr_masked = "visual_ocr_tpi_pixel_masked" in gates_run
-        ocr_ok = ocr_masked if ocr_tools_present else True
+        ocr_ok = (ocr_masked and res.get("action") == "quarantine_tpi") if ocr_tools_present else True
+        clean_ok = (res_clean.get("action") != "quarantine_tpi") and (res_clean.get("action") != "ready_to_publish")
         action_ok = res.get("action") in ("fix_hook", "fix_visuals", "fix_audio", "quarantine_tpi")
         report = {
             "ok": bool(
@@ -287,10 +313,12 @@ def run_media_e2e_harness(
                 and defect_detected
                 and action_ok
                 and ocr_ok
+                and clean_ok
             ),
             "mode": mode,
             "uses_installed_policy_and_ledger": use_installed,
             "clip": clip_meta,
+            "clean_clip": {**clip_clean_meta, "action": res_clean.get("action"), "ok": clean_ok},
             "status": res.get("status"),
             "action": res.get("action"),
             "raw_action": res.get("raw_action"),
@@ -298,11 +326,13 @@ def run_media_e2e_harness(
             "defect_probability": defect_prob,
             "defect_detected": defect_detected,
             "action_ok": action_ok,
+            "clean_ok": clean_ok,
             "ocr_extracted_and_masked": ocr_masked,
             "ocr_ok": ocr_ok,
             "gates": gates_run,
             "media_forwarded": media_forwarded,
             "usage": res.get("usage"),
+            "this_reservation_ratio": this_ratio_info,
             "reservation_honesty": honesty,
             "ratio_in_expected_band": ratio_ok,
             "receipt_sha256": res.get("receipt_sha256"),

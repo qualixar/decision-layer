@@ -417,11 +417,14 @@ def _extract_release_question_probs(
     raw_answers: Mapping[str, Any],
     twin_results: Mapping[str, Mapping[str, Any]],
     score_gates: Mapping[str, Mapping[str, Any]],
+    compiled_questions: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
-    """Extract canonical scalar probabilities per non-sentinel question for provenance checks."""
+    """Extract canonical scalar probabilities per non-sentinel compiled question."""
     out: dict[str, float] = {}
     for qid, ans in raw_answers.items():
         if qid in (SENTINEL_POS_KEY, SENTINEL_NEG_KEY) or qid.endswith("__rev"):
+            continue
+        if compiled_questions is not None and qid not in compiled_questions:
             continue
         if not isinstance(ans, Mapping):
             continue
@@ -444,6 +447,130 @@ def _extract_release_question_probs(
     return out
 
 
+def _condition_confidence(
+    cond: Mapping[str, Any],
+    raw_answers: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    key_maps: Mapping[str, Mapping[str, str | None]],
+    twin_results: Mapping[str, Mapping[str, Any]],
+    score_gates: Mapping[str, Mapping[str, Any]],
+) -> float | None:
+    """Return the oriented probability that `cond` holds (F-020).
+
+    - noul_ge -> p
+    - noul_le -> 1 - p
+    - score_tail_ge -> upper-tail mass
+    - score_tail_le -> lower-tail mass
+    - choice_is/in/accepted -> mapped-candidate probability (twin mean when twinned)
+    - fact_* -> None (deterministic, excluded from probability calibration)
+    - all -> min(non-None children); any -> max(non-None children); not -> 1 - child
+    """
+    op = cond["op"]
+    if op == "all":
+        vals = [
+            _condition_confidence(c, raw_answers, facts, key_maps, twin_results, score_gates)
+            for c in cond["conditions"]
+        ]
+        non_none = [v for v in vals if v is not None]
+        return min(non_none) if non_none else None
+    if op == "any":
+        vals = [
+            _condition_confidence(c, raw_answers, facts, key_maps, twin_results, score_gates)
+            for c in cond["conditions"]
+        ]
+        non_none = [v for v in vals if v is not None]
+        return max(non_none) if non_none else None
+    if op == "not":
+        child = _condition_confidence(cond["condition"], raw_answers, facts, key_maps, twin_results, score_gates)
+        return (1.0 - child) if child is not None else None
+    if op.startswith("fact_"):
+        return None
+    if op in ("noul_ge", "noul_le"):
+        ans = raw_answers.get(cond["question"])
+        if not isinstance(ans, Mapping) or ans.get("type") != "noul" or not number(ans.get("noul"), 0.0, 1.0):
+            return None
+        p = float(ans["noul"])
+        return p if op == "noul_ge" else max(0.0, min(1.0, 1.0 - p))
+    if op in ("score_tail_ge", "score_tail_le"):
+        qid = cond["question"]
+        sg = score_gates.get(qid)
+        if not sg:
+            return None
+        probs = sg.get("probabilities")
+        if not isinstance(probs, list) or not probs:
+            return None
+        cut = int(cond["cut"])
+        if op == "score_tail_ge":
+            return float(sum(probs[cut:]))
+        return float(sum(probs[: cut + 1]))
+    if op in ("score_ge", "score_le"):
+        qid = cond["question"]
+        sg = score_gates.get(qid)
+        if not sg or not sg.get("probabilities"):
+            return None
+        return float(max(sg["probabilities"]))
+    if op in ("choice_is", "choice_in", "choice_accepted"):
+        qid = cond["question"]
+        if qid in twin_results:
+            tr = twin_results[qid]
+            if number(tr.get("mean_prob"), 0.0, 1.0):
+                return float(tr["mean_prob"])
+        ans = raw_answers.get(qid)
+        if not isinstance(ans, Mapping) or ans.get("type") != "choice":
+            return None
+        probs = ans.get("probabilities")
+        if not isinstance(probs, Mapping) or not probs:
+            return None
+        kmap = key_maps.get(qid, {})
+        if op == "choice_is":
+            target = cond.get("value")
+            matched = [float(pv) for pk, pv in probs.items() if kmap.get(pk, pk) == target and number(pv, 0.0, 1.0)]
+            return max(matched) if matched else 0.0
+        if op == "choice_in":
+            targets = set(cond.get("values") or ())
+            matched = [float(pv) for pk, pv in probs.items() if kmap.get(pk, pk) in targets and number(pv, 0.0, 1.0)]
+            return sum(matched) if matched else 0.0
+        vals = [float(pv) for pv in probs.values() if number(pv, 0.0, 1.0)]
+        return max(vals) if vals else None
+    return None
+
+
+def _collect_release_condition_probs(
+    cond: Mapping[str, Any],
+    rule_id: str,
+    raw_answers: Mapping[str, Any],
+    facts: Mapping[str, Any],
+    key_maps: Mapping[str, Mapping[str, str | None]],
+    twin_results: Mapping[str, Mapping[str, Any]],
+    score_gates: Mapping[str, Mapping[str, Any]],
+    *,
+    path: str = "root",
+    out: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Collect oriented confidence per atomic probabilistic condition in a matched release rule (F-020)."""
+    acc = out if out is not None else {}
+    op = cond["op"]
+    if op in ("all", "any"):
+        for idx, child in enumerate(cond["conditions"]):
+            _collect_release_condition_probs(
+                child, rule_id, raw_answers, facts, key_maps, twin_results, score_gates,
+                path=f"{path}.{op}{idx}", out=acc,
+            )
+        return acc
+    if op == "not":
+        conf = _condition_confidence(cond, raw_answers, facts, key_maps, twin_results, score_gates)
+        if conf is not None:
+            acc[f"{rule_id}:{path}.not"] = conf
+        return acc
+    if op.startswith("fact_"):
+        return acc
+    conf = _condition_confidence(cond, raw_answers, facts, key_maps, twin_results, score_gates)
+    if conf is not None:
+        qid = cond.get("question", "cond")
+        acc[f"{rule_id}:{path}:{op}:{qid}"] = conf
+    return acc
+
+
 def compose_decision(
     compiled_pack: Mapping[str, Any],
     raw_answers: Mapping[str, Any],
@@ -451,6 +578,7 @@ def compose_decision(
     facts: Mapping[str, Any] | None = None,
     calibration_status: str | None = None,
     certified_threshold: float | None = None,
+    calibrated_governing_prob: float | None = None,
 ) -> dict[str, Any]:
     """Compose a typed, fail-closed v2 decision inside the broker before any compaction."""
     eff_facts = dict(facts or {})
@@ -493,7 +621,9 @@ def compose_decision(
         )
 
     score_gates = _evaluate_score_gates(raw_answers, score_configs)
-    release_question_probs = _extract_release_question_probs(raw_answers, twin_results, score_gates)
+    question_probs = _extract_release_question_probs(
+        raw_answers, twin_results, score_gates, compiled_pack.get("compiled_questions")
+    )
 
     # 3. Evaluate rules in compile-time Kleene K_3 Normal Form (restrain strictly before release)
     rules = compiled_pack["normal_form_rules"]
@@ -530,7 +660,10 @@ def compose_decision(
             "sentinels": sentinel_res,
             "twins": twin_results,
             "score_gates": score_gates,
-            "release_question_probs": release_question_probs,
+            "question_probs": question_probs,
+            "release_question_probs": question_probs,
+            "release_condition_probs": {},
+            "governing_prob": None,
             "reasons": ["NO_RULE_MATCHED"],
             "execution_authorized": False,
         }
@@ -581,8 +714,29 @@ def compose_decision(
             }
         resolved_action = action_spec
 
-    # 5. Calibration cap: uncertified recipes NEVER release actions, and certified
-    # recipes enforce their persisted LTT threshold (tau_star) at runtime.
+    # 5. Compute oriented release condition confidence (F-020) and apply calibration cap.
+    release_condition_probs: dict[str, float] = {}
+    raw_governing_prob: float | None = None
+    if matched_rule["kind"] == "release":
+        release_condition_probs = _collect_release_condition_probs(
+            matched_rule["when"],
+            matched_rule["id"],
+            raw_answers,
+            eff_facts,
+            key_maps,
+            twin_results,
+            score_gates,
+        )
+        raw_governing_prob = _condition_confidence(
+            matched_rule["when"],
+            raw_answers,
+            eff_facts,
+            key_maps,
+            twin_results,
+            score_gates,
+        )
+
+    eff_gov = float(calibrated_governing_prob) if calibrated_governing_prob is not None else raw_governing_prob
     capped = False
     final_action = resolved_action
     status = "DECIDED"
@@ -597,8 +751,7 @@ def compose_decision(
         and certified_threshold is not None
     ):
         tau = float(certified_threshold)
-        gov = min(release_question_probs.values()) if release_question_probs else None
-        if gov is None or gov < tau:
+        if eff_gov is None or eff_gov < tau:
             capped = True
             final_action = "verify" if "verify" in allowed_actions else "abstain"
             status = "CAPPED_BELOW_THRESHOLD"
@@ -615,7 +768,11 @@ def compose_decision(
         "sentinels": sentinel_res,
         "twins": twin_results,
         "score_gates": score_gates,
-        "release_question_probs": release_question_probs,
+        "question_probs": question_probs,
+        "release_question_probs": question_probs,
+        "release_condition_probs": release_condition_probs,
+        "raw_governing_prob": raw_governing_prob,
+        "governing_prob": eff_gov,
         "reasons": reasons,
         "execution_authorized": False,
     }

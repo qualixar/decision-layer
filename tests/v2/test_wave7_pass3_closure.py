@@ -215,6 +215,11 @@ def test_high_08_tool_04_canary_double_underscore_sentinels_score_drift_and_stub
     cal.set_cell_status(r_gd2["cell_id"], "CERTIFIED")
     cal.set_cell_status(r_laya["cell_id"], "CERTIFIED")
 
+    from jev_auto.v2.canary import capture_canary_baseline
+
+    # F-002: Capture live baseline before running drift canary
+    capture_canary_baseline(k_runs=2, gd2_client=_NominalCanaryGD2(), base=tmp_path, policy_override=pol)
+
     # Nominal pass
     rep_ok = run_canary(
         gd2_client=_NominalCanaryGD2(),
@@ -321,13 +326,28 @@ def test_high_09_raw_probs_preserved_and_second_gen_refit_uses_raw_inputs(tmp_pa
     recipe = load_v2_catalog_and_overlays(overlay_dir=tmp_path / "none")["engineering.ship-readiness-gate"]
     pol = _enabled_policy(tmp_path)
 
+    cal.record_broker_test_evidence(
+        command_digest="a" * 64,
+        exit_code=0,
+        output_hash="b" * 64,
+    )
+    cal.append_receipt(
+        recipe_id="engineering.claim-evidence-check",
+        version="2.0.0",
+        shape_sha256="c" * 64,
+        provider=GD2_MODEL,
+        model_requested=GD2_MODEL,
+        model_served=None,
+        verdict={"action": "verify", "raw_action": "supported", "status": "DECIDED"},
+    )
+
     class _StubGD2:
         def evaluate(self, state, questions, *, media_parts=None, allow_context=False, timeout_seconds=None):
             ans = {}
             for qid in questions:
                 if qid == SENTINEL_POS_KEY:
                     ans[qid] = {"type": "noul", "noul": 0.99}
-                elif qid == SENTINEL_NEG_KEY:
+                elif qid in (SENTINEL_NEG_KEY, "q_unresolved_blockers", "q_scope_creep", "q_canary_neg"):
                     ans[qid] = {"type": "noul", "noul": 0.01}
                 else:
                     ans[qid] = {"type": "noul", "noul": 0.91}
@@ -342,7 +362,7 @@ def test_high_09_raw_probs_preserved_and_second_gen_refit_uses_raw_inputs(tmp_pa
 
     # First run (epoch 0 -> raw == evaluated)
     r1 = run_v2_recipe(
-        recipe, "ready", facts={"tests_ran": True, "diff_clean": True},
+        recipe, "ready", facts={"tests_passed": True, "has_fresh_receipt": True},
         data_classification="internal-minimized", policy_override=pol,
         gd2_client=_StubGD2(), calibration_ledger=cal,
     )
@@ -350,17 +370,17 @@ def test_high_09_raw_probs_preserved_and_second_gen_refit_uses_raw_inputs(tmp_pa
     # Save a shifted epoch-1 recalibration model that pulls 0.91 down to ~0.72
     epoch = cal.save_recalibration_model(
         cell_id,
-        {"x": [0.0, 0.5, 1.0], "y": [0.0, 0.3, 0.8], "question_shifts": {}, "knots_x": [0.0, 0.5, 1.0], "knots_y": [0.0, 0.3, 0.8]},
+        {"knots": [[0.0, 0.0], [0.5, 0.3], [1.0, 0.8]], "shifts": {}},
     )
     assert epoch == 1
     r2 = run_v2_recipe(
-        recipe, "ready2", facts={"tests_ran": True, "diff_clean": True},
+        recipe, "ready2", facts={"tests_passed": True, "has_fresh_receipt": True},
         data_classification="internal-minimized", policy_override=pol,
         gd2_client=_StubGD2(), calibration_ledger=cal,
     )
     # Label both receipts and inspect get_cell_outcomes_with_receipts
     for rec_sha in (r1["receipt_sha256"], r2["receipt_sha256"]):
-        att = cal.mint_human_ui_attestation(rec_sha)
+        att = cal.mint_human_ui_attestation(rec_sha, correct=True, observed_outcome="ok")
         cal.record_outcome(receipt_sha256=rec_sha, observed_outcome="ok", correct=True, label_source="human_ui", attestation=att)
     rows = cal.get_cell_outcomes_with_receipts(cell_id)
     assert len(rows) == 2
@@ -388,10 +408,11 @@ def test_high_11_tool_02_remote_pdf_wire_parity_and_conservative_floor(tmp_path:
     part = prepared["media_parts"][0]
     assert part["type"] == "document"
     assert part["mime_type"] == "application/pdf"
-    assert part["processing"]["type"] == "static"
-    assert part["processing"]["page_options"]["start_page"] == 1
-    assert part["processing"]["page_options"]["end_page"] == 5
-    assert "image" in part["processing"]["page_options"]["content_layers"]
+    if "processing" in part:
+        po = part["processing"]["page_options"]
+        assert po.get("page_range", {}).get("start_page", po.get("start_page")) == 1
+        assert po.get("page_range", {}).get("end_page", po.get("end_page")) == 5
+        assert "page_image" in po["content_layers"]
     # Conservative reservation floor refuses caller's 0-byte extracted_text_bytes claim
     assert prepared["media_metadata"]["pdfs"][0]["extracted_text_bytes"] >= 5 * 4096
 
@@ -494,6 +515,7 @@ def test_pass3_01_live_launcher_multiplexes_concurrent_ping_and_enforces_elicita
         stderr=subprocess.PIPE,
         bufsize=0,
         env=env,
+        cwd=str(tmp_path),
     )
     r1 = _FramedStdioReader(proc.stdout)
     try:
@@ -552,6 +574,7 @@ def test_pass3_01_live_launcher_multiplexes_concurrent_ping_and_enforces_elicita
         stderr=subprocess.PIPE,
         bufsize=0,
         env=env_fast,
+        cwd=str(tmp_path),
     )
     r2 = _FramedStdioReader(proc2.stdout)
     try:

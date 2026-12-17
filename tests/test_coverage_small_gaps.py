@@ -260,11 +260,13 @@ class SetupMainTests(_TempState):
         _FakeServer.instances = []
         out = io.StringIO()
         out.isatty = lambda: tty
+        clean_env = {k: v for k, v in os.environ.items() if k not in setup_server._AGENT_ENV_VARS}
+        clean_env.update(environment)
         with patch.object(setup_server, "SetupServer", _FakeServer), \
              patch.object(setup_server, "_private_forwarding_page", lambda url: url), \
              patch.object(setup_server.webbrowser, "open", lambda url: opened.append(url) or True), \
              patch.object(sys, "argv", ["setup_server", "--workspace", str(self.root)]), \
-             patch.dict(os.environ, environment), redirect_stdout(out):
+             patch.dict(os.environ, clean_env, clear=True), redirect_stdout(out):
             try:
                 setup_server.main()
                 code = 0

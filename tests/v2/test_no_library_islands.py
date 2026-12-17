@@ -239,16 +239,16 @@ def test_per_recipe_pre_and_post_gates_run_via_dispatch_v2(tmp_path: Path) -> No
     assert "media_polarity_twins_post" in res_reel["gates"]
     assert "transcript" in stub3.calls[0]["media_parts"][0]["processing"]["content_layers"]
 
-    # 4. Trust-partitioned offset logits on slm.answer-sufficiency
+    # 4. slm.answer-sufficiency runs cleanly without fake 0.5 trust prior (F-026)
     stub4 = _CapturingStub()
     res_slm = dispatch_v2(
         "decide_run",
-        {"recipe": "slm.answer-sufficiency", "input": "Does memory answer question?"},
+        {"recipe": "slm.answer-sufficiency", "input": {"question": "What?", "memories": ["Answer here."]}},
         base=tmp_path,
         gd2_client=stub4,
         policy_override=pol,
     )
-    assert "trust_partitioned_offset_logits" in res_slm["gates"]
+    assert res_slm["status"] in ("DECIDED", "CAPPED_UNCERTIFIED")
 
 
 def test_tool_01_multi_item_offline_pack_25_comments_x_4_questions_is_102q() -> None:
@@ -273,11 +273,12 @@ def test_tool_01_multi_item_offline_pack_25_comments_x_4_questions_is_102q() -> 
         ],
         "default_action": "drop",
     }
-    items = [f"Comment #{i}: please explain calibration" for i in range(25)]
+    # F-027 adds 1 batch-level __batch_injection question -> max 99 user questions + 1 injection + 2 sentinels = 102
+    items = [f"Comment #{i}: please explain calibration" for i in range(24)]
     compiled = compile_multi_item_pack(recipe, items, check_code="a1b2c3")
     assert compiled["interactive"] is False
-    assert compiled["user_question_count"] == 100
-    assert compiled["envelope"]["num_questions"] == 102  # 100 user Qs + 2 sentinels in 1 HTTP call
+    assert compiled["user_question_count"] == 96
+    assert compiled["envelope"]["num_questions"] == 99  # 96 user Qs + 1 __batch_injection + 2 sentinels <= 102
     assert len(compiled["shape_sha256"]) == 64
 
 
@@ -298,10 +299,10 @@ def test_tool_02_09_and_gth_08_media_uri_pdf_layers_and_files_api(tmp_path: Path
         with pytest.raises(AutoError):
             validate_media_uri(bad)
 
-    # TOOL-09: PDF page_options.content_layers
-    pdf_part = build_pdf_document_part(inline_b64="JVBERi0=", resolution="low", content_layers=("image", "text"), page_start=1, page_end=3)
+    # TOOL-09 / F-021: PDF page_options.content_layers uses canonical page_image/page_text
+    pdf_part = build_pdf_document_part(inline_b64="JVBERi0=", resolution="low", content_layers=("page_image", "page_text"), page_start=1, page_end=3)
     assert pdf_part["type"] == "document"
-    assert pdf_part["processing"]["page_options"] == {"content_layers": ["image", "text"], "start_page": 1, "end_page": 3}
+    assert pdf_part["processing"]["page_options"] == {"content_layers": ["page_image", "page_text"], "start_page": 1, "end_page": 3}
 
     # GTH-08: Files API upload helper via stub transport
     f = tmp_path / "big.mp4"
