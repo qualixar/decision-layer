@@ -125,7 +125,15 @@ def build_receipt_v2(
         "sentinel_failed": bool(verdict.get("sentinel_failed", False)),
         "recalibrated": bool(verdict.get("recalibrated", False)),
         "confidence_drift_codes": list(verdict.get("confidence_drift_codes", [])),
-        "question_probs": dict(verdict.get("release_question_probs", {})) if isinstance(verdict.get("release_question_probs"), Mapping) else {},
+        "question_probs": (
+            dict(verdict.get("release_question_probs"))
+            if isinstance(verdict.get("release_question_probs"), Mapping) and verdict.get("release_question_probs")
+            else (
+                dict(verdict.get("question_probs"))
+                if isinstance(verdict.get("question_probs"), Mapping)
+                else {}
+            )
+        ),
         "reasons": list(verdict.get("reasons", [])),
         "usage": dict(usage or {}),
         "elapsed_ms": elapsed_ms,
@@ -204,9 +212,13 @@ class CalibrationLedger:
                 );
                 CREATE TABLE IF NOT EXISTS broker_test_evidence (
                     evidence_hash TEXT PRIMARY KEY,
+                    receipt_sha256 TEXT,
+                    cell_id TEXT,
                     command_digest TEXT NOT NULL,
                     exit_code INTEGER NOT NULL,
                     output_hash TEXT NOT NULL,
+                    derived_correct INTEGER NOT NULL DEFAULT 0,
+                    evidence_hmac TEXT,
                     recorded_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS recalibration_models (
@@ -230,6 +242,23 @@ class CalibrationLedger:
             cols = {row[1] for row in c.execute("PRAGMA table_info(cells)").fetchall()}
             if "selected_threshold" not in cols:
                 c.execute("ALTER TABLE cells ADD COLUMN selected_threshold REAL")
+            ev_cols = {row[1] for row in c.execute("PRAGMA table_info(broker_test_evidence)").fetchall()}
+            for col_name, col_def in (
+                ("receipt_sha256", "TEXT"),
+                ("cell_id", "TEXT"),
+                ("derived_correct", "INTEGER NOT NULL DEFAULT 0"),
+                ("evidence_hmac", "TEXT"),
+            ):
+                if col_name not in ev_cols:
+                    c.execute(f"ALTER TABLE broker_test_evidence ADD COLUMN {col_name} {col_def}")
+            # Deduplicate any legacy multi-outcome rows before creating unique index per receipt
+            c.execute(
+                "DELETE FROM outcomes WHERE id NOT IN ("
+                "SELECT MIN(id) FROM outcomes GROUP BY receipt_sha256)"
+            )
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_outcomes_receipt_unique ON outcomes(receipt_sha256)"
+            )
 
     def _key_path(self) -> Path:
         return self.path.with_name(self.path.name + ".attest.key")
@@ -283,15 +312,35 @@ class CalibrationLedger:
         nonce = secrets.token_hex(16)
         return {"nonce": nonce, "hmac": _attestation_digest(key, receipt_sha256, nonce)}
 
+    def _evidence_mac(
+        self,
+        *,
+        evidence_hash: str,
+        receipt_sha256: str,
+        cell_id: str,
+        command_digest: str,
+        exit_code: int,
+        output_hash: str,
+        derived_correct: int,
+    ) -> str:
+        key = self._local_attestation_key()
+        msg = (
+            f"broker-test:{evidence_hash}:{receipt_sha256}:{cell_id}:"
+            f"{command_digest}:{int(exit_code)}:{output_hash}:{int(derived_correct)}"
+        ).encode("utf-8")
+        return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
     def record_broker_test_evidence(
         self,
         *,
         command_digest: str,
         exit_code: int,
         output_hash: str,
+        receipt_sha256: str | None = None,
+        expected_exit_code: int = 0,
         now: float | None = None,
     ) -> str:
-        """Store a test result the broker itself observed and return its evidence hash."""
+        """Store a cryptographically signed test result the broker itself observed, bound to a receipt."""
         if (
             not isinstance(command_digest, str)
             or not command_digest
@@ -302,20 +351,111 @@ class CalibrationLedger:
         ):
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
         ts = time.time() if now is None else float(now)
-        evidence_hash = digest({
-            "command_digest": command_digest,
-            "exit_code": exit_code,
-            "output_hash": output_hash,
-            "recorded_at": ts,
-            "nonce": secrets.token_hex(8),
-        })
+        derived_correct = 1 if int(exit_code) == int(expected_exit_code) else 0
+        bound_receipt = str(receipt_sha256).strip() if isinstance(receipt_sha256, str) and receipt_sha256.strip() else ""
+        bound_cell = ""
         with self._conn() as c:
+            if bound_receipt:
+                rrow = c.execute(
+                    "SELECT cell_id FROM receipts WHERE receipt_sha256 = ?",
+                    (bound_receipt,),
+                ).fetchone()
+                if not rrow:
+                    raise AutoError("RECEIPT_NOT_FOUND")
+                bound_cell = str(rrow[0])
+            evidence_hash = digest({
+                "receipt_sha256": bound_receipt,
+                "cell_id": bound_cell,
+                "command_digest": command_digest,
+                "exit_code": exit_code,
+                "output_hash": output_hash,
+                "derived_correct": derived_correct,
+                "recorded_at": ts,
+                "nonce": secrets.token_hex(8),
+            })
+            ev_mac = self._evidence_mac(
+                evidence_hash=evidence_hash,
+                receipt_sha256=bound_receipt,
+                cell_id=bound_cell,
+                command_digest=command_digest,
+                exit_code=exit_code,
+                output_hash=output_hash,
+                derived_correct=derived_correct,
+            )
             c.execute(
-                "INSERT INTO broker_test_evidence(evidence_hash, command_digest, exit_code, output_hash, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (evidence_hash, command_digest, exit_code, output_hash, ts),
+                "INSERT INTO broker_test_evidence("
+                "evidence_hash, receipt_sha256, cell_id, command_digest, exit_code, "
+                "output_hash, derived_correct, evidence_hmac, recorded_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    evidence_hash,
+                    bound_receipt or None,
+                    bound_cell or None,
+                    command_digest,
+                    exit_code,
+                    output_hash,
+                    derived_correct,
+                    ev_mac,
+                    ts,
+                ),
             )
         return evidence_hash
+
+    def run_broker_test_command(
+        self,
+        cmd_args: Sequence[str],
+        *,
+        receipt_sha256: str,
+        expected_exit_code: int = 0,
+        timeout_seconds: float = 120.0,
+    ) -> dict[str, Any]:
+        """Execute a deterministic test command inside the trusted broker boundary and bind evidence to receipt."""
+        import subprocess as _subprocess
+
+        argv = [str(a) for a in cmd_args if str(a)]
+        if not argv:
+            raise AutoError("TEST_COMMAND_REQUIRED")
+        if not isinstance(receipt_sha256, str) or not receipt_sha256.strip():
+            raise AutoError("RECEIPT_NOT_FOUND")
+        # Verify receipt exists BEFORE executing test command
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT cell_id FROM receipts WHERE receipt_sha256 = ?",
+                (receipt_sha256.strip(),),
+            ).fetchone()
+            if not row:
+                raise AutoError("RECEIPT_NOT_FOUND")
+        proc = _subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout_seconds),
+            check=False,
+        )
+        cmd_digest = digest(" ".join(argv))
+        out_hash = digest((proc.stdout or "") + (proc.stderr or ""))
+        ev_hash = self.record_broker_test_evidence(
+            command_digest=cmd_digest,
+            exit_code=int(proc.returncode),
+            output_hash=out_hash,
+            receipt_sha256=receipt_sha256.strip(),
+            expected_exit_code=expected_exit_code,
+        )
+        derived_correct = int(proc.returncode) == int(expected_exit_code)
+        return {
+            "ok": derived_correct,
+            "exit_code": int(proc.returncode),
+            "derived_correct": derived_correct,
+            "receipt_sha256": receipt_sha256.strip(),
+            "attestation": {
+                "evidence_hash": ev_hash,
+                "receipt_sha256": receipt_sha256.strip(),
+                "command_digest": cmd_digest,
+                "exit_code": int(proc.returncode),
+                "output_hash": out_hash,
+                "derived_correct": derived_correct,
+            },
+        }
 
     def append_receipt(
         self,
@@ -465,12 +605,23 @@ class CalibrationLedger:
             body = decode(raw_body)
             gp = body.get("governing_prob")
             parsed_gp = float(gp) if isinstance(gp, (int, float)) and not isinstance(gp, bool) else None
+            q_probs = body.get("question_probs")
+            parsed_qprobs = (
+                {
+                    str(qk): float(qv)
+                    for qk, qv in q_probs.items()
+                    if isinstance(qv, (int, float)) and not isinstance(qv, bool)
+                }
+                if isinstance(q_probs, Mapping)
+                else {}
+            )
             out.append({
                 "receipt_sha256": rsha,
                 "correct": bool(correct),
                 "label_source": source,
                 "recorded_at": rec_at,
                 "governing_prob": parsed_gp,
+                "question_probs": parsed_qprobs,
                 "sentinel_failed": bool(body.get("sentinel_failed", False)),
             })
         return out
@@ -645,10 +796,30 @@ class CalibrationLedger:
                     raise AutoError("RECEIPT_NOT_FOUND")
                 cell_id = row[0]
                 if source == "deterministic_test":
-                    found = c.execute(
-                        "SELECT 1 FROM broker_test_evidence WHERE evidence_hash = ?", (token_hash,)
+                    ev_row = c.execute(
+                        "SELECT receipt_sha256, cell_id, command_digest, exit_code, output_hash, derived_correct, evidence_hmac "
+                        "FROM broker_test_evidence WHERE evidence_hash = ?",
+                        (token_hash,),
                     ).fetchone()
-                    if not found:
+                    if not ev_row:
+                        raise AutoError("OUTCOME_ATTESTATION_INVALID")
+                    ev_rsha, ev_cid, ev_cmd, ev_rc, ev_out, ev_corr, ev_mac = ev_row
+                    if not ev_rsha or str(ev_rsha) != receipt_sha256:
+                        raise AutoError("OUTCOME_ATTESTATION_RECEIPT_MISMATCH")
+                    if ev_cid and str(ev_cid) != str(cell_id):
+                        raise AutoError("OUTCOME_ATTESTATION_RECEIPT_MISMATCH")
+                    if bool(ev_corr) != bool(correct):
+                        raise AutoError("OUTCOME_ATTESTATION_LABEL_MISMATCH")
+                    expected_mac = self._evidence_mac(
+                        evidence_hash=token_hash,
+                        receipt_sha256=str(ev_rsha),
+                        cell_id=str(ev_cid or ""),
+                        command_digest=str(ev_cmd),
+                        exit_code=int(ev_rc),
+                        output_hash=str(ev_out),
+                        derived_correct=int(ev_corr),
+                    )
+                    if not isinstance(ev_mac, str) or not hmac.compare_digest(ev_mac, expected_mac):
                         raise AutoError("OUTCOME_ATTESTATION_INVALID")
                 try:
                     c.execute(
@@ -657,11 +828,20 @@ class CalibrationLedger:
                     )
                 except sqlite3.IntegrityError:
                     raise AutoError("OUTCOME_ATTESTATION_INVALID") from None
-                c.execute(
-                    "INSERT INTO outcomes(receipt_sha256, cell_id, observed_outcome, correct, label_source, recorded_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, source, ts),
-                )
+                already = c.execute(
+                    "SELECT 1 FROM outcomes WHERE receipt_sha256 = ?",
+                    (receipt_sha256,),
+                ).fetchone()
+                if already is not None:
+                    raise AutoError("RECEIPT_ALREADY_LABELED")
+                try:
+                    c.execute(
+                        "INSERT INTO outcomes(receipt_sha256, cell_id, observed_outcome, correct, label_source, recorded_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, source, ts),
+                    )
+                except sqlite3.IntegrityError:
+                    raise AutoError("RECEIPT_ALREADY_LABELED") from None
                 c.execute("COMMIT")
                 return {"receipt_sha256": receipt_sha256, "cell_id": cell_id, "correct": bool(correct)}
             except Exception:

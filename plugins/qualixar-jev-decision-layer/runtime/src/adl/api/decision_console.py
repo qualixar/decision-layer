@@ -28,7 +28,7 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs
 
 from jev_auto.common import AutoError, decode, home_root, private_dir
-from jev_auto.v2.approvals import ApprovalStore, resolve_approvals_db_path
+from jev_auto.v2.approvals import ALLOWED_DECISIONS_BY_KIND, DECISION_KINDS, ApprovalStore, resolve_approvals_db_path
 from jev_auto.v2.gd2 import GD2_MODEL, inspect_gd2_key_source
 from jev_auto.v2.ledger import SpendLedger, resolve_spend_db_path
 from jev_auto.v2.mcp_v2 import default_catalog_v2_path, load_v2_catalog_and_overlays
@@ -76,11 +76,14 @@ def _esc(val: object) -> str:
     return html.escape(str(val), quote=True)
 
 
-def _console_page(title: str, active_path: str, body: str, *, notice: str = "") -> bytes:
-    nav_links = "".join(
-        f"<a href='{_esc(href)}' class='{'active' if active_path.startswith(href) else ''}'>{_esc(label)}</a>"
-        for href, label in _V2_NAV
-    )
+def _console_page(title: str, active_path: str, body: str, *, notice: str = "", show_nav: bool = True) -> bytes:
+    nav_html = ""
+    if show_nav:
+        nav_links = "".join(
+            f"<a href='{_esc(href)}' class='{'active' if active_path.startswith(href) else ''}'>{_esc(label)}</a>"
+            for href, label in _V2_NAV
+        )
+        nav_html = f"<nav aria-label='Decision Console'>{nav_links}</nav>"
     banner = f"<div class='notice' role='status'>{_esc(notice)}</div>" if notice else ""
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
@@ -107,7 +110,7 @@ def _console_page(title: str, active_path: str, body: str, *, notice: str = "") 
         ".badge.ok{background:#16a34a;color:#fff}.badge.warn{background:#d97706;color:#fff}.badge.bad{background:#dc2626;color:#fff}"
         "code{overflow-wrap:anywhere;background:#0e1424;padding:.1rem .3rem;border-radius:4px}"
         "</style></head><body><main>"
-        f"<nav aria-label='Decision Console'>{nav_links}</nav>"
+        f"{nav_html}"
         f"<h1>{_esc(title)}</h1>{banner}{body}</main></body></html>"
     ).encode("utf-8")
 
@@ -198,10 +201,12 @@ class DecisionConsole:
         *,
         state_base: Path | None = None,
         credential_store: Any | None = None,
+        approval_credential_store: Any | None = None,
         catalog_path: Path | None = None,
     ) -> None:
         self.base = Path(state_base).expanduser().absolute() if state_base is not None else home_root()
         self.credential_store = credential_store
+        self.approval_credential_store = approval_credential_store
         self.catalog_path = catalog_path
 
     def _spend_ledger(self, pol: Mapping[str, Any] | None = None) -> SpendLedger:
@@ -212,7 +217,13 @@ class DecisionConsole:
         return CalibrationLedger(resolve_cal_db_path(self.base))
 
     def _approval_store(self) -> ApprovalStore:
-        return ApprovalStore(resolve_approvals_db_path(self.base), credential_store=self.credential_store)
+        return ApprovalStore(resolve_approvals_db_path(self.base), credential_store=self.approval_credential_store)
+
+    def allowed_decisions_for_approval(self, approval_id: str) -> frozenset[str]:
+        row = self._approval_store().get_approval(approval_id)
+        if row is None:
+            return frozenset()
+        return ALLOWED_DECISIONS_BY_KIND.get(str(row.get("kind", "")), DECISION_KINDS)
 
     def parse_form(self, raw_bytes: bytes) -> dict[str, list[str]]:
         if len(raw_bytes) > _MAX_V2_BODY:
@@ -232,7 +243,15 @@ class DecisionConsole:
         """Verify and consume a single-use per-approval launch token from `/v2/approvals/<id>?t=...`."""
         return self._approval_store().verify_and_consume_launch_token(approval_id, token)
 
-    def handle_get(self, path: str, csrf: str, *, notice: str = "") -> tuple[int, bytes]:
+    def handle_get(
+        self,
+        path: str,
+        csrf: str,
+        *,
+        notice: str = "",
+        readonly: bool = False,
+        single_scope_id: str | None = None,
+    ) -> tuple[int, bytes]:
         clean_path = path.split("?", 1)[0].rstrip("/") or "/v2"
         if clean_path == "/v2":
             return 200, self._render_overview(csrf, notice=notice)
@@ -241,10 +260,14 @@ class DecisionConsole:
         if clean_path == "/v2/keys":
             return 200, self._render_keys(csrf, notice=notice)
         if clean_path == "/v2/approvals":
-            return 200, self._render_approvals(csrf, focus_id=None, notice=notice)
+            return 200, self._render_approvals(
+                csrf, focus_id=single_scope_id, notice=notice, readonly=readonly, single_scope_id=single_scope_id
+            )
         if clean_path.startswith("/v2/approvals/"):
             aid = clean_path[len("/v2/approvals/"):]
-            return 200, self._render_approvals(csrf, focus_id=aid, notice=notice)
+            return 200, self._render_approvals(
+                csrf, focus_id=aid, notice=notice, readonly=readonly, single_scope_id=single_scope_id
+            )
         if clean_path == "/v2/calibration":
             return 200, self._render_calibration(csrf, notice=notice)
         if clean_path == "/v2/ledger":
@@ -259,7 +282,14 @@ class DecisionConsole:
             return 200, self._render_receipts(csrf, notice=notice)
         return 404, _console_page("Not Found", "/v2", "<p>Unknown Decision Console route.</p>")
 
-    def handle_post(self, path: str, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
+    def handle_post(
+        self,
+        path: str,
+        form: Mapping[str, list[str]],
+        csrf: str,
+        *,
+        single_scope_id: str | None = None,
+    ) -> tuple[int, bytes]:
         clean_path = path.split("?", 1)[0].rstrip("/")
         try:
             if clean_path == "/v2/policy":
@@ -267,7 +297,7 @@ class DecisionConsole:
             if clean_path == "/v2/keys":
                 return self._post_keys(form, csrf)
             if clean_path == "/v2/approvals" or clean_path.startswith("/v2/approvals/"):
-                return self._post_approvals(clean_path, form, csrf)
+                return self._post_approvals(clean_path, form, csrf, single_scope_id=single_scope_id)
             if clean_path == "/v2/calibration":
                 return self._post_calibration(form, csrf)
             if clean_path == "/v2/ledger":
@@ -348,6 +378,8 @@ class DecisionConsole:
             f"{media_radios}"
             f"<label><input type='checkbox' name='allow_files_api_upload' value='yes'{' checked' if pol.get('allow_files_api_upload') else ''}> "
             "Allow Gemini Files API upload for large media (&gt;100 MB video/audio or &gt;50 MB PDF, strictly after envelope and budget checks)</label>"
+            f"<label><input type='checkbox' name='allow_remote_media_uris' value='yes'{' checked' if pol.get('allow_remote_media_uris') else ''}> "
+            "Allow external signed HTTPS / YouTube media URIs (explicit bounds &amp; provider slicing enforced)</label>"
             "</div>"
             "<div class='card'><h2>Spend Budget &amp; Path Boundaries</h2>"
             f"<label>Monthly cap (USD) <input name='monthly_cap_usd' type='number' step='0.5' min='0' max='1000' value='{_esc(pol.get('monthly_cap_usd', DEFAULT_MONTHLY_CAP_USD))}'></label>"
@@ -367,6 +399,7 @@ class DecisionConsole:
         cur["default_data_classification"] = cls_val
         cur["media_egress"] = self._first(form, "media_egress", cur["media_egress"])
         cur["allow_files_api_upload"] = self._first(form, "allow_files_api_upload") == "yes"
+        cur["allow_remote_media_uris"] = self._first(form, "allow_remote_media_uris") == "yes"
         providers = [p for p in form.get("providers", []) if p in V2_SUPPORTED_PROVIDERS]
         cur["cloud_providers_enabled"] = list(dict.fromkeys(providers))
         try:
@@ -437,15 +470,30 @@ class DecisionConsole:
     # ------------------------------------------------------------------
     # /v2/approvals
     # ------------------------------------------------------------------
-    def _render_approvals(self, csrf: str, *, focus_id: str | None = None, notice: str = "") -> bytes:
+    def _render_approvals(
+        self,
+        csrf: str,
+        *,
+        focus_id: str | None = None,
+        notice: str = "",
+        readonly: bool = False,
+        single_scope_id: str | None = None,
+    ) -> bytes:
         store = self._approval_store()
-        rows = store.list_pending(include_decided=False)
-        if focus_id:
-            focused = store.get_approval(focus_id)
-            if focused is not None and all(r["approval_id"] != focus_id for r in rows):
-                rows = [focused] + rows
+        if single_scope_id:
+            focused = store.get_approval(single_scope_id)
+            rows = [focused] if focused is not None else []
+        else:
+            rows = store.list_pending(include_decided=False)
+            if focus_id:
+                focused = store.get_approval(focus_id)
+                if focused is not None and all(r["approval_id"] != focus_id for r in rows):
+                    rows = [focused] + rows
+        show_nav = not readonly and not single_scope_id
         if not rows:
-            return _console_page("Pending Approvals", "/v2/approvals", "<p>No pending human approvals.</p>", notice=notice)
+            return _console_page(
+                "Pending Approvals", "/v2/approvals", "<p>No pending human approvals.</p>", notice=notice, show_nav=show_nav
+            )
 
         cards: list[str] = []
         for row in rows:
@@ -453,16 +501,27 @@ class DecisionConsole:
             kind = row["kind"]
             summary = row.get("summary") or {}
             status = row["status"]
+            est_nano = summary.get("estimated_cost_nano_usd")
+            cost_str = f" · <strong>Est. cost:</strong> ${float(est_nano)/1e9:.6f}" if isinstance(est_nano, (int, float)) else ""
             meta = (
                 f"<p><strong>ID:</strong> <code>{_esc(aid)}</code> · "
                 f"<strong>Kind:</strong> <code>{_esc(kind)}</code> · "
                 f"<strong>Status:</strong> <span class='badge'>{_esc(status)}</span></p>"
                 f"<p><strong>Recipe:</strong> <code>{_esc(row.get('recipe_id') or summary.get('selected_id') or '')}</code> · "
-                f"<strong>Provider:</strong> <code>{_esc(row.get('provider') or 'local')}</code> · "
+                f"<strong>Provider:</strong> <code>{_esc(row.get('provider') or 'local')}</code>{cost_str} · "
                 f"<strong>Reason:</strong> {_esc(summary.get('reason', ''))}</p>"
             )
             if status != "pending":
                 cards.append(f"<div class='card'>{meta}<p class='hint'>Already decided ({_esc(row.get('decision_kind'))}).</p></div>")
+                continue
+            if readonly:
+                cards.append(
+                    f"<div class='card' data-role='read-only-preview'>{meta}"
+                    "<p class='hint'><strong>Read-only approval preview.</strong> "
+                    "Agent-provided links cannot grant approval or establish a console session. "
+                    f"To confirm as a human, run <code>qdecide ui --approve {_esc(aid)}</code> in your terminal "
+                    "or open your signed-in Decision Console tab (<code>qdecide ui</code>).</p></div>"
+                )
                 continue
 
             if kind == "must_ask":
@@ -514,12 +573,21 @@ class DecisionConsole:
                     "</form>"
                 )
             cards.append(f"<div class='card'>{meta}{form_html}</div>")
-        return _console_page("Pending Approvals", "/v2/approvals", "".join(cards), notice=notice)
+        return _console_page("Pending Approvals", "/v2/approvals", "".join(cards), notice=notice, show_nav=show_nav)
 
-    def _post_approvals(self, clean_path: str, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
+    def _post_approvals(
+        self,
+        clean_path: str,
+        form: Mapping[str, list[str]],
+        csrf: str,
+        *,
+        single_scope_id: str | None = None,
+    ) -> tuple[int, bytes]:
         aid = self._first(form, "approval_id").strip()
         if not aid and clean_path.startswith("/v2/approvals/"):
             aid = clean_path[len("/v2/approvals/"):].strip()
+        if single_scope_id and aid != single_scope_id:
+            raise AutoError("APPROVAL_SESSION_ID_MISMATCH")
         decision_kind = self._first(form, "decision_kind").strip()
         payload: dict[str, Any] = {}
         if decision_kind == "must_ask_args":
@@ -536,6 +604,7 @@ class DecisionConsole:
             csrf,
             focus_id=aid,
             notice=f"Recorded human decision '{res['decision_kind']}' for approval {aid}.",
+            single_scope_id=single_scope_id,
         )
 
     # ------------------------------------------------------------------

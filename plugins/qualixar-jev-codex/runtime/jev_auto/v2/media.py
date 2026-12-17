@@ -209,13 +209,21 @@ def validate_media_uri(uri: str) -> dict[str, str]:
     is_youtube = host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
     is_gemini_files = host == "generativelanguage.googleapis.com" and "/files/" in parsed.path
     if not is_youtube and not is_gemini_files:
-        qs = {k.lower() for k in parse_qs(parsed.query).keys()}
-        signed_keys = {
-            "sig", "signature", "x-amz-signature", "x-goog-signature",
-            "token", "sv", "se", "sp", "expires", "policy",
-        }
-        if not (qs & signed_keys):
+        raw_qs = parse_qs(parsed.query, keep_blank_values=False)
+        qs_lower = {k.lower(): vals[0] for k, vals in raw_qs.items() if vals}
+        sig_keys = ("sig", "signature", "x-amz-signature", "x-goog-signature", "token")
+        exp_keys = ("expires", "x-amz-expires", "x-goog-expires", "se")
+        sig_val = next((qs_lower[k] for k in sig_keys if k in qs_lower), "")
+        exp_val = next((qs_lower[k] for k in exp_keys if k in qs_lower), "")
+        if len(sig_val.strip()) < 16:
             raise AutoError("MEDIA_URI_UNSIGNED")
+        if not exp_val.strip():
+            raise AutoError("MEDIA_URI_UNSIGNED")
+        # If numeric epoch timestamp (>= 1e9), require it not to be expired
+        if exp_val.isdigit() and int(exp_val) >= 1_000_000_000:
+            import time as _time
+            if int(exp_val) <= int(_time.time()):
+                raise AutoError("MEDIA_URI_EXPIRED")
     return {
         "uri": uri.strip(),
         "kind": "youtube" if is_youtube else ("gemini_files" if is_gemini_files else "https"),

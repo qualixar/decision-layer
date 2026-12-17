@@ -16,9 +16,12 @@ import html
 import json
 import os
 import secrets
+import signal
 import socket
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -48,6 +51,13 @@ DECISION_KINDS = frozenset({
     "must_ask_args",
     "shortlist_pick",
 })
+ALLOWED_DECISIONS_BY_KIND: dict[str, frozenset[str]] = {
+    "egress_ask": frozenset({"allow_once", "always_folder_provider", "deny"}),
+    "provider_folder": frozenset({"allow_once", "always_folder_provider", "deny"}),
+    "cap_override": frozenset({"allow_once", "deny"}),
+    "must_ask": frozenset({"must_ask_args", "deny"}),
+    "shortlist": frozenset({"shortlist_pick", "deny"}),
+}
 
 # Host capability matrix for in-host rendering vs loopback Decision Console fallback.
 HOST_RENDER_MATRIX: dict[str, dict[str, Any]] = {
@@ -127,8 +137,78 @@ def _shutdown_auto_consoles() -> None:
 atexit.register(_shutdown_auto_consoles)
 
 
+def stop_loopback_console(state_base: Path | str | None = None) -> bool:
+    """Stop an auto-started loopback Decision Console (in-process or detached) for `state_base`."""
+    root = Path(state_base).expanduser().absolute() if state_base is not None else home_root()
+    stopped = False
+    with _AUTO_CONSOLE_LOCK:
+        srv = _AUTO_CONSOLES.pop(root, None)
+    if srv is not None:
+        try:
+            srv.shutdown()
+            srv.server_close()
+            stopped = True
+        except Exception:
+            pass
+    rt = root / CONSOLE_RUNTIME_FILENAME
+    if rt.is_file() and not rt.is_symlink():
+        try:
+            data = json.loads(rt.read_text(encoding="utf-8"))
+            pid = int(data.get("pid") or 0)
+            if pid > 0 and pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped = True
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        try:
+            rt.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
+
+
+def _spawn_detached_console(root: Path, *, idle_seconds: float = 600.0) -> str | None:
+    """Spawn a detached loopback Decision Console subprocess that survives one-shot CLI exit."""
+    runtime_root = Path(__file__).resolve().parents[2]
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pathlib import Path; "
+        "from src.adl.api.setup_server import run_console_daemon; "
+        "run_console_daemon(Path(sys.argv[2]), idle_seconds=float(sys.argv[3]))"
+    )
+    cmd = [sys.executable, "-I", "-S", "-B", "-c", code, str(runtime_root), str(root), str(idle_seconds)]
+    env = dict(os.environ)
+    env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+    except OSError:
+        return None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        found = discover_console_base_url(root)
+        if found:
+            return found
+        time.sleep(0.04)
+    return None
+
+
 def ensure_loopback_console(state_base: Path | str | None = None) -> str | None:
-    """Discover or lazily start an authenticated loopback Decision Console bound to `127.0.0.1:<port>`."""
+    """Discover or lazily start a persistent loopback Decision Console bound to `127.0.0.1:<port>`.
+
+    Spawns a detached daemon by default so approval links remain live even after a one-shot
+    `qdecide run` CLI exits. Set `DECISION_CONSOLE_INPROCESS=1` to run an in-process thread.
+    """
     root = Path(state_base).expanduser().absolute() if state_base is not None else home_root()
     found = discover_console_base_url(root)
     if found:
@@ -136,6 +216,18 @@ def ensure_loopback_console(state_base: Path | str | None = None) -> str | None:
     if os.environ.get("DECISION_CONSOLE_NO_AUTOSTART") == "1":
         return None
     with _AUTO_CONSOLE_LOCK:
+        found = discover_console_base_url(root)
+        if found:
+            return found
+        if os.environ.get("DECISION_CONSOLE_INPROCESS") != "1":
+            private_dir(root)
+            try:
+                idle_s = float(os.environ.get("DECISION_CONSOLE_IDLE_SECONDS", "600"))
+            except ValueError:
+                idle_s = 600.0
+            spawned = _spawn_detached_console(root, idle_seconds=max(10.0, idle_s))
+            if spawned:
+                return spawned
         existing = _AUTO_CONSOLES.get(root)
         if existing is not None:
             url = f"http://127.0.0.1:{existing.server_port}"
@@ -151,9 +243,12 @@ def ensure_loopback_console(state_base: Path | str | None = None) -> str | None:
 
             private_dir(root)
             controller = SetupController(root)
-            server = SetupServer(("127.0.0.1", 0), controller, state_base=root)
-            if root != home_root().expanduser().absolute():
-                server.console.credential_store = None
+            server = SetupServer(
+                ("127.0.0.1", 0),
+                controller,
+                state_base=root,
+                approval_credential_store=None,
+            )
             thread = threading.Thread(
                 target=server.serve_forever,
                 kwargs={"poll_interval": 0.1},
@@ -236,10 +331,10 @@ def _grant_mac(
 
 
 def _load_keychain_secret(service_provider: str, credential_store: Any | None = None) -> bytes | None:
+    if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
+        return None
     store = credential_store
     if store is None:
-        if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
-            return None
         try:
             from src.adl.api.credential_store import credential_store_for_platform
             store = credential_store_for_platform(interactive=False)
@@ -258,10 +353,10 @@ def _load_keychain_secret(service_provider: str, credential_store: Any | None = 
 
 
 def _save_keychain_secret(service_provider: str, raw_key: bytes, credential_store: Any | None = None) -> bool:
+    if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
+        return False
     store = credential_store
     if store is None:
-        if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
-            return False
         try:
             from src.adl.api.credential_store import credential_store_for_platform
             store = credential_store_for_platform(interactive=False)
@@ -488,7 +583,16 @@ class ApprovalStore:
                 c.execute("ROLLBACK")
                 return False
 
+    def approval_preview_url(self, approval_id: str, *, console_base_url: str | None = None) -> str:
+        """Read-only preview link returned in agent tool payloads (NEVER includes a bearer token)."""
+        base_url = resolve_console_base_url(
+            console_base_url=console_base_url,
+            state_base=self.path.parent,
+        )
+        return f"{base_url}/v2/approvals/{approval_id}"
+
     def approval_launch_url(self, approval_id: str, *, console_base_url: str | None = None) -> str:
+        """Human-only single-use approval-scoped link (for `qdecide ui --approve <id>`, NEVER agent JSON)."""
         base_url = resolve_console_base_url(
             console_base_url=console_base_url,
             state_base=self.path.parent,
@@ -578,7 +682,9 @@ class ApprovalStore:
             except Exception:
                 c.execute("ROLLBACK")
                 raise
-        approval_url = self.approval_launch_url(approval_id, console_base_url=console_base_url)
+        # Agent-visible responses receive ONLY the read-only preview URL (no bearer ?t= token).
+        # Humans confirm via an authenticated Decision Console (`qdecide ui` or `qdecide ui --approve <id>`).
+        approval_url = self.approval_preview_url(approval_id, console_base_url=console_base_url)
         return {
             "approval_id": approval_id,
             "kind": kind,
@@ -671,13 +777,16 @@ class ApprovalStore:
             c.execute("BEGIN IMMEDIATE")
             try:
                 row = c.execute(
-                    "SELECT request_digest, workspace_path, provider, status, expires_at, summary_json "
+                    "SELECT kind, request_digest, workspace_path, provider, status, expires_at, summary_json "
                     "FROM pending_approvals WHERE approval_id = ?",
                     (approval_id,),
                 ).fetchone()
                 if not row:
                     raise AutoError("APPROVAL_NOT_FOUND")
-                req_digest, ws_path, provider, status, expires_at, summary_blob = row
+                kind, req_digest, ws_path, provider, status, expires_at, summary_blob = row
+                allowed_for_kind = ALLOWED_DECISIONS_BY_KIND.get(str(kind), DECISION_KINDS)
+                if decision_kind not in allowed_for_kind:
+                    raise AutoError("APPROVAL_DECISION_INVALID")
                 if status != "pending":
                     raise AutoError("APPROVAL_ALREADY_DECIDED")
                 if ts >= float(expires_at):

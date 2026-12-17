@@ -630,12 +630,18 @@ def compile_multi_item_pack(
     Strictly offline (`interactive=False`). Produces a frozen shape_sha256 per (recipe_id, N).
     """
     validated = validate_v2_recipe(recipe)
+    if (
+        bool(validated.get("requires_media"))
+        or bool(validated.get("media_requirements"))
+        or validated.get("id") in ("media.reel-qa", "media.longform-qa", "media.thumbnail-ab-selector")
+    ):
+        raise AutoError("MULTI_ITEM_MEDIA_UNSUPPORTED")
     item_list = list(items)
     if not item_list:
         raise AutoError("V2_MULTI_ITEM_EMPTY")
     base_qs = validated["questions"]
     k = len(base_qs)
-    if len(item_list) * k > HARD_MAX_QUESTIONS_OFFLINE:
+    if len(item_list) * k > (HARD_MAX_QUESTIONS_OFFLINE - 2):
         raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
 
     code = check_code if check_code is not None else secrets.token_hex(3)
@@ -645,12 +651,15 @@ def compile_multi_item_pack(
 
     compiled_questions: dict[str, Any] = {}
     shape_template_questions: dict[str, Any] = {}
+    item_key_map: list[dict[str, str]] = []
     total_branches = 0
 
     for idx in range(len(item_list)):
         prefix = f"item_{idx:03d}"
+        idx_map: dict[str, str] = {}
         for qid, qspec in base_qs.items():
             full_qid = f"{prefix}__{qid}"
+            idx_map[qid] = full_qid
             qtype = qspec["type"]
             instr = f"[Item {idx}] {qspec['instructions']}"
             if qtype == "noul":
@@ -675,6 +684,7 @@ def compile_multi_item_pack(
                 }
                 shape_template_questions[full_qid] = dict(compiled_questions[full_qid])
                 total_branches += len(crit)
+        item_key_map.append(idx_map)
 
     # Exactly 2 sentinels -> up to 102 total questions in 1 single GD2 HTTP call
     compiled_questions.update(_make_sentinel_questions(code, wrong))
@@ -712,6 +722,7 @@ def compile_multi_item_pack(
         "wrong_code": wrong,
         "compiled_state": compiled_state,
         "compiled_questions": compiled_questions,
+        "item_key_map": item_key_map,
         "envelope": {
             "num_questions": num_questions,
             "num_branches": total_branches,

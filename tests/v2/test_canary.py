@@ -43,7 +43,14 @@ def test_default_canary_suite_has_30_cases_and_clean_replay(tmp_path: Path) -> N
     assert rep["n"] == 30
     assert rep["drifted"] is False
     assert rep["tier"] == "OK"
+    assert rep["synthetic_dry_run"] is True
     assert cal.get_cell_status(cid) == "CERTIFIED"
+    # Synthetic dry runs NEVER mutate CalibrationLedger history
+    assert len(cal.list_canary_history(cid)) == 0
+    # Real non-dry-run replay records history cleanly
+    baselines = [float(c["baseline_prob"]) for c in suite["cases"]]
+    rep_live = run_canary(current_probs=baselines, calibration_ledger=cal, cell_id=cid)
+    assert rep_live["synthetic_dry_run"] is False
     assert len(cal.list_canary_history(cid)) == 1
 
 

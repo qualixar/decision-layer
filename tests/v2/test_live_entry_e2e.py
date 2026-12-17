@@ -513,7 +513,22 @@ def test_deterministic_test_needs_unused_broker_evidence(tmp_path):
     with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_INVALID"):
         _record(tmp_path, cal, {**args, "attestation": {"evidence_hash": "e" * 64}})
 
-    evidence = cal.record_broker_test_evidence(command_digest="c" * 64, exit_code=0, output_hash="o" * 64)
+    # Unbound evidence (no receipt_sha256) is refused
+    unbound = cal.record_broker_test_evidence(command_digest="c" * 64, exit_code=0, output_hash="o" * 64)
+    with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_RECEIPT_MISMATCH"):
+        _record(tmp_path, cal, {**args, "attestation": {"evidence_hash": unbound}})
+
+    # Receipt-bound evidence with mismatched outcome (exit_code=1 vs correct=True) is refused
+    failed_ev = cal.record_broker_test_evidence(
+        command_digest="c" * 64, exit_code=1, output_hash="o" * 64, receipt_sha256=rid
+    )
+    with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_LABEL_MISMATCH"):
+        _record(tmp_path, cal, {**args, "attestation": {"evidence_hash": failed_ev}})
+
+    # Receipt-bound passing evidence succeeds once, then replay is refused
+    evidence = cal.record_broker_test_evidence(
+        command_digest="c" * 64, exit_code=0, output_hash="o" * 64, receipt_sha256=rid
+    )
     ok = _record(tmp_path, cal, {**args, "attestation": {"evidence_hash": evidence}})
     assert ok["recorded"] is True
     with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_INVALID"):

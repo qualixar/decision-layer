@@ -185,25 +185,48 @@ class SetupServer(ThreadingHTTPServer):
                  *, host_inventory: Callable[[], list[dict[str, object]]] = inventory_hosts,
                  claude_policy: Callable[[], dict[str, object] | None] = claude_policy_notice,
                  state_base: Path | None = None,
-                 catalog_path: Path | None = None):
+                 catalog_path: Path | None = None,
+                 approval_credential_store: object = ...,
+                 session_ttl_seconds: float | None = None):
         if address[0] != "127.0.0.1":
             raise ValueError("SETUP_LOOPBACK_ONLY")
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
         self.state_lock = threading.Lock()
         super().__init__(address, _SetupHandler)
         self.controller = controller
+        ctrl_store = getattr(controller, "credential_store", None)
+        if approval_credential_store is ...:
+            # Keep broker and console HMAC keys strictly unified and free of blocking
+            # OS Keychain prompts during HTTP GETs: use explicit injected mock stores in
+            # tests, and deterministic 0600 per-DB keys everywhere else.
+            if (
+                ctrl_store is not None
+                and type(ctrl_store).__name__ not in ("MacCredentialStore", "MacKeychain")
+                and os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") != "1"
+            ):
+                eff_approval_store = ctrl_store
+            else:
+                eff_approval_store = None
+        else:
+            eff_approval_store = approval_credential_store
         self.console = DecisionConsole(
             state_base=state_base,
-            credential_store=getattr(controller, "credential_store", None),
+            credential_store=ctrl_store,
+            approval_credential_store=eff_approval_store,
             catalog_path=catalog_path,
         )
         self.host_inventory = host_inventory
         self.claude_policy = claude_policy
-        self.setup_session = SetupSession.create(port=self.server_port)
-        # 256-bit, single use, exchanged for the session cookie on the first GET.
+        ttl = 600 if session_ttl_seconds is None else max(5, min(3600, int(session_ttl_seconds)))
+        self.setup_session = SetupSession.create(port=self.server_port, lifetime_seconds=ttl)
+        # 256-bit, single use, exchanged for the ADMIN session cookie on the first GET.
         self._launch_token = secrets.token_urlsafe(32)
         self._launch_used = False
         self._launch_lock = threading.Lock()
+        # Separate single-approval sessions minted ONLY by per-approval launch tokens.
+        # These sessions can NEVER access admin routes or other approval IDs, and expire
+        # immediately after recording one decision.
+        self._approval_sessions: dict[str, dict[str, object]] = {}
         self.applied = False
         self.request_count = 0
         self.review: tuple[str, str, float] | None = None
@@ -260,6 +283,38 @@ class SetupServer(ThreadingHTTPServer):
         """One-time launch link opening directly into a Decision Console v2 route."""
         clean = route if route.startswith("/v2") else "/v2/policy"
         return f"http://127.0.0.1:{self.server_port}{clean}?t={self._launch_token}"
+
+    def create_approval_session(self, approval_id: str, allowed_decisions: frozenset[str]) -> tuple[str, str]:
+        """Mint a strictly scoped approval-only session bound to ONE approval_id and ONE decision."""
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(24)
+        with self._launch_lock:
+            self._approval_sessions[sid] = {
+                "approval_id": approval_id,
+                "csrf": csrf,
+                "allowed_decisions": frozenset(allowed_decisions),
+                "expires_at": time.monotonic() + 300.0,
+                "consumed": False,
+            }
+        return sid, csrf
+
+    def get_approval_session(self, session_id: str) -> dict[str, object] | None:
+        if not isinstance(session_id, str) or not session_id or not session_id.isascii():
+            return None
+        with self._launch_lock:
+            rec = self._approval_sessions.get(session_id)
+            if rec is None:
+                return None
+            if rec.get("consumed") or time.monotonic() >= float(rec.get("expires_at", 0.0)):
+                self._approval_sessions.pop(session_id, None)
+                return None
+            return dict(rec)
+
+    def consume_approval_session(self, session_id: str) -> None:
+        with self._launch_lock:
+            rec = self._approval_sessions.pop(session_id, None)
+            if rec is not None:
+                rec["consumed"] = True
 
     def redeem_launch_token(self, supplied: str) -> bool:
         """True exactly once, for the exact token; every replay is refused."""
@@ -325,7 +380,15 @@ class _SetupHandler(BaseHTTPRequestHandler):
         # Never log request paths, form data, cookies, or credentials.
         return
 
-    def _send(self, status: int, body: bytes, *, cookie: bool = False) -> None:
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        *,
+        cookie: bool = False,
+        approval_cookie: str | None = None,
+        clear_approval_cookie: bool = False,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -333,6 +396,10 @@ class _SetupHandler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         if cookie:
             self.send_header("Set-Cookie", f"adl_setup={self.server.setup_session.session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=600")
+        if approval_cookie is not None:
+            self.send_header("Set-Cookie", f"adl_approval={approval_cookie}; HttpOnly; SameSite=Strict; Path=/v2/approvals; Max-Age=300")
+        elif clear_approval_cookie:
+            self.send_header("Set-Cookie", "adl_approval=; HttpOnly; SameSite=Strict; Path=/v2/approvals; Max-Age=0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -344,15 +411,32 @@ class _SetupHandler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
 
+    def _cookie_values(self, name: str) -> list[str]:
+        prefix = f"{name}="
+        return [
+            part.strip()[len(prefix):]
+            for header in self.headers.get_all("Cookie", [])
+            for part in header.split(";")
+            if part.strip().startswith(prefix)
+        ]
+
     def _session_cookie_ok(self) -> bool:
-        values = [part.strip()[len("adl_setup="):] for header in self.headers.get_all("Cookie", [])
-                  for part in header.split(";") if part.strip().startswith("adl_setup=")]
+        values = self._cookie_values("adl_setup")
         return (len(values) == 1 and values[0].isascii()
                 and self.server.setup_session.matches(session=values[0], csrf=self.server.setup_session.csrf))
 
-    def _redeem_launch_link(self) -> bool:
-        """Accept `/setup?t=<token>` or `/v2/*?t=<token>`, once. Anything else is refused."""
-        route, separator, query = self.path.partition("?")
+    def _approval_session_from_cookie(self) -> tuple[str, dict[str, object]] | None:
+        values = self._cookie_values("adl_approval")
+        if len(values) != 1 or not values[0].isascii():
+            return None
+        rec = self.server.get_approval_session(values[0])
+        if rec is None:
+            return None
+        return values[0], rec
+
+    def _redeem_admin_launch_link(self) -> bool:
+        """Accept `/setup?t=<admin_token>` or `/v2/*?t=<admin_token>`, once. Admin role ONLY."""
+        _route, separator, query = self.path.partition("?")
         if not separator:
             return False
         try:
@@ -362,14 +446,30 @@ class _SetupHandler(BaseHTTPRequestHandler):
         tokens = fields.get("t", [])
         if set(fields) != {"t"} or len(tokens) != 1:
             return False
+        return self.server.redeem_launch_token(tokens[0])
+
+    def _redeem_approval_launch_link(self, approval_id: str) -> tuple[str, str] | None:
+        """Redeem a single-use per-approval `?t=` token and mint an APPROVAL-SCOPED session ONLY."""
+        _route, separator, query = self.path.partition("?")
+        if not separator or not approval_id:
+            return None
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+        except ValueError:
+            return None
+        tokens = fields.get("t", [])
+        if set(fields) != {"t"} or len(tokens) != 1:
+            return None
         tok = tokens[0]
-        if self.server.redeem_launch_token(tok):
-            return True
-        if route.startswith("/v2/approvals/"):
-            aid = route[len("/v2/approvals/"):].strip("/")
-            if aid and hasattr(self.server.console, "verify_approval_launch_token"):
-                return bool(self.server.console.verify_approval_launch_token(aid, tok))
-        return False
+        if not hasattr(self.server.console, "verify_approval_launch_token"):
+            return None
+        if not self.server.console.verify_approval_launch_token(approval_id, tok):
+            return None
+        allowed = self.server.console.allowed_decisions_for_approval(approval_id)
+        return self.server.create_approval_session(approval_id, allowed)
+
+    def _redeem_launch_link(self) -> bool:
+        return self._redeem_admin_launch_link()
 
     def _limited(self) -> bool:
         self.server.request_count += 1
@@ -382,7 +482,7 @@ class _SetupHandler(BaseHTTPRequestHandler):
         route = path.split("?", 1)[0]
         return route == "/v2" or route.startswith("/v2/")
 
-    def _v2_form(self) -> dict[str, list[str]] | None:
+    def _parse_v2_post_body(self) -> dict[str, list[str]] | None:
         fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
         if (not self._host_ok() or self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}"
                 or len(fetch_sites) > 1 or (fetch_sites and fetch_sites[0] != "same-origin")):
@@ -402,16 +502,55 @@ class _SetupHandler(BaseHTTPRequestHandler):
         self.connection.settimeout(3)
         try:
             raw = self.rfile.read(length)
-            parsed = self.server.console.parse_form(raw)
+            return self.server.console.parse_form(raw)
         except Exception:
             self._error(400, "SETUP_FORM_INVALID")
             return None
-        csrf = (parsed.get("csrf") or [""])[0]
-        if not self._session_cookie_ok() or not csrf.isascii() or not self.server.setup_session.matches(
-                session=self.server.setup_session.session, csrf=csrf):
-            self._error(403, "SESSION_INVALID")
+
+    def _v2_form(self) -> tuple[dict[str, list[str]], str, str | None] | None:
+        """Authenticate a v2 POST and enforce strict admin vs single-approval role boundaries."""
+        parsed = self._parse_v2_post_body()
+        if parsed is None:
             return None
-        return parsed
+        clean_route = self.path.split("?", 1)[0].rstrip("/")
+        csrf = (parsed.get("csrf") or [""])[0]
+        # 1. Full admin session
+        if self._session_cookie_ok():
+            if not csrf.isascii() or not self.server.setup_session.matches(
+                session=self.server.setup_session.session, csrf=csrf
+            ):
+                self._error(403, "SESSION_INVALID")
+                return None
+            return parsed, "admin", None
+        # 2. Scoped single-approval session (strictly /v2/approvals/<aid>, matching ID + allowed decision)
+        ap_sess = self._approval_session_from_cookie()
+        if ap_sess is not None:
+            sid, rec = ap_sess
+            if not (clean_route == "/v2/approvals" or clean_route.startswith("/v2/approvals/")):
+                self._error(403, "APPROVAL_SESSION_SCOPE_DENIED")
+                return None
+            form_aid = (parsed.get("approval_id") or [""])[0].strip()
+            path_aid = clean_route[len("/v2/approvals/"):].strip() if clean_route.startswith("/v2/approvals/") else ""
+            target_aid = form_aid or path_aid
+            if not target_aid or target_aid != rec["approval_id"] or (path_aid and path_aid != rec["approval_id"]):
+                self._error(403, "APPROVAL_SESSION_ID_MISMATCH")
+                return None
+            expected_csrf = str(rec["csrf"])
+            if not csrf.isascii() or not hmac.compare_digest(csrf.encode("ascii"), expected_csrf.encode("ascii")):
+                self._error(403, "SESSION_INVALID")
+                return None
+            decision_kind = (parsed.get("decision_kind") or [""])[0].strip()
+            allowed_decisions = rec.get("allowed_decisions") or frozenset()
+            if decision_kind not in allowed_decisions:
+                self._error(403, "APPROVAL_DECISION_SCOPE_DENIED")
+                return None
+            return parsed, "approval", sid
+        # 3. Unauthenticated POST refused
+        if clean_route == "/v2/approvals" or clean_route.startswith("/v2/approvals/"):
+            self._error(403, "HUMAN_SESSION_REQUIRED")
+        else:
+            self._error(403, "SESSION_INVALID")
+        return None
 
     def do_GET(self) -> None:
         if not self._host_ok():
@@ -423,18 +562,64 @@ class _SetupHandler(BaseHTTPRequestHandler):
             ):
                 self._error(410, "SETUP_SESSION_EXPIRED")
                 return
-            set_cookie = False
-            if not self._session_cookie_ok():
-                if not self._redeem_launch_link():
-                    self._error(403, "SETUP_LINK_REQUIRED")
+            clean_route, has_q, _query = self.path.partition("?")
+            clean_route = clean_route.rstrip("/") or "/v2"
+            # Case A: Authenticated ADMIN session -> full console access
+            if self._session_cookie_ok():
+                status, body = self.server.console.handle_get(self.path, self.server.setup_session.csrf)
+                self._send(status, body)
+                return
+            # Case B: Redeeming the server's ADMIN launch token (`qdecide ui`)
+            if has_q and self._redeem_admin_launch_link():
+                status, body = self.server.console.handle_get(self.path, self.server.setup_session.csrf)
+                self._send(status, body, cookie=True)
+                return
+            # Case C: Single-approval route `/v2/approvals/<aid>`
+            if clean_route.startswith("/v2/approvals/"):
+                aid = clean_route[len("/v2/approvals/"):].strip()
+                if aid and "/" not in aid:
+                    # C1: Redeeming a human-issued single-use approval launch token (`qdecide ui --approve <aid>`)
+                    if has_q:
+                        minted = self._redeem_approval_launch_link(aid)
+                        if minted is None:
+                            self._error(403, "SETUP_LINK_REQUIRED")
+                            return
+                        sid, ap_csrf = minted
+                        status, body = self.server.console.handle_get(
+                            self.path, ap_csrf, single_scope_id=aid
+                        )
+                        self._send(status, body, approval_cookie=sid)
+                        return
+                    # C2: Existing scoped approval cookie for THIS exact approval_id
+                    ap_sess = self._approval_session_from_cookie()
+                    if ap_sess is not None:
+                        _sid, rec = ap_sess
+                        if rec["approval_id"] != aid:
+                            self._error(403, "APPROVAL_SESSION_ID_MISMATCH")
+                            return
+                        status, body = self.server.console.handle_get(
+                            self.path, str(rec["csrf"]), single_scope_id=aid
+                        )
+                        self._send(status, body)
+                        return
+                    # C3: Bare read-only preview link (safe for agent tool JSON: zero cookie, zero forms!)
+                    status, body = self.server.console.handle_get(
+                        self.path, "", readonly=True, single_scope_id=aid
+                    )
+                    self._send(status, body)
                     return
-                set_cookie = True
-            status, body = self.server.console.handle_get(self.path, self.server.setup_session.csrf)
-            self._send(status, body, cookie=set_cookie)
+            # Case D: Scoped approval cookie attempting to access any non-matching or admin route
+            if self._approval_session_from_cookie() is not None:
+                self._error(403, "APPROVAL_SESSION_SCOPE_DENIED")
+                return
+            self._error(403, "SETUP_LINK_REQUIRED")
             return
         if self.path == "/status":
             if not self._session_cookie_ok():
-                self._error(403, "SESSION_INVALID")
+                if self._approval_session_from_cookie() is not None:
+                    self._error(403, "APPROVAL_SESSION_SCOPE_DENIED")
+                else:
+                    self._error(403, "SESSION_INVALID")
                 return
             try:
                 policy = self.server.controller.load_existing()
@@ -650,18 +835,34 @@ class _SetupHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if self._is_v2_route(self.path):
-            v2_form = self._v2_form()
-            if v2_form is None:
+            auth = self._v2_form()
+            if auth is None:
                 return
+            v2_form, role, approval_sid = auth
             with self.server.state_lock:
                 if self._limited():
-                    status, body = self.server.console.handle_post(
-                        self.path, v2_form, self.server.setup_session.csrf
-                    )
-                    self._send(status, body)
+                    if role == "approval":
+                        status, body = self.server.console.handle_post(
+                            self.path, v2_form, "", single_scope_id=str(
+                                (self.server.get_approval_session(approval_sid or "") or {}).get("approval_id", "")
+                            ),
+                        )
+                        if status == 200 and approval_sid is not None:
+                            self.server.consume_approval_session(approval_sid)
+                            self._send(status, body, clear_approval_cookie=True)
+                        else:
+                            self._send(status, body)
+                    else:
+                        status, body = self.server.console.handle_post(
+                            self.path, v2_form, self.server.setup_session.csrf
+                        )
+                        self._send(status, body)
             return
         if self.path not in ("/preview", "/apply"):
             self._error(404, "ROUTE_NOT_FOUND")
+            return
+        if not self._session_cookie_ok() and self._approval_session_from_cookie() is not None:
+            self._error(403, "APPROVAL_SESSION_SCOPE_DENIED")
             return
         form = self._form()
         if form is None:
@@ -853,6 +1054,21 @@ def _announce(url: str, opened: bool) -> bool:
         return True
     print(SETUP_OPENED_LINE if opened else SETUP_NO_BROWSER_LINE, flush=True)
     return opened
+
+
+def run_console_daemon(state_base: Path, *, idle_seconds: float = 600.0) -> None:
+    """Run a detached loopback Decision Console bound to `127.0.0.1:0` until idle expiry."""
+    root = Path(state_base).expanduser().absolute()
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    controller = SetupController(root)
+    with SetupServer(
+        ("127.0.0.1", 0),
+        controller,
+        state_base=root,
+        approval_credential_store=None,
+        session_ttl_seconds=idle_seconds,
+    ) as server:
+        server.serve_forever(poll_interval=0.1)
 
 
 def main() -> None:

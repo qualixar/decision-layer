@@ -68,6 +68,7 @@ def default_user_policy() -> dict[str, Any]:
         "deny_paths": [],
         "allow_paths": [],
         "allow_files_api_upload": False,
+        "allow_remote_media_uris": False,
         "overlay_packs_dir": str(Path.home() / DEFAULT_OVERLAY_DIR_NAME),
     }
 
@@ -136,6 +137,10 @@ def validate_user_policy(policy: Any) -> dict[str, Any]:
 
     allow_upload = policy.get("allow_files_api_upload", False)
     if not isinstance(allow_upload, bool):
+        raise AutoError("USER_POLICY_INVALID")
+
+    allow_remote = policy.get("allow_remote_media_uris", False)
+    if not isinstance(allow_remote, bool):
         raise AutoError("USER_POLICY_INVALID")
 
     overlay_dir = policy.get("overlay_packs_dir")

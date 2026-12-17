@@ -49,7 +49,8 @@ _SCHEMA = (
         status TEXT NOT NULL,
         created_at REAL NOT NULL,
         settled_at REAL,
-        by_modality TEXT
+        by_modality TEXT,
+        reserved_by_modality TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS latches (
         month TEXT PRIMARY KEY,
@@ -120,6 +121,51 @@ def _merge_legacy_spend_db(legacy_path: Path, canonical_path: Path) -> None:
         dst.close()
 
 
+def estimate_modality_breakdown(
+    *,
+    text_bytes: int = 0,
+    images: Sequence[str] = (),
+    videos: Sequence[Mapping[str, Any]] = (),
+    audio_seconds: Sequence[float] = (),
+    pdfs: Sequence[Mapping[str, Any]] = (),
+    num_questions: int = 1,
+) -> dict[str, int]:
+    """Return total AND per-modality reserved token breakdown (text, image, audio, pdf)."""
+    raw_text = _text_tokens(text_bytes)
+    raw_img = _image_tokens(images)
+    raw_vid_img = 0
+    raw_vid_aud = 0
+    for clip in videos:
+        v_tot = _video_tokens(clip)
+        raw_seconds = clip.get("clip_seconds") if isinstance(clip, Mapping) else None
+        if raw_seconds is None and isinstance(clip, Mapping):
+            raw_seconds = clip.get("seconds", clip.get("duration_seconds"))
+        clip_s = float(raw_seconds or 0.0)
+        fps_v = float(clip.get("fps", 1.0)) if isinstance(clip, Mapping) else 1.0
+        res_v = clip.get("resolution", clip.get("media_resolution")) if isinstance(clip, Mapping) else "low"
+        frame_rate = _VIDEO_FRAME_RATES.get(str(res_v), 70)
+        frames_part = math.ceil(clip_s * fps_v) * frame_rate if clip_s > 0 else 0
+        pacing_part = max(0, v_tot - frames_part)
+        raw_vid_img += frames_part
+        raw_vid_aud += pacing_part
+    raw_aud = sum(_audio_tokens(seconds) for seconds in audio_seconds) + raw_vid_aud
+    raw_pdf = sum(_pdf_tokens(pdf) for pdf in pdfs)
+    questions = _question_count(num_questions)
+    total_raw = raw_text + raw_img + raw_vid_img + raw_aud + raw_pdf
+    total = _ceil_margin(total_raw) + 64 * questions + 256
+    out: dict[str, int] = {"total": total}
+    text_res = _ceil_margin(raw_text) + 64 * questions + 256
+    if text_res > 0:
+        out["text"] = text_res
+    if raw_img + raw_vid_img > 0:
+        out["image"] = _ceil_margin(raw_img + raw_vid_img)
+    if raw_aud > 0:
+        out["audio"] = _ceil_margin(raw_aud)
+    if raw_pdf > 0:
+        out["pdf"] = _ceil_margin(raw_pdf)
+    return out
+
+
 def estimate_modality_tokens(
     *,
     text_bytes: int = 0,
@@ -130,13 +176,14 @@ def estimate_modality_tokens(
     num_questions: int = 1,
 ) -> int:
     """Token estimate with the reservation margin applied once."""
-    total = _text_tokens(text_bytes)
-    total += _image_tokens(images)
-    total += sum(_video_tokens(clip) for clip in videos)
-    total += sum(_audio_tokens(seconds) for seconds in audio_seconds)
-    total += sum(_pdf_tokens(pdf) for pdf in pdfs)
-    questions = _question_count(num_questions)
-    return _ceil_margin(total) + 64 * questions + 256
+    return estimate_modality_breakdown(
+        text_bytes=text_bytes,
+        images=images,
+        videos=videos,
+        audio_seconds=audio_seconds,
+        pdfs=pdfs,
+        num_questions=num_questions,
+    )["total"]
 
 
 def tokens_to_nano_usd(
@@ -215,6 +262,7 @@ class SpendLedger:
         request_id: str,
         estimated_tokens: int,
         category: str = "engineering_critical",
+        reserved_by_modality: Mapping[str, int] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         if not isinstance(request_id, str) or not request_id or "\x00" in request_id:
@@ -222,6 +270,7 @@ class SpendLedger:
         if category not in SHEDDING_ORDER:
             raise AutoError("LEDGER_CATEGORY")
         needed = tokens_to_nano_usd(estimated_tokens)
+        res_mod_json = _serialize_by_modality(reserved_by_modality)
         month, stamp = _clock(now)
         with self._immediate() as conn:
             _sweep_stale_in_tx(conn, stamp, stamp - STALE_RESERVATION_SECONDS)
@@ -239,9 +288,9 @@ class SpendLedger:
             conn.execute(
                 """INSERT INTO reservations (
                     reservation_id, month, request_id, category, reserved_nano_usd,
-                    settled_nano_usd, status, created_at, settled_at, by_modality
-                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL, NULL)""",
-                (reservation_id, month, request_id, category, needed, stamp),
+                    settled_nano_usd, status, created_at, settled_at, by_modality, reserved_by_modality
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL, NULL, ?)""",
+                (reservation_id, month, request_id, category, needed, stamp, res_mod_json),
             )
         return {
             "reservation_id": reservation_id,
@@ -383,14 +432,15 @@ class SpendLedger:
 
     @staticmethod
     def _honesty_telemetry_conn(conn: sqlite3.Connection, month: str) -> dict[str, Any]:
-        """Per-modality and overall T_reserve / T_billed ratio telemetry; alerts below 1.05x."""
+        """True per-modality and overall T_reserve / T_billed ratio telemetry; alerts below 1.05x."""
         rows = conn.execute(
-            "SELECT reserved_nano_usd, settled_nano_usd, by_modality "
+            "SELECT reserved_nano_usd, settled_nano_usd, by_modality, reserved_by_modality "
             "FROM reservations WHERE month=? AND status='settled' AND settled_nano_usd > 0",
             (month,),
         ).fetchall()
         ratios: list[float] = []
         by_mod_totals: dict[str, int] = {}
+        by_mod_reserved_totals: dict[str, int] = {}
         by_mod_ratios: dict[str, list[float]] = {}
         histogram = {
             "below_1_05": 0,
@@ -399,7 +449,7 @@ class SpendLedger:
             "above_2_00": 0,
         }
         under_1_05 = 0
-        for res_nano, set_nano, mod_json in rows:
+        for res_nano, set_nano, mod_json, res_mod_json in rows:
             ratio = float(res_nano) / float(set_nano)
             ratios.append(ratio)
             if ratio < 1.05:
@@ -411,22 +461,36 @@ class SpendLedger:
                 histogram["1_50_to_2_00"] += 1
             else:
                 histogram["above_2_00"] += 1
-            dominant_mod = "text"
+            billed_map: dict[str, int] = {}
+            reserved_map: dict[str, int] = {}
             if mod_json:
                 try:
                     parsed = json.loads(mod_json)
                     if isinstance(parsed, dict):
-                        non_text_best = ("", 0)
                         for mk, mv in parsed.items():
-                            if isinstance(mv, int) and not isinstance(mv, bool):
+                            if isinstance(mv, int) and not isinstance(mv, bool) and mv > 0:
+                                billed_map[str(mk)] = mv
                                 by_mod_totals[str(mk)] = by_mod_totals.get(str(mk), 0) + mv
-                                if str(mk) != "text" and mv > non_text_best[1]:
-                                    non_text_best = (str(mk), mv)
-                        if non_text_best[0]:
-                            dominant_mod = non_text_best[0]
                 except ValueError:
                     pass
-            by_mod_ratios.setdefault(dominant_mod, []).append(ratio)
+            if res_mod_json:
+                try:
+                    parsed_r = json.loads(res_mod_json)
+                    if isinstance(parsed_r, dict):
+                        for mk, mv in parsed_r.items():
+                            if mk == "total":
+                                continue
+                            if isinstance(mv, int) and not isinstance(mv, bool) and mv > 0:
+                                reserved_map[str(mk)] = mv
+                                by_mod_reserved_totals[str(mk)] = by_mod_reserved_totals.get(str(mk), 0) + mv
+                except ValueError:
+                    pass
+            # Compute TRUE per-modality ratios (reserved_m / billed_m) whenever both exist!
+            for mk, billed_tok in billed_map.items():
+                if mk in reserved_map and billed_tok > 0:
+                    by_mod_ratios.setdefault(mk, []).append(float(reserved_map[mk]) / float(billed_tok))
+                elif not reserved_map and len(billed_map) == 1:
+                    by_mod_ratios.setdefault(mk, []).append(ratio)
         ratios.sort()
         if not ratios:
             return {
@@ -436,22 +500,29 @@ class SpendLedger:
                 "max_ratio": None,
                 "below_1_05_count": 0,
                 "alert_below_1_05": False,
+                "modality_alert_below_1_05": False,
                 "billed_tokens_by_modality": {},
+                "reserved_tokens_by_modality": {},
                 "by_modality_ratios": {},
                 "ratio_histogram": histogram,
             }
         mid = len(ratios) // 2
         median = ratios[mid] if len(ratios) % 2 == 1 else 0.5 * (ratios[mid - 1] + ratios[mid])
         per_mod_summary: dict[str, dict[str, Any]] = {}
+        mod_alert = False
         for mk, rlist in sorted(by_mod_ratios.items()):
             rlist.sort()
             m_mid = len(rlist) // 2
             m_med = rlist[m_mid] if len(rlist) % 2 == 1 else 0.5 * (rlist[m_mid - 1] + rlist[m_mid])
+            m_under = sum(1 for r in rlist if r < 1.05)
+            if m_under > 0:
+                mod_alert = True
             per_mod_summary[mk] = {
                 "count": len(rlist),
                 "min_ratio": round(rlist[0], 4),
                 "median_ratio": round(m_med, 4),
                 "max_ratio": round(rlist[-1], 4),
+                "below_1_05_count": m_under,
             }
         return {
             "settled_count": len(ratios),
@@ -460,7 +531,9 @@ class SpendLedger:
             "max_ratio": round(ratios[-1], 4),
             "below_1_05_count": under_1_05,
             "alert_below_1_05": under_1_05 > 0,
+            "modality_alert_below_1_05": mod_alert,
             "billed_tokens_by_modality": by_mod_totals,
+            "reserved_tokens_by_modality": by_mod_reserved_totals,
             "by_modality_ratios": per_mod_summary,
             "ratio_histogram": histogram,
         }
@@ -531,6 +604,8 @@ class SpendLedger:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(reservations)").fetchall()}
             if "by_modality" not in cols:
                 conn.execute("ALTER TABLE reservations ADD COLUMN by_modality TEXT")
+            if "reserved_by_modality" not in cols:
+                conn.execute("ALTER TABLE reservations ADD COLUMN reserved_by_modality TEXT")
         finally:
             conn.close()
             _lock_sidecars(self.path)

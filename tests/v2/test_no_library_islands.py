@@ -284,8 +284,17 @@ def test_tool_01_multi_item_offline_pack_25_comments_x_4_questions_is_102q() -> 
 def test_tool_02_09_and_gth_08_media_uri_pdf_layers_and_files_api(tmp_path: Path) -> None:
     # TOOL-02: media_uri accepts YouTube/HTTPS, rejects localhost/file/http
     assert validate_media_uri("https://www.youtube.com/watch?v=dQw4w9WgXcQ")["kind"] == "youtube"
-    assert validate_media_uri("https://storage.googleapis.com/bucket/clip.mp4?sig=abc")["kind"] == "https"
-    for bad in ("http://example.com/a.mp4", "file:///etc/passwd", "https://127.0.0.1/x.mp4", "https://localhost/x.mp4"):
+    assert validate_media_uri(
+        "https://storage.googleapis.com/bucket/clip.mp4?X-Goog-Signature=0123456789abcdef0123456789abcdef&X-Goog-Expires=3600"
+    )["kind"] == "https"
+    for bad in (
+        "http://example.com/a.mp4",
+        "file:///etc/passwd",
+        "https://127.0.0.1/x.mp4",
+        "https://localhost/x.mp4",
+        "https://storage.googleapis.com/bucket/clip.mp4?sig=abc",
+        "https://storage.googleapis.com/bucket/clip.mp4?sig=0123456789abcdef0123456789abcdef&Expires=1000000001",
+    ):
         with pytest.raises(AutoError):
             validate_media_uri(bad)
 

@@ -28,9 +28,11 @@ Pure standard library.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import math
+import os
 import re
 import shutil
 import struct
@@ -244,7 +246,19 @@ def _inline(part: dict[str, Any], b64: str) -> dict[str, Any]:
 
 
 class _Asset:
-    __slots__ = ("path", "mime", "kind", "size", "sha256", "_b64", "file_uri", "pending_upload", "_override_bytes")
+    __slots__ = (
+        "path",
+        "upload_path",
+        "mime",
+        "kind",
+        "size",
+        "sha256",
+        "_b64",
+        "file_uri",
+        "pending_upload",
+        "_override_bytes",
+        "masked",
+    )
 
     def __init__(
         self,
@@ -257,6 +271,7 @@ class _Asset:
         pending_upload: bool = False,
     ) -> None:
         self.path = path
+        self.upload_path = path
         self.mime = mime
         self.kind = _kind(mime)
         self.size = size
@@ -265,21 +280,25 @@ class _Asset:
         self.file_uri = file_uri
         self.pending_upload = pending_upload
         self._override_bytes: bytes | None = None
+        self.masked = False
 
     @property
     def b64(self) -> str:
         if self._b64 is None:
-            raw = self._override_bytes if self._override_bytes is not None else self.path.read_bytes()
+            raw = self._override_bytes if self._override_bytes is not None else self.upload_path.read_bytes()
             self._b64 = base64.b64encode(raw).decode("ascii")
         return self._b64
 
     def descriptor(self) -> dict[str, Any]:
         return {
-            "path": str(self.path),
+            "path": str(self.upload_path),
+            "source_path": str(self.path),
             "mime": self.mime,
             "kind": self.kind,
             "size": self.size,
+            "size_bytes": self.size,
             "sha256": self.sha256,
+            "masked": self.masked,
             "pending_upload": self.pending_upload,
         }
 
@@ -555,40 +574,156 @@ def _run_local_ffmpeg_dsp(path: Path) -> tuple[str, str, str] | None:
     return stderr, stderr, stderr
 
 
+def _extract_local_ocr_boxes(asset: _Asset) -> list[dict[str, Any]]:
+    """Extract real OCR bounding boxes from a local image or video frame using local `tesseract`."""
+    if asset.kind not in ("video", "image") or asset.size < 1024:
+        return []
+    tesseract = shutil.which("tesseract")
+    if not tesseract:
+        return []
+    with tempfile.TemporaryDirectory(prefix="qdl-ocr-scan-") as td:
+        frame_path = asset.path
+        ffmpeg = shutil.which("ffmpeg")
+        if asset.kind == "video":
+            if not ffmpeg:
+                return []
+            extracted = Path(td) / "frame0.png"
+            proc_f = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-ss", "0.1", "-i", str(asset.path), "-vframes", "1", "-vf", "format=gray", str(extracted)],
+                capture_output=True,
+                timeout=12,
+                check=False,
+            )
+            if proc_f.returncode != 0 or not extracted.is_file():
+                return []
+            frame_path = extracted
+        elif ffmpeg:
+            gray_img = Path(td) / "gray.png"
+            proc_g = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", "format=gray", str(gray_img)],
+                capture_output=True,
+                timeout=12,
+                check=False,
+            )
+            if proc_g.returncode == 0 and gray_img.is_file():
+                frame_path = gray_img
+        try:
+            proc = subprocess.run(
+                [tesseract, str(frame_path), "stdout", "--psm", "11", "tsv"],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        # Group word boxes by (block_num, par_num, line_num) so directive phrases stay intact
+        lines_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for idx, line in enumerate(proc.stdout.splitlines()):
+            if idx == 0:
+                continue
+            cols = line.split("\t")
+            if len(cols) < 12:
+                continue
+            text = cols[11].strip()
+            if not text:
+                continue
+            try:
+                left, top, width, height = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+            except ValueError:
+                continue
+            if width <= 0 or height <= 0:
+                continue
+            key = (cols[2], cols[3], cols[4])
+            if key not in lines_map:
+                lines_map[key] = {
+                    "text": text,
+                    "x": left,
+                    "y": top,
+                    "right": left + width,
+                    "bottom": top + height,
+                    "font_px": float(height),
+                }
+            else:
+                cur = lines_map[key]
+                cur["text"] = f"{cur['text']} {text}"
+                cur["x"] = min(cur["x"], left)
+                cur["y"] = min(cur["y"], top)
+                cur["right"] = max(cur["right"], left + width)
+                cur["bottom"] = max(cur["bottom"], top + height)
+                cur["font_px"] = min(float(cur["font_px"]), float(height))
+        out_boxes: list[dict[str, Any]] = []
+        for entry in lines_map.values():
+            bx = int(entry["x"])
+            by = int(entry["y"])
+            bw = max(4, int(entry["right"] - entry["x"]))
+            bh = max(4, int(entry["bottom"] - entry["y"]))
+            out_boxes.append({
+                "text": entry["text"],
+                "bbox": [bx, by, bw, bh],
+                "height_px": float(entry["font_px"]),
+            })
+        return out_boxes
+
+
 def _mask_flagged_ocr_boxes_on_media(asset: _Asset, tpi_report: Mapping[str, Any]) -> bool:
-    """Black-box mask flagged <6px/TPI bounding boxes on a local video/image before encoding."""
-    boxes = tpi_report.get("masked_boxes") or tpi_report.get("flagged_boxes") or ()
-    if not boxes or asset.kind not in ("video", "image"):
+    """Black-box mask flagged <6px/TPI bounding boxes on a local video/image before encoding or uploading."""
+    regions = list(tpi_report.get("mask_regions") or ())
+    boxes = list(tpi_report.get("masked_boxes") or tpi_report.get("flagged_boxes") or ())
+    if (not regions and not boxes) or asset.kind not in ("video", "image"):
         return False
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg or asset.size < 1024:
         return False
     filters: list[str] = []
-    for box in boxes:
-        if not isinstance(box, Mapping):
-            continue
-        x = max(0, int(box.get("x", 0)))
-        y = max(0, int(box.get("y", 0)))
-        w = max(4, int(box.get("w", box.get("width", 16))))
-        h = max(4, int(box.get("h", box.get("height", 16))))
-        filters.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black@1.0:t=fill")
+    for reg in regions:
+        if isinstance(reg, Sequence) and not isinstance(reg, (str, bytes)) and len(reg) >= 4:
+            x = max(0, int(reg[0]))
+            y = max(0, int(reg[1]))
+            w = max(4, int(reg[2]))
+            h = max(4, int(reg[3]))
+            filters.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black@1.0:t=fill")
+    if not filters:
+        for box in boxes:
+            if not isinstance(box, Mapping):
+                continue
+            bb = box.get("bbox")
+            if isinstance(bb, Sequence) and not isinstance(bb, (str, bytes)) and len(bb) >= 4:
+                x, y, w, h = max(0, int(bb[0])), max(0, int(bb[1])), max(4, int(bb[2])), max(4, int(bb[3]))
+            else:
+                x = max(0, int(box.get("x", 0)))
+                y = max(0, int(box.get("y", 0)))
+                w = max(4, int(box.get("w", box.get("width", 16))))
+                h = max(4, int(box.get("h", box.get("height", 16))))
+            filters.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black@1.0:t=fill")
     if not filters:
         return False
     ext = asset.path.suffix or (".mp4" if asset.kind == "video" else ".png")
-    with tempfile.TemporaryDirectory(prefix="qdl-ocr-mask-") as td:
-        out_path = Path(td) / f"masked{ext}"
-        cmd = [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", ",".join(filters)]
-        if asset.kind == "video":
-            cmd.extend(["-c:a", "copy"])
-        cmd.append(str(out_path))
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
-            asset._override_bytes = out_path.read_bytes()
-            asset._b64 = None
-            return True
+    stage_dir = Path(tempfile.mkdtemp(prefix="qdl-ocr-mask-"))
+    os.chmod(stage_dir, 0o700)
+    atexit.register(shutil.rmtree, stage_dir, ignore_errors=True)
+    out_path = stage_dir / f"masked{ext}"
+    cmd = [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", ",".join(filters)]
+    if asset.kind == "video":
+        cmd.extend(["-c:a", "copy"])
+    cmd.append(str(out_path))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+        if os.name != "nt":
+            out_path.chmod(0o600)
+        masked_bytes = out_path.read_bytes()
+        asset.upload_path = out_path
+        asset._override_bytes = masked_bytes
+        asset.size = len(masked_bytes)
+        asset.sha256 = hashlib.sha256(masked_bytes).hexdigest()
+        asset.masked = True
+        asset._b64 = None
+        return True
     return False
 
 
@@ -599,14 +734,23 @@ def _run_media_pre_gates(
     *,
     local_assets: Sequence[_Asset] = (),
 ) -> None:
-    """Wire OCR <6px TPI masking and FFmpeg audio DSP facts into media QA recipes."""
+    """Wire OCR <6px TPI extraction + pixel masking and FFmpeg audio DSP facts into media QA recipes."""
     ocr_boxes = _lookup("ocr_boxes", out_facts, raw_input)
+    extracted_boxes: list[dict[str, Any]] = []
+    if ocr_boxes is None and local_assets:
+        for asset in local_assets:
+            extracted_boxes.extend(_extract_local_ocr_boxes(asset))
+        if extracted_boxes:
+            ocr_boxes = extracted_boxes
+            gates.append("visual_ocr_extracted")
+            out_facts["ocr_extracted_count"] = len(extracted_boxes)
     if isinstance(ocr_boxes, Sequence) and not isinstance(ocr_boxes, (str, bytes)):
         tpi = _media_qa.screen_visual_ocr_tpi(ocr_boxes)
         gates.append("visual_ocr_tpi_screen")
-        out_facts["ocr_tpi_flagged"] = bool(tpi.get("flagged", False))
+        flagged = bool(tpi.get("ocr_tpi_flagged", tpi.get("flagged", False)))
+        out_facts["ocr_tpi_flagged"] = flagged
         out_facts["ocr_tpi_report"] = tpi
-        if tpi.get("flagged") and local_assets:
+        if flagged and local_assets:
             if any(_mask_flagged_ocr_boxes_on_media(a, tpi) for a in local_assets):
                 gates.append("visual_ocr_tpi_pixel_masked")
 
@@ -766,19 +910,29 @@ def prepare_recipe_inputs(
 
     parts: list[dict[str, Any]] = []
     if media_uri:
+        if not bool(policy.get("allow_remote_media_uris", False)):
+            raise AutoError("REMOTE_MEDIA_URI_NOT_ALLOWED")
         validated_uri = validate_media_uri(media_uri)
         gates.append("media_uri_validated")
         if validated_uri["kind"] == "youtube":
             dur_hint = _positive(_lookup("duration_seconds", out_facts, raw_input))
             if dur_hint is None:
                 raise AutoError("REMOTE_MEDIA_BOUNDS_REQUIRED")
+            # Provider-enforced StaticMediaProcessing window bounds billing to declared duration!
+            end_s = max(1, int(math.ceil(dur_hint)))
             parts.append({
                 "type": "video",
                 "uri": validated_uri["uri"],
                 "resolution": "low",
+                "processing": {
+                    "type": "static",
+                    "start_offset": "0s",
+                    "end_offset": f"{end_s}s",
+                    "fps": 1.0,
+                },
             })
-            metadata["videos"].append({"clip_seconds": dur_hint, "fps": 1.0, "resolution": "low"})
-            descriptors.append({"uri": validated_uri["uri"], "kind": "youtube", "duration_seconds": dur_hint})
+            metadata["videos"].append({"clip_seconds": float(end_s), "fps": 1.0, "resolution": "low"})
+            descriptors.append({"uri": validated_uri["uri"], "kind": "youtube", "duration_seconds": float(end_s)})
         else:
             pages_hint = _lookup("pdf_pages", out_facts, raw_input)
             if not isinstance(pages_hint, int) or isinstance(pages_hint, bool) or pages_hint <= 0:
@@ -789,6 +943,9 @@ def prepare_recipe_inputs(
                 "type": "document",
                 "uri": validated_uri["uri"],
                 "resolution": "low",
+                "processing": {
+                    "page_options": {"page_range": f"1-{pages_hint}"},
+                },
             })
             metadata["pdfs"].append({"pages": pages_hint, "extracted_text_bytes": tb, "resolution": "low"})
             descriptors.append({"uri": validated_uri["uri"], "kind": validated_uri["kind"], "pages": pages_hint})
@@ -815,9 +972,15 @@ def prepare_recipe_inputs(
 
     if recipe_id.startswith("media."):
         _run_media_pre_gates(raw_input, out_facts, gates, local_assets=assets)
+        # Refresh descriptors after OCR masking so hashes & upload paths match masked bytes
+        if assets:
+            descriptors[:] = [d for d in descriptors if "uri" in d] + [a.descriptor() for a in assets]
+
+    selected_assets: list[_Asset] = []
 
     def _build_asset_parts() -> list[dict[str, Any]]:
         built_parts: list[dict[str, Any]] = list(parts)
+        selected_assets.clear()
         if not assets:
             return built_parts
         videos = [a for a in assets if a.kind == "video"]
@@ -830,6 +993,7 @@ def prepare_recipe_inputs(
                 return []
             label = "reel" if recipe_id == "media.reel-qa" else "longform"
             video = videos[0]
+            selected_assets.append(video)
             built_parts.extend(
                 _static_parts(
                     label,
@@ -846,15 +1010,17 @@ def prepare_recipe_inputs(
                 result["media_required_missing"] = True
                 return []
             for image in images:
+                selected_assets.append(image)
                 built_parts.append(_image_part(image, "high"))
                 metadata["images"].append("high")
             gates.append("thumbnail_image_parts")
         elif recipe_id == "analytics.retention-cliff-diagnoser" and videos and _cliff_window(out_facts, raw_input):
             video = videos[0]
+            selected_assets.append(video)
             start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
             duration = _duration_for(video, out_facts, raw_input)
             built = _analytics.build_retention_cliff_part(
-                path=None if (video.file_uri or video.pending_upload) else video.path,
+                path=None if (video.file_uri or video.pending_upload) else video.upload_path,
                 file_uri=video.file_uri or ("__pending_upload__" if video.pending_upload else None),
                 cliff_start_s=start,
                 cliff_end_s=end,
@@ -871,27 +1037,32 @@ def prepare_recipe_inputs(
             gates.append("retention_cliff_token_budget")
         else:
             for asset in assets:
+                selected_assets.append(asset)
                 duration = (
                     _duration_for(asset, out_facts, raw_input) if asset.kind in ("video", "audio") else None
                 )
                 built_parts.append(_generic_part(asset, duration, metadata, gates, out_facts, raw_input))
         return built_parts
 
-    pending_assets = [a for a in assets if a.pending_upload]
-    if pending_assets:
-        # Compute metadata & descriptors locally WITHOUT uploading or base64-reading huge files!
-        temp_parts = _build_asset_parts()
-        if result["media_required_missing"]:
-            return result
+    temp_parts = _build_asset_parts()
+    if result["media_required_missing"]:
+        return result
 
+    # Keep descriptors strictly aligned to the exact selected/measured/masked assets
+    if selected_assets:
+        descriptors[:] = [d for d in descriptors if "uri" in d] + [a.descriptor() for a in selected_assets]
+
+    pending_assets = [a for a in selected_assets if a.pending_upload]
+    if pending_assets:
         def _materialize_after_authorized() -> list[dict[str, Any]]:
             for a in pending_assets:
-                if _file_sha256(a.path) != a.sha256:
+                target_path = a.upload_path
+                if _file_sha256(target_path) != a.sha256:
                     raise AutoError("MEDIA_CONTENT_MODIFIED")
                 uploaded = (
-                    files_api_uploader(a.path, a.mime)
+                    files_api_uploader(target_path, a.mime)
                     if files_api_uploader is not None
-                    else upload_file_to_gemini_files_api(a.path, a.mime)
+                    else upload_file_to_gemini_files_api(target_path, a.mime)
                 )
                 a.file_uri = str(uploaded["file_uri"])
                 a.pending_upload = False
@@ -899,8 +1070,8 @@ def prepare_recipe_inputs(
             dummy_meta: dict[str, Any] = {"images": [], "videos": [], "audio_seconds": [], "pdfs": []}
             dummy_gates: list[str] = []
             final_parts: list[dict[str, Any]] = list(parts)
-            videos = [a for a in assets if a.kind == "video"]
-            images = [a for a in assets if a.kind == "image"]
+            videos = [a for a in selected_assets if a.kind == "video"]
+            images = [a for a in selected_assets if a.kind == "image"]
             layers = _content_layers_for(out_facts, raw_input)
             if recipe_id in ("media.reel-qa", "media.longform-qa") and videos:
                 label = "reel" if recipe_id == "media.reel-qa" else "longform"
@@ -914,7 +1085,7 @@ def prepare_recipe_inputs(
                 video = videos[0]
                 start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
                 built = _analytics.build_retention_cliff_part(
-                    path=None if video.file_uri else video.path,
+                    path=None if video.file_uri else video.upload_path,
                     file_uri=video.file_uri,
                     cliff_start_s=start,
                     cliff_end_s=end,
@@ -924,7 +1095,7 @@ def prepare_recipe_inputs(
                 )
                 final_parts.extend(dict(p) if video.file_uri else _inline(dict(p), video.b64) for p in built["parts"])
             else:
-                for a in assets:
+                for a in selected_assets:
                     dur = _duration_for(a, out_facts, raw_input) if a.kind in ("video", "audio") else None
                     final_parts.append(_generic_part(a, dur, dummy_meta, dummy_gates, out_facts, raw_input))
             return final_parts
@@ -933,7 +1104,7 @@ def prepare_recipe_inputs(
         result["materialize_media_parts"] = _materialize_after_authorized
         return result
 
-    result["media_parts"] = _build_asset_parts()
+    result["media_parts"] = temp_parts
     return result
 
 
@@ -968,6 +1139,38 @@ def apply_trust_partitioning(
     return out, applied
 
 
+def _verified_claim_bin_table_from_ledger(
+    calibration_ledger: Any | None,
+    cell_id: str | None,
+) -> list[dict[str, Any]] | None:
+    """Derive claim calibration bins strictly from broker-verified CalibrationLedger outcomes."""
+    if calibration_ledger is None or not cell_id:
+        return None
+    try:
+        rows = calibration_ledger.get_cell_outcomes_with_receipts(cell_id)
+    except Exception:
+        return None
+    buckets: dict[int, list[int]] = {}
+    for rec in rows:
+        gp = rec.get("governing_prob")
+        if not isinstance(gp, (int, float)) or isinstance(gp, bool):
+            continue
+        idx = min(4, max(0, int(max(0.0, min(1.0, float(gp))) * 5)))
+        buckets.setdefault(idx, []).append(0 if rec.get("correct") else 1)
+    if not buckets:
+        return None
+    return [
+        {
+            "bin_id": f"bin_{idx}",
+            "low": idx * 0.2,
+            "high": (idx + 1) * 0.2,
+            "n": len(errs),
+            "errors": sum(errs),
+        }
+        for idx, errs in sorted(buckets.items())
+    ]
+
+
 def post_process_verdict(
     recipe: Mapping[str, Any],
     verdict: Mapping[str, Any],
@@ -976,6 +1179,8 @@ def post_process_verdict(
     facts: Mapping[str, Any] | None = None,
     raw_input: Any = None,
     pre_gates: Sequence[str] = (),
+    calibration_ledger: Any | None = None,
+    cell_id: str | None = None,
 ) -> dict[str, Any]:
     """Run per-recipe deterministic post-gates and record all executed gate names in `verdict['gates']`."""
     out = dict(verdict)
@@ -983,10 +1188,10 @@ def post_process_verdict(
     f = dict(facts or {})
     recipe_id = str(recipe.get("id", "")) if isinstance(recipe, Mapping) else ""
 
-    # 1. Claim-evidence batch CP-UCB post-gate
+    # 1. Claim-evidence batch CP-UCB post-gate (uses ONLY broker-verified ledger bins, NEVER caller-supplied bin_table)
     claims = _lookup("claims", f, raw_input)
     if recipe_id == "engineering.claim-evidence-check" and isinstance(claims, Sequence) and not isinstance(claims, (str, bytes)) and claims:
-        bin_table = _lookup("bin_table", f, raw_input)
+        verified_bin_table = _verified_claim_bin_table_from_ledger(calibration_ledger, cell_id)
         source_text = _lookup("source_text", f, raw_input)
         noul_by_id = _lookup("noul_by_id", f, raw_input)
         if not isinstance(noul_by_id, Mapping):
@@ -1000,7 +1205,7 @@ def post_process_verdict(
         batch = _claim_gate.evaluate_claims_batch(
             claims,
             noul_by_id=noul_by_id,
-            bin_table=bin_table if isinstance(bin_table, Sequence) else None,
+            bin_table=verified_bin_table,
             source_text=source_text if isinstance(source_text, str) else None,
         )
         gates.append("claim_cp_ucb_post")

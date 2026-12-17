@@ -107,6 +107,35 @@ def _reliability_bins(records: Sequence[Mapping[str, Any]], num_bins: int = 5) -
     return out
 
 
+def _build_pooled_observations(records: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[float, float]]]:
+    """Build per-question `(p, y)` groups from receipts (retaining genuine question-level shifts)."""
+    obs: dict[str, list[tuple[float, float]]] = {}
+    for rec in records:
+        y = 1.0 if bool(rec.get("correct")) else 0.0
+        qprobs = rec.get("question_probs")
+        if isinstance(qprobs, Mapping) and qprobs:
+            for qid, pval in sorted(qprobs.items()):
+                if isinstance(pval, (int, float)) and not isinstance(pval, bool):
+                    obs.setdefault(str(qid), []).append((float(pval), y))
+        else:
+            obs.setdefault("default", []).append((float(rec["governing_prob"]), y))
+    return obs
+
+
+def _recalibrated_governing_prob(model: Mapping[str, Any], rec: Mapping[str, Any]) -> float:
+    """Apply fitted pooled-isotonic model to a single record identically to runtime."""
+    qprobs = rec.get("question_probs")
+    if isinstance(qprobs, Mapping) and qprobs:
+        vals = [
+            apply_pooled_isotonic(model, str(qid), float(pval))
+            for qid, pval in qprobs.items()
+            if isinstance(pval, (int, float)) and not isinstance(pval, bool)
+        ]
+        if vals:
+            return min(vals)
+    return apply_pooled_isotonic(model, "default", float(rec["governing_prob"]))
+
+
 def certify_cell(
     ledger: CalibrationLedger,
     cell_id: str,
@@ -121,12 +150,15 @@ def certify_cell(
     """Evaluate (and optionally promote when `promote=True` and `not dry_run`) one calibration cell.
 
     - `dry_run=True` or `promote=False` NEVER mutates the SQLite database.
-    - When `fixed_tau is None`: uses deterministic 70/30 tune/cert split + LTT fixed-sequence tau*,
-      then evaluates tau* ONCE on the 30% held-out cert split.
-    - When `fixed_tau is not None`: evaluates a single pre-specified threshold directly on all
-      cell outcomes (zero threshold search, exact single-hypothesis Table 4.1 Clopper-Pearson LCB).
-    - Always computes `sentinel_failure_rate` directly from stored receipts; >1% blocks promotion
-      and suspends a certified cell (unless `dry_run=True`).
+    - When `fixed_tau is None`: uses deterministic 70/30 tune/cert split. Fits pooled
+      isotonic recalibration strictly on the 70% tune split ONLY (preserving question-level
+      shifts), transforms both splits through that exact fitted model, picks `tau*` on
+      transformed tune records via LTT, and evaluates `tau*` + Holm-Bonferroni bins ONCE
+      on the untouched 30% held-out cert split.
+    - When `fixed_tau is not None`: evaluates a single pre-specified threshold directly on
+      all cell outcomes without fitting any recalibration model on the certification data.
+    - Always computes `sentinel_failure_rate` directly from stored receipts; >1% blocks
+      promotion and suspends a certified cell (unless `dry_run=True`).
     """
     if dry_run:
         promote = False
@@ -141,15 +173,33 @@ def certify_cell(
     sentinel_ok = sentinel_rate <= SENTINEL_FAILURE_RATE_MAX
     n_min_zero = min_zero_error_n(1.0 - target_precision, alpha=alpha)
 
+    recalibration_model_preview: dict[str, Any] | None = None
     if fixed_tau is not None:
         tau_star: float | None = float(fixed_tau)
         tune_n = 0
-        cert_pool = [r for r in records if float(r["governing_prob"]) >= tau_star]
+        cert_eval_records = records
+        cert_pool = [r for r in cert_eval_records if float(r["governing_prob"]) >= tau_star]
     else:
         tune_recs, cert_recs = split_tune_cert(records)
         tune_n = len(tune_recs)
+        if len(tune_recs) >= 5:
+            pooled_obs = _build_pooled_observations(tune_recs)
+            if pooled_obs:
+                recalibration_model_preview = pooled_isotonic_with_shift(pooled_obs)
+        if recalibration_model_preview is not None:
+            tune_eval = [
+                {**r, "governing_prob": _recalibrated_governing_prob(recalibration_model_preview, r)}
+                for r in tune_recs
+            ]
+            cert_eval_records = [
+                {**r, "governing_prob": _recalibrated_governing_prob(recalibration_model_preview, r)}
+                for r in cert_recs
+            ]
+        else:
+            tune_eval = tune_recs
+            cert_eval_records = cert_recs
         ltt = select_ltt_threshold(
-            tune_recs,
+            tune_eval,
             target_precision=target_precision,
             alpha=alpha,
             tau_grid=tau_grid,
@@ -158,24 +208,19 @@ def certify_cell(
         if tau_star is None:
             cert_pool = []
         else:
-            cert_pool = [r for r in cert_recs if float(r["governing_prob"]) >= tau_star]
+            cert_pool = [r for r in cert_eval_records if float(r["governing_prob"]) >= tau_star]
 
     n_cert = len(cert_pool)
     k_cert = sum(1 for r in cert_pool if bool(r.get("correct")))
     cert_lcb = clopper_pearson_lcb(k_cert, n_cert, alpha=alpha) if n_cert > 0 else 0.0
-    eligible = bool(
-        tau_star is not None
-        and n_cert >= n_min_zero
-        and cert_lcb >= target_precision
-        and sentinel_ok
-    )
 
     from .claim_gate import certify_bins_holm_bonferroni
 
-    rel_bins = _reliability_bins(records)
+    rel_bins = _reliability_bins(cert_eval_records)
+    accepted_rel_bins = _reliability_bins(cert_pool)
     nonempty_bins = [
         {"bin_id": f"bin_{idx}", "n": int(n), "errors": max(0, int(round(n * (1.0 - float(mean_y)))))}
-        for idx, (_mean_p, mean_y, n) in enumerate(rel_bins)
+        for idx, (_mean_p, mean_y, n) in enumerate(accepted_rel_bins)
         if int(n) > 0
     ]
     holm_bins = (
@@ -183,11 +228,15 @@ def certify_cell(
         if nonempty_bins
         else []
     )
-    recalibration_model_preview: dict[str, Any] | None = None
-    if len(records) >= 5:
-        recalibration_model_preview = pooled_isotonic_with_shift(
-            {"default": [(float(r["governing_prob"]), 1 if bool(r.get("correct")) else 0) for r in records]}
-        )
+    holm_bins_ok = bool(holm_bins) and all(bool(b.get("certified")) for b in holm_bins)
+
+    eligible = bool(
+        tau_star is not None
+        and n_cert >= n_min_zero
+        and cert_lcb >= target_precision
+        and sentinel_ok
+        and holm_bins_ok
+    )
 
     current_status = ledger.get_cell_status(cell_id)
     promoted = False
@@ -239,6 +288,7 @@ def certify_cell(
         "dry_run": bool(dry_run),
         "reliability_bins": rel_bins,
         "holm_bins": holm_bins,
+        "holm_bins_ok": holm_bins_ok,
     }
 
 

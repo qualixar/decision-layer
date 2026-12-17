@@ -145,15 +145,21 @@ def test_high_12_untagged_score_ge_and_score_le_rejected_while_tail_ops_and_lega
 def test_new_05_and_tool_02_deferred_upload_never_runs_before_envelope_and_reserve_and_remote_bounds_required(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # TOOL-02: unsigned generic HTTPS rejected; signed HTTPS & YouTube require explicit bounds
+    # TOOL-02: unsigned / short-sig HTTPS rejected; remote URIs require policy opt-in + explicit bounds
     with pytest.raises(AutoError, match="MEDIA_URI_UNSIGNED"):
         validate_media_uri("https://example.com/public.pdf")
-    assert validate_media_uri("https://storage.googleapis.com/b/doc.pdf?X-Goog-Signature=abc")["kind"] == "https"
+    with pytest.raises(AutoError, match="MEDIA_URI_UNSIGNED"):
+        validate_media_uri("https://storage.googleapis.com/b/doc.pdf?X-Goog-Signature=abc")
+    valid_signed = "https://storage.googleapis.com/b/doc.pdf?X-Goog-Signature=0123456789abcdef0123456789abcdef&X-Goog-Expires=3600"
+    assert validate_media_uri(valid_signed)["kind"] == "https"
 
     catalog = load_v2_catalog_and_overlays(overlay_dir=tmp_path / "none")
     rec = catalog["media.reel-qa"]
-    with pytest.raises(AutoError, match="REMOTE_MEDIA_BOUNDS_REQUIRED"):
+    with pytest.raises(AutoError, match="REMOTE_MEDIA_URI_NOT_ALLOWED"):
         pack_glue.prepare_recipe_inputs(rec, "inspect", (), {}, _enabled_policy(tmp_path), media_uri="https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    pol_remote = {**_enabled_policy(tmp_path), "allow_remote_media_uris": True}
+    with pytest.raises(AutoError, match="REMOTE_MEDIA_BOUNDS_REQUIRED"):
+        pack_glue.prepare_recipe_inputs(rec, "inspect", (), {}, pol_remote, media_uri="https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
     # NEW-05: oversized file upload MUST NOT run when policy blocks or reservation fails
     big_file = tmp_path / "big.png"
@@ -222,7 +228,7 @@ def test_high_01_new_01_tool_10_live_loopback_approval_url_and_request_bound_hma
     clip = tmp_path / "img.png"
     clip.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 128)
 
-    # 1. Clean launch emits a LIVE loopback port (never :0) with single-use launch token ?t=...
+    # 1. Clean launch emits a LIVE loopback preview URL (never :0, NEVER ?t= bearer token in agent JSON!)
     res = dispatch_v2(
         "decide_run",
         {"recipe": "media.thumbnail-ab-selector", "input": "rate thumb", "files": [str(clip)]},
@@ -234,27 +240,40 @@ def test_high_01_new_01_tool_10_live_loopback_approval_url_and_request_bound_hma
     parsed = urlparse(url)
     assert parsed.hostname == "127.0.0.1"
     assert parsed.port and parsed.port > 0
-    assert "?t=" in url
+    assert "?t=" not in url
 
-    # 2. Fresh HTTP GET to the approval_url succeeds (HTTP 200, sets HttpOnly cookie), replay of ?t= rejected (403)
+    # 2. Bare agent preview link returns HTTP 200 read-only preview (ZERO Set-Cookie, ZERO forms!)
     conn = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=3)
-    conn.request("GET", f"{parsed.path}?{parsed.query}", headers={"Host": f"127.0.0.1:{parsed.port}"})
+    conn.request("GET", parsed.path, headers={"Host": f"127.0.0.1:{parsed.port}"})
     resp = conn.getresponse()
     body = resp.read().decode("utf-8")
     assert resp.status == 200
-    assert "adl_setup=" in (resp.getheader("Set-Cookie") or "")
+    assert resp.getheader("Set-Cookie") is None
+    assert "<form" not in body
     assert res["approval_id"] in body
     conn.close()
 
+    # Human-issued single-use approval launch link mints adl_approval (NOT adl_setup) and rejects replay + admin routes!
+    store = ApprovalStore(tmp_path / "approvals.sqlite3")
+    human_url = urlparse(store.approval_launch_url(res["approval_id"], console_base_url=f"http://127.0.0.1:{parsed.port}"))
+    conn_h = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=3)
+    conn_h.request("GET", f"{human_url.path}?{human_url.query}", headers={"Host": f"127.0.0.1:{parsed.port}"})
+    resp_h = conn_h.getresponse()
+    body_h = resp_h.read().decode("utf-8")
+    sc = resp_h.getheader("Set-Cookie") or ""
+    conn_h.close()
+    assert resp_h.status == 200
+    assert "adl_approval=" in sc and "adl_setup=" not in sc
+    assert res["approval_id"] in body_h
+
     conn2 = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=3)
-    conn2.request("GET", f"{parsed.path}?{parsed.query}", headers={"Host": f"127.0.0.1:{parsed.port}"})
+    conn2.request("GET", f"{human_url.path}?{human_url.query}", headers={"Host": f"127.0.0.1:{parsed.port}"})
     resp2 = conn2.getresponse()
     resp2.read()
     assert resp2.status == 403
     conn2.close()
 
-    # 3. NEW-01: Approve for original request, then mutate input OR file bytes -> consumption MUST fail!
-    store = ApprovalStore(tmp_path / "approvals.sqlite3")
+    # 3. NEW-01: Approve for original request, then mutate input OR facts -> consumption MUST fail!
     store.grant_approval(res["approval_id"], decision_kind="allow_once")
     with pytest.raises(AutoError, match="APPROVAL_INVALID"):
         dispatch_v2(
@@ -357,8 +376,10 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
     att0 = cal.mint_human_ui_attestation(r_missing["receipt_sha256"])
     cal.record_outcome(receipt_sha256=r_missing["receipt_sha256"], observed_outcome="ok", correct=True, label_source="human_ui", attestation=att0)
 
-    # Seed 65 clean labeled receipts with governing_prob = 0.95
-    for i in range(65):
+    # Seed 250 clean labeled receipts (70/30 split -> ~175 tune, ~75 cert >= 59) with realistic curve
+    for i in range(250):
+        is_high = i < 230
+        gp = 0.95 if is_high else 0.40
         rec = cal.append_receipt(
             recipe_id=compiled["recipe_id"],
             version=compiled["version"],
@@ -366,24 +387,34 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
             provider=GD2_MODEL,
             model_requested=GD2_MODEL,
             model_served=None,
-            verdict={"action": "verify", "raw_action": "ship", "status": "CAPPED_UNCERTIFIED", "governing_prob": 0.95},
+            verdict={
+                "action": "verify",
+                "raw_action": "ship",
+                "status": "CAPPED_UNCERTIFIED",
+                "governing_prob": gp,
+                "release_question_probs": {"q_ok": gp},
+            },
+            now=1700000000.0 + i,
         )
         att = cal.mint_human_ui_attestation(rec["receipt_sha256"])
-        cal.record_outcome(receipt_sha256=rec["receipt_sha256"], observed_outcome="ok", correct=True, label_source="human_ui", attestation=att)
+        cal.record_outcome(
+            receipt_sha256=rec["receipt_sha256"],
+            observed_outcome="ok" if is_high else "bad",
+            correct=is_high,
+            label_source="human_ui",
+            attestation=att,
+        )
 
-    rep = certify_cell(cal, cid, target_precision=0.95, alpha=0.05, fixed_tau=0.90, promote=True)
+    rep = certify_cell(cal, cid, target_precision=0.95, alpha=0.05, promote=True)
     assert rep["excluded_missing_features"] == 1
     assert rep["promoted"] is True
     assert rep["recalibration_model_saved"] is True
+    assert rep["holm_bins_ok"] is True
     assert len(rep["holm_bins"]) >= 1
-    assert cal.get_cell_threshold(cid) == pytest.approx(0.90)
+    assert cal.get_cell_threshold(cid) is not None
     assert cal.load_recalibration_model(cid) is not None
 
-    # Now run live with q_ok = 0.72 (above recipe rule 0.60, BELOW certified tau_star 0.90)
-    # Remove recalibration model for pure threshold check so 0.72 stays 0.72
-    with cal._conn() as c:
-        c.execute("DELETE FROM recalibration_models WHERE cell_id = ?", (cid,))
-
+    # Live enforcement WITH fitted recalibration model intact (no deleting model!)
     class _MidGD2:
         def evaluate(self, state, questions, **kwargs):
             return {
@@ -399,13 +430,25 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
                 "elapsed_ms": 5,
             }
 
+    recipe_low = {**recipe, "rules": [{"id": "r_ship", "kind": "release", "action": "ship", "when": {"op": "noul_ge", "question": "q_ok", "threshold": 0.01}}]}
+    cal_low = CalibrationLedger(tmp_path / "v2_cal_low.sqlite3")
+    c_low = compile_frozen_pack(recipe_low, state="s", check_code="a1b2c3")
+    cid_low = make_cell_id(c_low["recipe_id"], c_low["version"], c_low["shape_sha256"], GD2_MODEL, GD2_MODEL)
+    cal_low.append_receipt(
+        recipe_id=c_low["recipe_id"], version=c_low["version"], shape_sha256=c_low["shape_sha256"],
+        provider=GD2_MODEL, model_requested=GD2_MODEL, model_served=None,
+        verdict={"action": "verify", "raw_action": "ship", "status": "CAPPED_UNCERTIFIED", "governing_prob": 0.95},
+    )
+    cal_low.set_cell_status(cid_low, "CERTIFIED", selected_threshold=0.90)
+    cal_low.save_recalibration_model(cid_low, cal.load_recalibration_model(cid))
+
     out = run_v2_recipe(
-        recipe,
+        recipe_low,
         "test",
         data_classification="internal-minimized",
         policy_override=_enabled_policy(tmp_path),
         gd2_client=_MidGD2(),
-        calibration_ledger=cal,
+        calibration_ledger=cal_low,
         base=tmp_path,
     )
     assert out["status"] == "CAPPED_BELOW_THRESHOLD"
@@ -414,7 +457,7 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
 
 
 def test_crit_05_broker_test_evidence_hook_and_cli_test_run(tmp_path: Path) -> None:
-    # 1. Hook records broker test evidence automatically into CalibrationLedger on PostToolUse pytest run
+    # 1. CRIT-05: Untrusted stdin hook payloads MUST NEVER mint calibration ground-truth evidence
     ev_out = handle_loop_event(
         {"event_type": "post_tool", "tool_name": "run_command", "command": "pytest tests/v2 -q", "exit_code": 0, "stdout": "10 passed"},
         state_dir_override=tmp_path,
@@ -424,14 +467,42 @@ def test_crit_05_broker_test_evidence_hook_and_cli_test_run(tmp_path: Path) -> N
     cal = CalibrationLedger(tmp_path / "v2_calibration_ledger.sqlite3")
     with cal._conn() as c:
         rows = c.execute("SELECT evidence_hash, exit_code FROM broker_test_evidence").fetchall()
-    assert len(rows) == 1 and rows[0][1] == 0
+    assert len(rows) == 0
 
-    # 2. qdecide test-run executes a real command as broker and records signed attestation
-    rc = cli_v2_main(["test-run", "--base", str(tmp_path), "--", sys.executable, "-c", "print('broker-ok')"])
+    # 2. qdecide test-run executes a real command inside the broker boundary and binds HMAC evidence to exact receipt
+    rec = cal.append_receipt(
+        recipe_id="engineering.ship-readiness-gate",
+        version="2.0.0",
+        shape_sha256="d" * 64,
+        provider=GD2_MODEL,
+        model_requested=GD2_MODEL,
+        model_served=None,
+        verdict={"action": "verify", "raw_action": "ship", "status": "DECIDED", "governing_prob": 0.92},
+    )
+    rc = cli_v2_main([
+        "test-run", "--base", str(tmp_path), "--receipt", rec["receipt_sha256"],
+        "--", sys.executable, "-c", "print('broker-ok')",
+    ])
     assert rc == 0
     with cal._conn() as c:
-        rows2 = c.execute("SELECT evidence_hash, exit_code FROM broker_test_evidence").fetchall()
-    assert len(rows2) == 2 and rows2[1][1] == 0
+        rows2 = c.execute("SELECT evidence_hash, exit_code, receipt_sha256, derived_correct FROM broker_test_evidence").fetchall()
+    assert len(rows2) == 1 and rows2[0][1] == 0 and rows2[0][2] == rec["receipt_sha256"] and rows2[0][3] == 1
+    ev_hash = rows2[0][0]
+    with pytest.raises(AutoError, match="OUTCOME_ATTESTATION_LABEL_MISMATCH"):
+        cal.record_outcome(
+            receipt_sha256=rec["receipt_sha256"],
+            observed_outcome="fail",
+            correct=False,
+            label_source="deterministic_test",
+            attestation={"evidence_hash": ev_hash},
+        )
+    cal.record_outcome(
+        receipt_sha256=rec["receipt_sha256"],
+        observed_outcome="pass",
+        correct=True,
+        label_source="deterministic_test",
+        attestation={"evidence_hash": ev_hash},
+    )
 
 
 def test_high_08_tool_04_gth_02_provider_canary_replay_suspends_cells_and_installs_agents(tmp_path: Path) -> None:
@@ -447,24 +518,60 @@ def test_high_08_tool_04_gth_02_provider_canary_replay_suspends_cells_and_instal
     )
     cal.set_cell_status(rec["cell_id"], "CERTIFIED", selected_threshold=0.90)
 
+    seen_states = []
+
     class _DriftedGD2:
         def evaluate(self, state, questions, **kwargs):
+            seen_states.extend(state.get("items") or [])
             answers = {}
-            for qid in questions:
+            for qid, qspec in questions.items():
                 if qid == "_sentinel_pos":
                     answers[qid] = {"type": "noul", "noul": 0.99}
                 elif qid == "_sentinel_neg":
                     answers[qid] = {"type": "noul", "noul": 0.01}
+                elif qspec.get("type") == "score":
+                    answers[qid] = {
+                        "type": "score",
+                        "score": 2.0,
+                        "probabilities": {"0": 0.0, "1": 0.0, "2": 1.0, "3": 0.0, "4": 0.0},
+                        "confidence": 0.20,
+                        "confidence_drift_code": "SCORE_CONFIDENCE_DRIFT",
+                    }
                 else:
-                    answers[qid] = {"type": "noul", "noul": 0.15, "confidence_drift_code": "SCORE_CONFIDENCE_DRIFT"}
-            return {"answers": answers, "usage": {"input_tokens": 500}, "elapsed_ms": 10}
+                    answers[qid] = {"type": "noul", "noul": 0.15}
+            return {"provider": GD2_MODEL, "model_requested": GD2_MODEL, "answers": answers, "usage": {"input_tokens": 500}, "elapsed_ms": 10}
 
-    rep = run_canary(gd2_client=_DriftedGD2(), calibration_ledger=cal, dry_run=False)
+    # Unrelated local Laya certified cell MUST NOT be suspended by a GD2 canary!
+    rec_laya = cal.append_receipt(
+        recipe_id="engineering.ship-readiness-gate",
+        version="2.0.0",
+        shape_sha256="e" * 64,
+        provider="laya-mlx",
+        model_requested="laya-mlx",
+        model_served="laya-mlx",
+        verdict={"action": "verify", "raw_action": "ship", "status": "DECIDED", "governing_prob": 0.96},
+    )
+    cal.set_cell_status(rec_laya["cell_id"], "CERTIFIED", selected_threshold=0.90)
+
+    spend = SpendLedger(tmp_path / "v2_spend_ledger.sqlite3", monthly_cap_usd=3.0)
+    rep = run_canary(
+        gd2_client=_DriftedGD2(),
+        calibration_ledger=cal,
+        spend_ledger=spend,
+        policy_override=_enabled_policy(tmp_path),
+        dry_run=False,
+    )
     assert rep["synthetic_dry_run"] is False
+    assert rep["metered"] is True
+    assert spend.summary()["reservation_count"] == 1
+    assert len(seen_states) == 30
+    assert all(item["state"] != item["case_id"] and len(str(item["state"])) > 10 for item in seen_states)
     assert rep["drifted"] is True
     assert rec["cell_id"] in rep["suspended_cells"]
+    assert rec_laya["cell_id"] not in rep["suspended_cells"]
     assert cal.get_cell_status(rec["cell_id"]) == "SUSPENDED"
-    assert len(rep["confidence_drift_codes"]) == 30
+    assert cal.get_cell_status(rec_laya["cell_id"]) == "CERTIFIED"
+    assert any(c.startswith("_score_canary_0:SCORE_CONFIDENCE_DRIFT") for c in rep["confidence_drift_codes"])
     assert len(cal.list_canary_history()) == 1
 
     # GTH-02 & CRIT-08: LaunchAgent installers write absolute-path plists
@@ -528,6 +635,11 @@ def test_tool_01_multi_item_102q_in_one_http_call_via_decide_run(tmp_path: Path)
     assert out["status"] == "DECIDED"
     assert out["item_count"] == 25
     assert out["total_question_count"] == 102
+    assert len(out["items"]) == 25
+    for idx in range(25):
+        ans_map = out["items"][idx]["answers"]
+        assert set(ans_map.keys()) == {"q1", "q2", "q3", "q4"}
+        assert ans_map["q1"]["noul"] == pytest.approx(0.88)
 
 
 def test_console_new_v2_routes_bulk_label_laya_and_upload_opt_in(tmp_path: Path) -> None:

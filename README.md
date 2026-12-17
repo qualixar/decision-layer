@@ -63,7 +63,7 @@ Version 2 adds a user-level policy (`scope: "user"`) that applies to every folde
 | `enabled` | `false` | Turn the layer on for your user account |
 | `default_data_classification` | `restricted`, so decisions stay on your Mac | Mark ordinary material `internal-minimized` or `public` so it may use a cloud provider |
 | `cloud_providers_enabled` | none (controls cloud text egress) | Opt in to `gemini-decision-2` (or `laya-mlx` locally) for non-restricted text calls |
-| `media_egress` | `ask`, separate from text egress so image, audio, video and PDF uploads pause for a single-use HMAC approval in `/v2/approvals` (or MCP elicitation) | `deny` refuses every cloud media upload; `allow_paid_cloud` allows enabled providers for non-restricted media |
+| `media_egress` | `ask`, separate from text egress so image, audio, video and PDF uploads pause for a single-use HMAC approval in `/v2/approvals` (using `qdecide ui` or `qdecide ui --approve <id>`, or MCP `elicitation/create` when advertised by the host) | `deny` refuses every cloud media upload; `allow_paid_cloud` allows enabled providers for non-restricted media |
 | `monthly_cap_usd` and `soft_cap_ratio` | $3.00 and 0.80 | Set your own monthly spend cap and soft-cap threshold |
 | `deny_globs` | A default secret floor: `.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`, `.aws/*`, `.ssh/*` and similar | Add patterns, and set `deny_paths` and `allow_paths` for your own folders |
 | `overlay_packs_dir` | `~/.config/qualixar-decision-layer/packs` | Point at another private `0700` folder |
@@ -115,7 +115,7 @@ Twelve generic recipes ship in `recipes_v2/`. They are specifications for bounde
 | `analytics` | `next-action-router` | Which fix or follow-up to make next |
 | `slm` | `answer-sufficiency` | Whether retrieved memory passages contain enough evidence to answer a query without guessing |
 
-Release rules in a v2 recipe (and `DISPATCH` in `decide_route`) fire only for a calibration cell that has reached `CERTIFIED`. Until you certify a cell in `/v2/calibration` from your own labeled outcomes (using the deterministic 70/30 tune/cert split, Learn-Then-Test threshold selection, and pooled isotonic recalibration), a v2 decision can restrain, shortlist, ask or abstain, and it never releases. A weekly `N=30` drift canary (`qdecide canary run`) monitors certified cells and suspends them on statistically significant shifts (`|d̄| >= 0.015`) or any polarity flip. Receipts, as in 1.x, carry `"execution_authorized": false`.
+Release rules in a v2 recipe (and `DISPATCH` in `decide_route`) fire only for a calibration cell that has reached `CERTIFIED`. Until you certify a cell in `/v2/calibration` from your own labeled outcomes (fitting pooled isotonic recalibration on the 70% tune split only, selecting `tau*` via Learn-Then-Test, and certifying the fitted pipeline once on the untouched 30% held-out split with Clopper-Pearson and Holm-Bonferroni bin bounds), a v2 decision can restrain, shortlist, ask or abstain, and it never releases. A metered `N=30` drift canary (`qdecide canary run`, plus optional weekly LaunchAgent via `qdecide canary install-agent` and weekly media smoke via `qdecide canary install-media-agent`) monitors certified cells and suspends matching provider/model cells on statistically significant shifts (`|d̄| >= 0.015`), sentinel failures, score-confidence drift, or polarity flips. Receipts, as in 1.x, carry `"execution_authorized": false`.
 
 ## How v2 keeps a decision honest
 

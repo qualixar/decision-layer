@@ -8,15 +8,12 @@
   <array>
     <string>/bin/sh</string>
     <string>-lc</string>
-    <string>exec "$HOME/.local/bin/qdecide" laya serve --idle-timeout 600</string>
+    <string>exec "$HOME/.local/bin/qdecide" laya serve --idle-timeout 0</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
+  <true/>
   <key>ProcessType</key>
   <string>Background</string>
 </dict>

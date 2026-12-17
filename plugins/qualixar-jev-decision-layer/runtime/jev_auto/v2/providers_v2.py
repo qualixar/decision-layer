@@ -8,6 +8,9 @@ worker (never to a cloud provider). When local capacity is exceeded (>512 tokens
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -70,6 +73,77 @@ def select_provider(
     return GD2_MODEL
 
 
+def wake_laya_worker(
+    socket_path: Path,
+    *,
+    base: Path | None = None,
+    idle_timeout: float = 600.0,
+    wait_seconds: float = 2.5,
+) -> bool:
+    """Attempt on-demand wake of the shared warm Laya UDS worker (launchctl kickstart or detached process).
+
+    Returns True iff the socket responds to a status ping within `wait_seconds`.
+    Disabled when `DECISION_LAYA_NO_AUTOSTART=1`.
+    """
+    if os.environ.get("DECISION_LAYA_NO_AUTOSTART") == "1":
+        return False
+    sock = Path(socket_path).expanduser().absolute()
+    if sock.exists():
+        try:
+            LayaUDSClient(sock, timeout=0.3).status()
+            return True
+        except AutoError:
+            pass
+    # 1. Try macOS launchctl kickstart if installed
+    if os.name == "posix" and hasattr(os, "getuid"):
+        try:
+            subprocess.run(
+                ["launchctl", "kickstart", f"gui/{os.getuid()}/ai.qualixar.decision-layer.laya"],
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if sock.exists():
+            try:
+                LayaUDSClient(sock, timeout=0.3).status()
+                return True
+            except AutoError:
+                pass
+    # 2. Spawn detached worker subprocess bound to exact socket path
+    runtime_root = Path(__file__).resolve().parents[2]
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from pathlib import Path; "
+        "from jev_auto.v2.laya_worker import serve_laya_uds; "
+        "serve_laya_uds(socket_path=Path(sys.argv[2]), idle_timeout_seconds=float(sys.argv[3]))"
+    )
+    try:
+        sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", "-c", code, str(runtime_root), str(sock), str(idle_timeout)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    except OSError:
+        return False
+    deadline = time.monotonic() + max(0.2, float(wait_seconds))
+    while time.monotonic() < deadline:
+        if sock.exists():
+            try:
+                LayaUDSClient(sock, timeout=0.3).status()
+                return True
+            except AutoError:
+                pass
+        time.sleep(0.05)
+    return False
+
+
 class LayaV2Adapter:
     """Evaluates v2 decision questions against the shared warm `LayaUDSServer`."""
 
@@ -110,9 +184,21 @@ class LayaV2Adapter:
             res = client.predict(state, questions, data_classification=data_classification)
         except AutoError as err:
             code = str(err)
-            if code in ("LAYA_WORKER_UNAVAILABLE", "LAYA_WORKER_TIMEOUT", "LAYA_UDS_UNSUPPORTED"):
+            if code in ("LAYA_WORKER_UNAVAILABLE", "LAYA_WORKER_TIMEOUT"):
+                # On-demand wake if worker exited on idle or was not yet started
+                if wake_laya_worker(self._socket_path):
+                    try:
+                        res = client.predict(state, questions, data_classification=data_classification)
+                    except AutoError as err2:
+                        if str(err2) in ("LAYA_WORKER_UNAVAILABLE", "LAYA_WORKER_TIMEOUT", "LAYA_UDS_UNSUPPORTED"):
+                            raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
+                        raise
+                else:
+                    raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
+            elif code == "LAYA_UDS_UNSUPPORTED":
                 raise AutoError("ABSTAIN_LOCAL_CAPACITY") from None
-            raise
+            else:
+                raise
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if not res.get("ok"):
             raise AutoError(str(res.get("reason") or "ABSTAIN_LOCAL_CAPACITY"))

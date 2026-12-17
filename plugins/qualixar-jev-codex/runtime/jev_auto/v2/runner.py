@@ -23,7 +23,7 @@ from .approvals import ApprovalStore, compute_request_digest, resolve_approvals_
 from .calibration import recalibrate_noul_answers
 from .compose import compose_decision
 from .gd2 import GD2_MODEL, GD2Client
-from .ledger import SpendLedger, estimate_modality_tokens
+from .ledger import SpendLedger, estimate_modality_breakdown, estimate_modality_tokens
 from .media import run_provenance_gate
 from .pack_glue import apply_trust_partitioning, post_process_verdict, recipe_requires_media
 from .providers_v2 import LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
@@ -93,6 +93,66 @@ def _compose_fenced_state(trusted_state: Any, untrusted_content: Any) -> dict[st
     }
 
 
+def check_recipe_media_modalities(
+    recipe: Mapping[str, Any],
+    media_parts: Sequence[Mapping[str, Any]] | None,
+    media_metadata: Mapping[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """Verify attached/remote media parts satisfy recipe-specific modality requirements."""
+    if not recipe_requires_media(recipe):
+        return True, None
+    parts = list(media_parts or ())
+    meta = dict(media_metadata or {})
+    rid = str(recipe.get("id", ""))
+    required_mods: set[str] = set()
+    mreq = recipe.get("media_requirements")
+    if isinstance(mreq, Mapping):
+        mods = mreq.get("modalities")
+        if isinstance(mods, Sequence) and not isinstance(mods, (str, bytes)):
+            for m in mods:
+                if isinstance(m, str) and m.strip():
+                    required_mods.add(m.strip().lower())
+    if rid in ("media.reel-qa", "media.longform-qa"):
+        required_mods.add("video")
+    elif rid == "media.thumbnail-ab-selector":
+        required_mods.add("image")
+
+    if not required_mods:
+        return True, None
+
+    present_mods: set[str] = set()
+    for p in parts:
+        if not isinstance(p, Mapping):
+            continue
+        ptype = str(p.get("type", "")).lower()
+        mime = str(p.get("mime_type", "")).lower()
+        if ptype == "video" or mime.startswith("video/"):
+            present_mods.add("video")
+        if ptype == "image" or mime.startswith("image/"):
+            present_mods.add("image")
+        if ptype == "audio" or mime.startswith("audio/"):
+            present_mods.add("audio")
+        if ptype in ("document", "pdf") or mime == "application/pdf":
+            present_mods.add("document")
+            present_mods.add("pdf")
+    if meta.get("videos"):
+        present_mods.add("video")
+    if meta.get("images"):
+        present_mods.add("image")
+    if meta.get("audio_seconds"):
+        present_mods.add("audio")
+    if meta.get("pdfs"):
+        present_mods.add("document")
+        present_mods.add("pdf")
+
+    for req in sorted(required_mods):
+        if req == "pdf" and ("pdf" in present_mods or "document" in present_mods):
+            continue
+        if req not in present_mods:
+            return False, f"MEDIA_MODALITY_MISMATCH:{req}"
+    return True, None
+
+
 def run_v2_recipe(
     recipe: Mapping[str, Any],
     state: Any,
@@ -146,6 +206,26 @@ def run_v2_recipe(
             "receipt_sha256": None,
             "execution_authorized": False,
         }
+    if has_media:
+        mod_ok, mod_err = check_recipe_media_modalities(recipe, media_parts, meta_preview)
+        if not mod_ok:
+            return {
+                "schema_version": "adl.recipe.v2",
+                "recipe_id": str(recipe.get("id", "")),
+                "version": str(recipe.get("version", "")),
+                "status": "ABSTAIN_MEDIA_REQUIRED",
+                "action": "abstain",
+                "raw_action": "abstain",
+                "matched_rule_id": None,
+                "calibration_status": str(recipe.get("status", "SPECIFICATION_NOT_MODEL_EVALUATED")),
+                "capped_by_calibration": False,
+                "reasons": [mod_err or "MEDIA_MODALITY_MISMATCH"],
+                "provider": provider,
+                "model_requested": provider,
+                "model_served": None,
+                "receipt_sha256": None,
+                "execution_authorized": False,
+            }
 
     # 1. Policy resolution
     if policy_override is not None:
@@ -188,7 +268,7 @@ def run_v2_recipe(
         raise AutoError("MEDIA_METADATA_REQUIRED")
     state_bytes = len(canonical(compiled["compiled_state"]))
     q_token_bytes = _conservative_question_token_bytes(compiled["compiled_questions"])
-    est_tokens = estimate_modality_tokens(
+    est_breakdown = estimate_modality_breakdown(
         text_bytes=state_bytes + q_token_bytes,
         images=meta.get("images", ()),
         videos=meta.get("videos", ()),
@@ -196,6 +276,7 @@ def run_v2_recipe(
         pdfs=meta.get("pdfs", ()),
         num_questions=1,
     )
+    est_tokens = est_breakdown["total"]
 
     # 2. Invariant I3: Egress check strictly precedes provider selection / file upload / network call
     egress = check_media_egress(
@@ -314,7 +395,12 @@ def run_v2_recipe(
             "shape": compiled["shape_sha256"],
             "check_code": compiled["check_code"],
         })[:24]
-        res = spend_ledger.reserve(request_id=req_id, estimated_tokens=est_tokens, category=category)
+        res = spend_ledger.reserve(
+            request_id=req_id,
+            estimated_tokens=est_tokens,
+            category=category,
+            reserved_by_modality=est_breakdown,
+        )
         reservation_id = res["reservation_id"]
 
     # 4b. Materialize deferred large media uploads ONLY AFTER policy, egress, envelope & reservation pass
@@ -415,6 +501,8 @@ def run_v2_recipe(
         facts=facts,
         raw_input=state,
         pre_gates=gates_run,
+        calibration_ledger=calibration_ledger,
+        cell_id=cell_id,
     )
     verdict["recalibrated"] = recalibrated
     verdict["confidence_drift_codes"] = _collect_confidence_drift_codes(raw_res["answers"])
@@ -448,7 +536,7 @@ def run_v2_recipe(
             )
             cf_state_bytes = len(canonical(cf_compiled["compiled_state"]))
             cf_q_bytes = _conservative_question_token_bytes(cf_compiled["compiled_questions"])
-            cf_est = estimate_modality_tokens(
+            cf_breakdown = estimate_modality_breakdown(
                 text_bytes=cf_state_bytes + cf_q_bytes,
                 images=meta.get("images", ()),
                 videos=meta.get("videos", ()),
@@ -456,6 +544,7 @@ def run_v2_recipe(
                 pdfs=meta.get("pdfs", ()),
                 num_questions=1,
             )
+            cf_est = cf_breakdown["total"]
             cf_res_id: str | None = None
             if spend_ledger is not None and provider == GD2_MODEL:
                 cf_req_id = digest({
@@ -468,6 +557,7 @@ def run_v2_recipe(
                     request_id=cf_req_id,
                     estimated_tokens=cf_est,
                     category=category,
+                    reserved_by_modality=cf_breakdown,
                 )["reservation_id"]
             try:
                 cf_res = client.evaluate(
@@ -513,6 +603,8 @@ def run_v2_recipe(
                 facts=facts,
                 raw_input=clean_state,
                 pre_gates=gates_run,
+                calibration_ledger=calibration_ledger,
+                cell_id=cell_id,
             )
             return {
                 "action": str(cf_verdict["action"]),
@@ -608,6 +700,15 @@ def run_v2_multi_item(
     category: str = "analytics",
 ) -> dict[str, Any]:
     """Evaluate a multi-item offline pack (up to 100 user questions + 2 sentinels) in ONE GD2 HTTP call."""
+    if recipe_requires_media(recipe):
+        return {
+            "schema_version": "adl.recipe.v2",
+            "recipe_id": str(recipe.get("id", "")),
+            "status": "ABSTAIN_MEDIA_REQUIRED",
+            "items": [],
+            "reasons": ["MULTI_ITEM_MEDIA_UNSUPPORTED"],
+            "execution_authorized": False,
+        }
     if policy_override is not None:
         policy = dict(policy_override)
     else:
@@ -680,19 +781,29 @@ def run_v2_multi_item(
     from .compose import verify_sentinels
 
     sent = verify_sentinels(answers)
+    item_key_map = compiled["item_key_map"]
     per_item: list[dict[str, Any]] = []
-    for idx in range(len(items)):
-        prefix = f"i{idx:03d}_"
-        item_answers = {
-            qid[len(prefix):]: ans
-            for qid, ans in answers.items()
-            if qid.startswith(prefix)
-        }
+    missing_any = False
+    for idx, qmap in enumerate(item_key_map):
+        item_answers: dict[str, Any] = {}
+        for orig_qid, compiled_qid in qmap.items():
+            if compiled_qid not in answers or not isinstance(answers[compiled_qid], Mapping):
+                missing_any = True
+            else:
+                item_answers[orig_qid] = answers[compiled_qid]
         per_item.append({"index": idx, "answers": item_answers})
 
-    status = "DECIDED" if sent["passed"] else "ABSTAIN_SENTINEL_FAILED"
+    if not sent["passed"]:
+        status = "ABSTAIN_SENTINEL_FAILED"
+        reasons = [sent["reason"]]
+    elif missing_any:
+        status = "ABSTAIN_MULTI_ITEM_INCOMPLETE"
+        reasons = ["MULTI_ITEM_INCOMPLETE"]
+    else:
+        status = "DECIDED"
+        reasons = []
     verdict = {
-        "action": "batch_scored" if sent["passed"] else "abstain",
+        "action": "batch_scored" if status == "DECIDED" else "abstain",
         "raw_action": "batch_scored",
         "status": status,
         "matched_rule_id": "multi_item_pack",
@@ -700,7 +811,7 @@ def run_v2_multi_item(
         "capped_by_calibration": False,
         "sentinel_failed": not sent["passed"],
         "confidence_drift_codes": _collect_confidence_drift_codes(answers),
-        "reasons": [] if sent["passed"] else [sent["reason"]],
+        "reasons": reasons,
     }
     receipt_sha: str | None = None
     if calibration_ledger is not None:
@@ -727,7 +838,7 @@ def run_v2_multi_item(
         "user_question_count": compiled["user_question_count"],
         "total_question_count": compiled["envelope"]["num_questions"],
         "sentinels": sent,
-        "items": per_item if sent["passed"] else [],
+        "items": per_item if status == "DECIDED" else [],
         "usage": raw_res.get("usage", {}),
         "elapsed_ms": raw_res.get("elapsed_ms"),
         "receipt_sha256": receipt_sha,

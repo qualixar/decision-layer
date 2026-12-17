@@ -279,6 +279,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Evaluate one built-in or overlay v2 decision recipe.")
     run_p.add_argument("--recipe", required=True, type=str)
     run_p.add_argument("--input", required=True, type=str)
+    run_p.add_argument("--items", type=str, default=None, help="JSON array of items for offline multi-item batch evaluation.")
     run_p.add_argument("--facts", type=str, default=None)
     run_p.add_argument("--file", dest="files", action="append", default=[])
     run_p.add_argument("--classification", choices=DATA_CLASSIFICATIONS, default=None)
@@ -309,6 +310,14 @@ def _build_parser() -> argparse.ArgumentParser:
     can_inst = can_sub.add_parser("install-agent", help="Install the weekly macOS LaunchAgent plist for canary runs.")
     can_inst.add_argument("--qdecide-path", type=Path, default=None)
     can_inst.add_argument("--launch-agents-dir", type=Path, default=None)
+    can_inst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
+    can_media = can_sub.add_parser("run-media", help="Run the multimodal media QA smoke check and log result.")
+    can_media.add_argument("--mode", choices=("stub", "live"), default="live")
+    can_media.add_argument("--base", type=Path, default=None)
+    can_minst = can_sub.add_parser("install-media-agent", help="Install the weekly macOS LaunchAgent plist for media smoke.")
+    can_minst.add_argument("--qdecide-path", type=Path, default=None)
+    can_minst.add_argument("--launch-agents-dir", type=Path, default=None)
+    can_minst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
 
     laya_p = sub.add_parser("laya", help="Manage the shared warm local Laya-MLX UDS worker.")
     laya_sub = laya_p.add_subparsers(dest="laya_cmd", required=True)
@@ -321,13 +330,17 @@ def _build_parser() -> argparse.ArgumentParser:
     laya_inst = laya_sub.add_parser("install-agent", help="Install the macOS LaunchAgent plist for the shared Laya worker.")
     laya_inst.add_argument("--qdecide-path", type=Path, default=None)
     laya_inst.add_argument("--launch-agents-dir", type=Path, default=None)
+    laya_inst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
 
-    tr_p = sub.add_parser("test-run", help="Execute a deterministic test command as broker and record signed test evidence.")
+    tr_p = sub.add_parser("test-run", help="Execute a deterministic test command as broker and record receipt-bound evidence.")
+    tr_p.add_argument("--receipt", required=True, type=str, help="Receipt SHA-256 to bind this test run to.")
+    tr_p.add_argument("--expected-exit", type=int, default=0)
     tr_p.add_argument("--base", type=Path, default=None)
     tr_p.add_argument("command", nargs=argparse.REMAINDER)
 
     ui_p = sub.add_parser("ui", help="Open the local loopback Decision Console in your browser.")
     ui_p.add_argument("--route", type=str, default="/v2/policy")
+    ui_p.add_argument("--approve", type=str, default=None, help="Open a single-approval scoped browser session for this approval_id.")
     ui_p.add_argument("--workspace", type=Path, default=Path.cwd())
     ui_p.add_argument("--base", type=Path, default=None)
     ui_p.add_argument("--print-url-only", action="store_true", help="Start check and exit immediately (for tests).")
@@ -458,6 +471,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "recipe": ns.recipe,
                 "input": _parse_json_or_text(ns.input),
             }
+            if ns.items is not None:
+                parsed_items = _parse_json_or_text(ns.items)
+                if not isinstance(parsed_items, list):
+                    raise AutoError("V2_MULTI_ITEM_INVALID")
+                args["items"] = parsed_items
             if ns.facts:
                 parsed_facts = _parse_json_or_text(ns.facts)
                 if not isinstance(parsed_facts, dict):
@@ -529,14 +547,63 @@ def main(argv: Sequence[str] | None = None) -> int:
                     plist,
                     "ai.qualixar.decision-layer.canary",
                     launch_agents_dir=ns.launch_agents_dir,
+                    bootstrap=bool(ns.load),
                 )
-                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe)}, indent=2, sort_keys=True))
+                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe), "bootstrapped": bool(ns.load)}, indent=2, sort_keys=True))
                 return 0
+            if ns.canary_cmd == "install-media-agent":
+                from .canary import install_launch_agent, render_weekly_media_smoke_launchd_plist
+                import shutil as _shutil
+
+                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                plist = render_weekly_media_smoke_launchd_plist(exe)
+                dst = install_launch_agent(
+                    plist,
+                    "ai.qualixar.decision-layer.media-smoke",
+                    launch_agents_dir=ns.launch_agents_dir,
+                    bootstrap=bool(ns.load),
+                )
+                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe), "bootstrapped": bool(ns.load)}, indent=2, sort_keys=True))
+                return 0
+            if ns.canary_cmd == "run-media":
+                import subprocess as _subprocess
+
+                root = Path(ns.base) if ns.base is not None else home_root()
+                harness = Path(__file__).resolve().parents[5] / "tools" / "media_e2e_harness.py"
+                if not harness.is_file():
+                    raise AutoError("MEDIA_HARNESS_NOT_FOUND")
+                proc = _subprocess.run(
+                    [sys.executable, str(harness), "--mode", ns.mode],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                report_obj = json.loads(proc.stdout) if (proc.stdout or "").strip() else {"ok": False}
+                cal = CalibrationLedger(resolve_cal_db_path(root))
+                drifted = not bool(report_obj.get("ok"))
+                cal.record_canary_run(
+                    "media-smoke-weekly",
+                    {
+                        "severity": "OK" if not drifted else "MEDIA_SMOKE_FAILED",
+                        "drifted": drifted,
+                        "linf": 0.0,
+                        "mean_abs_diff": 0.0,
+                        "t_stat": 0.0,
+                        "media_smoke": report_obj,
+                    },
+                )
+                print(json.dumps(report_obj, indent=2, sort_keys=True))
+                return 0 if not drifted else 1
             root = Path(ns.base) if ns.base is not None else home_root()
             cal = CalibrationLedger(resolve_cal_db_path(root))
+            pol = load_user_policy(root)
+            spend = SpendLedger.from_policy(root, pol)
             rep = run_canary(
                 suite_path=ns.suite,
                 calibration_ledger=cal,
+                spend_ledger=spend,
+                policy_override=pol,
+                base=root,
                 cell_id=ns.cell,
                 stub_delta=float(ns.stub_delta) if ns.stub else None,
                 dry_run=bool(ns.stub),
@@ -555,8 +622,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     plist,
                     "ai.qualixar.decision-layer.laya",
                     launch_agents_dir=ns.launch_agents_dir,
+                    bootstrap=bool(ns.load),
                 )
-                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe)}, indent=2, sort_keys=True))
+                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe), "bootstrapped": bool(ns.load)}, indent=2, sort_keys=True))
                 return 0
             sock = Path(ns.socket) if ns.socket is not None else default_socket_path(ns.base)
             if ns.laya_cmd == "status":
@@ -583,37 +651,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
 
         if ns.cmd == "test-run":
-            import subprocess as _subprocess
-
             cmd_args = list(ns.command)
             if cmd_args and cmd_args[0] == "--":
                 cmd_args = cmd_args[1:]
             if not cmd_args:
                 raise AutoError("TEST_COMMAND_REQUIRED")
-            proc = _subprocess.run(cmd_args, capture_output=True, text=True, check=False)
             root = Path(ns.base) if ns.base is not None else home_root()
             cal = CalibrationLedger(resolve_cal_db_path(root))
-            from ..common import digest as _digest
-
-            cmd_str = " ".join(cmd_args)
-            cmd_digest = _digest(cmd_str)
-            out_hash = _digest((proc.stdout or "") + (proc.stderr or ""))
-            ev_hash = cal.record_broker_test_evidence(
-                command_digest=cmd_digest,
-                exit_code=int(proc.returncode),
-                output_hash=out_hash,
+            res = cal.run_broker_test_command(
+                cmd_args,
+                receipt_sha256=str(ns.receipt),
+                expected_exit_code=int(ns.expected_exit),
             )
-            evidence = {
-                "evidence_hash": ev_hash,
-                "command_digest": cmd_digest,
-                "exit_code": int(proc.returncode),
-                "output_hash": out_hash,
-            }
-            print(json.dumps({"ok": proc.returncode == 0, "exit_code": proc.returncode, "attestation": evidence}, indent=2, sort_keys=True))
-            return int(proc.returncode)
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return int(res["exit_code"])
 
         if ns.cmd == "ui":
             from src.adl.api.setup_server import SetupServer, _announce, _open_browser, build_controller
+            from .approvals import ApprovalStore, resolve_approvals_db_path
+
+            root = Path(ns.base) if ns.base is not None else home_root()
+            if ns.approve:
+                store = ApprovalStore(resolve_approvals_db_path(root))
+                url = store.approval_launch_url(str(ns.approve))
+                if ns.print_url_only:
+                    print(json.dumps({"ok": True, "approval_id": str(ns.approve), "scoped": True}, indent=2))
+                    return 0
+                if not _announce(url, _open_browser(url)):
+                    return 4
+                return 0
             controller = build_controller(ns.workspace)
             with SetupServer(("127.0.0.1", 0), controller, state_base=ns.base) as server:
                 url = server.console_launch_url(ns.route)
