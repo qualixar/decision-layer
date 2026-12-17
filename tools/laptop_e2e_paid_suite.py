@@ -177,6 +177,7 @@ def run_paid_suite(*, state_dir: Path, canary_k: int = 3) -> dict[str, Any]:
     client = GD2Client(api_key=key)
     catalog = load_v2_catalog_and_overlays(catalog_path=default_catalog_v2_path(), overlay_dir=None)
     spend = SpendLedger.from_policy(state_dir, pol)
+    cal = CalibrationLedger(resolve_cal_db_path(state_dir))
 
     gates: dict[str, Any] = {}
 
@@ -230,7 +231,8 @@ def run_paid_suite(*, state_dir: Path, canary_k: int = 3) -> dict[str, Any]:
         "this_reservation_ratio": smoke_res.get("this_reservation_ratio"),
     }
 
-    # 3. slm.answer-sufficiency live (F-026: MUST return raw_action == "sufficient")
+    # 3. slm.answer-sufficiency live (F-026: MUST return raw_action == "sufficient";
+    #    on a fresh uncertified cell, fail-closed I1 caps action -> "verify" with status "CAPPED_UNCERTIFIED")
     slm_recipe = catalog["slm.answer-sufficiency"]
     slm_res = run_v2_recipe(
         slm_recipe,
@@ -245,10 +247,11 @@ def run_paid_suite(*, state_dir: Path, canary_k: int = 3) -> dict[str, Any]:
         base=state_dir,
         policy_override=pol,
         spend_ledger=spend,
+        calibration_ledger=cal,
         gd2_client=client,
     )
     slm_ok = (
-        slm_res.get("status") in ("DECIDED", "OK")
+        slm_res.get("status") in ("DECIDED", "OK", "CAPPED_UNCERTIFIED")
         and (slm_res.get("raw_action") == "sufficient" or slm_res.get("action") == "sufficient")
     )
     gates["slm_answer_sufficiency"] = {
@@ -283,13 +286,14 @@ def run_paid_suite(*, state_dir: Path, canary_k: int = 3) -> dict[str, Any]:
         "total_spend_nano_usd": spend.summary().get("spent_nano_usd"),
     }
 
-    # 6. Receipt chain integrity
-    cal = CalibrationLedger(resolve_cal_db_path(state_dir))
+    # 6. Receipt chain integrity (must hold >= 1 live receipt and verify hash chain cleanly)
     chain = cal.verify_chain()
     gates["receipt_chain"] = {
-        "ok": bool(chain.get("ok")),
+        "ok": bool(chain.get("valid")) and int(chain.get("count", 0)) >= 1,
+        "valid": bool(chain.get("valid")),
         "count": chain.get("count"),
-        "error": chain.get("error"),
+        "head_hash": chain.get("head_hash"),
+        "reason": chain.get("reason"),
     }
 
     # 7. Live local Laya UDS predict ($0, Apple Silicon)
