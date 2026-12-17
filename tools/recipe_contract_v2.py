@@ -31,6 +31,38 @@ from jev_auto.v2.schema import (  # noqa: E402
 _PRIVATE_HOME_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)")
 _DATA_FENCE_RE = re.compile(r"as data\b", re.I)
 
+CANARY_QUESTION = "q_canary_neg"
+CATALOG_ROLES = ("gate", "suggestion")
+# SuperLocalMemory's answer-check calibration is keyed to this recipe's exact shape;
+# adding a canary question would reset it. Every other rule-based recipe carries a veto.
+VETO_EXEMPT_IDS = frozenset({"slm.answer-sufficiency"})
+
+
+def _veto_problems(rid: str, recipe: Mapping[str, Any]) -> list[str]:
+    """A rule-based recipe needs a canary question and a restrain rule on it that abstains."""
+    if rid in VETO_EXEMPT_IDS:
+        return []
+    question = recipe["questions"].get(CANARY_QUESTION)
+    if not isinstance(question, Mapping) or question.get("type") != "noul":
+        return [f"{rid}: needs a noul canary question {CANARY_QUESTION!r} (the veto)"]
+    vetoes = [
+        rule for rule in recipe["rules"]
+        if rule.get("kind") == "restrain" and rule.get("action") == "abstain"
+        and CANARY_QUESTION in canonical(rule.get("when")).decode("utf-8")
+    ]
+    if not vetoes:
+        return [f"{rid}: needs a restrain rule on {CANARY_QUESTION!r} with action 'abstain' (the canary veto)"]
+    return []
+
+
+def _role_problems(rid: str, recipe: Mapping[str, Any]) -> list[str]:
+    role = recipe.get("catalog_role", "gate")
+    if role not in CATALOG_ROLES:
+        return [f"{rid}: catalog_role must be one of {CATALOG_ROLES}"]
+    if role == "suggestion" and recipe.get("high_impact_actions"):
+        return [f"{rid}: a suggestion advises only and cannot have high_impact_actions"]
+    return []
+
 
 def v2_recipe_problems(recipe: Mapping[str, Any], *, public_repo: bool = True) -> list[str]:
     """Return every mechanical contract problem for one adl.recipe.v2 recipe."""
@@ -41,6 +73,10 @@ def v2_recipe_problems(recipe: Mapping[str, Any], *, public_repo: bool = True) -
         validated = validate_v2_recipe(recipe)
     except AutoError as err:
         return [f"{rid}: schema validation failed ({err})"]
+
+    problems.extend(_role_problems(rid, recipe))
+    if validated.get("mode") != "sweep":
+        problems.extend(_veto_problems(rid, validated))
 
     if validated.get("mode") == "sweep":
         if not _DATA_FENCE_RE.search(validated.get("question_template", "")):

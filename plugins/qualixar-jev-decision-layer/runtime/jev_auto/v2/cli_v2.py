@@ -493,6 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "pack": rec.get("pack", "custom"),
                     "source": "builtin" if rec["id"] in builtins else "overlay",
                     "status": rec.get("status"),
+                    "role": rec.get("catalog_role", "gate"),
                     "shape_sha256": compiled["shape_sha256"],
                     "envelope": compiled["envelope"],
                     "allowed_actions": rec["allowed_actions"],
@@ -510,6 +511,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "version": rec["version"],
                             "source": "builtin" if rid in builtins else "overlay",
                             "status": rec.get("status"),
+                            "role": rec.get("catalog_role", "gate"),
                         }
                         for rid, rec in sorted(combined.items())
                     ],

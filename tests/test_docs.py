@@ -252,12 +252,14 @@ class V2ClaimsBackedByCode(unittest.TestCase):
         legacy_tools = self._probe_launch_jev_tools("legacy")
         self.assertEqual(len(legacy_tools), 23)
 
-        # 2. 16 built-in v2 starter recipes (13 single-shot + 3 sweeps) match catalog
+        # 2. 53 built-in recipes (32 gates + 21 suggestions; 3 are sweeps) match catalog
         v2_catalog = json.loads((self.RUNTIME / "recipe_catalog_v2.json").read_text())
-        self.assertEqual(len(v2_catalog["recipes"]), 16)
-        self.assertIn("16 generic v2 starter recipes", readme)
-        self.assertIn("16 starter recipes", overlays)
-        self.assertIn("16 generic starter recipes", changelog)
+        self.assertEqual(len(v2_catalog["recipes"]), 53)
+        roles = [r.get("catalog_role", "gate") for r in v2_catalog["recipes"]]
+        self.assertEqual((roles.count("gate"), roles.count("suggestion")), (32, 21))
+        self.assertIn("53 built-in recipes", readme)
+        self.assertIn("53 built-in recipes", overlays)
+        self.assertIn("53 built-in recipes", changelog)
         # F-034 executable doc-truth probes: sweeps, classification downgrade, presence helper, OCR
         sweep_ids = [r["id"] for r in v2_catalog["recipes"] if r.get("mode") == "sweep"]
         self.assertEqual(len(sweep_ids), 3)

@@ -1,6 +1,6 @@
 """Decision Console: pick the engine by clicking, and keep a Jev key beside the Gemini key.
 
-Varun's rule LD-19: every human choice is made in the UI, never by editing JSON
+Every human choice is made in the UI, never by editing JSON
 or passing CLI flags. The engine choice is offered on first run, defaults to
 Gemini Decision 2, and the Laya escalation target is the user's choice.
 """
