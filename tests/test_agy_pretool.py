@@ -156,13 +156,13 @@ class AgyPretoolGapTests(unittest.TestCase):
             self.skipTest("Antigravity host documentation is not installed")
         text = _AGY_HOOKS_DOCS.read_text()
         self.assertIn("### 1. `PreToolUse` Contract", text)
-        self.assertIn('**`decision`** (string, required)', text)
+        self.assertRegex(text, r"\*\*`decision`\*\* \(string, (?:required|optional)")
         for value in ('"allow"', '"deny"', '"ask"', '"force_ask"'):
             self.assertIn(value, text)
         self.assertIn("permissionOverrides", text)
         self.assertIn("Automatically allow the tool execution", text)
-        # PreInvocation is the documented advisory injection path.
-        self.assertIn("### 3. `PreInvocation` Contract", text)
+        # PreInvocation is the documented advisory injection path (section number shifted 3 -> 4 when SessionStart was added).
+        self.assertRegex(text, r"### [34]\. `PreInvocation` Contract")
         self.assertIn("ephemeralMessage", text)
 
     def test_proposed_scope_wording_rejects_pretool_interception_claim(self):

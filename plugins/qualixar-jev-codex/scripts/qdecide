@@ -1,0 +1,15 @@
+#!/bin/sh
+# Primary CLI launcher (`qdecide`) for Qualixar Decision Layer v2.0.
+# Mirrors `scripts/jev` interpreter discovery (`find-python.sh`) and invokes
+# `jev_auto.v2.cli_v2`. The `jev` script remains available as a v2.x alias.
+set -eu
+case "$0" in
+  */*) JEV_SCRIPT_DIR=${0%/*} ;;
+  *) printf '%s\n' 'PLUGIN_LAUNCH_PATH_REQUIRED' >&2; exit 2 ;;
+esac
+JEV_PLUGIN_ROOT=$(CDPATH= cd -- "$JEV_SCRIPT_DIR/.." && pwd -P) || exit 3
+export PYTHONDONTWRITEBYTECODE=1
+[ -f "$JEV_PLUGIN_ROOT/scripts/find-python.sh" ] || { printf '%s\n' 'PLUGIN_FILE_MISSING' >&2; exit 3; }
+. "$JEV_PLUGIN_ROOT/scripts/find-python.sh"
+jev_find_python || exit 3
+exec "$JEV_PYTHON" -I -S -B -c 'import sys; root=sys.argv[1]; sys.path.insert(0,root); from jev_auto.v2.cli_v2 import main; raise SystemExit(main(sys.argv[2:]))' "$JEV_PLUGIN_ROOT/runtime" "$@"

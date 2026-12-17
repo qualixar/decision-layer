@@ -323,6 +323,7 @@ FROZEN_VERSION_CONTRACTS: dict[str, str] = {
     "jev_auto/ipc.py": "broker health handshake; compared for equality against jev_auto/engine.py",
     "jev_auto/protocol.py": "receipt record version, written to receipts already on disk",
     "jev_auto/settings.py": "persisted settings document version",
+    "jev_auto/v2/router.py": "Frozen 16Q router schema version bound into FROZEN_16Q_SHAPE_SHA256",
     "jevkit/constants.py": "ADAPTER_VERSION: a contract with enrolled workspace state",
     "jevkit/policy_mode.py": "persisted policy document version",
 }
@@ -332,6 +333,7 @@ FROZEN_VERSION_CONTRACTS: dict[str, str] = {
 PRODUCT_VERSION_SITES: tuple[tuple[str, str], ...] = (
     ("jev_auto/__init__.py", "__version__ of the runtime package"),
     ("jev_auto/mcp.py", "serverInfo.version in the MCP initialize response"),
+    ("jev_auto/v2/mcp_v2.py", "serverInfo.version in the v2 MCP initialize response"),
     ("jevkit/__init__.py", "__version__ of the decision kit"),
     ("jevkit/mcp_server.py", "serverInfo.version and the health() report"),
 )

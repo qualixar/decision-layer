@@ -2,6 +2,38 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-17
+
+Jev Decision Layer is now **Qualixar Decision Layer**. It works with Gemini Decision 2, Local Laya, and TypeSafe Jev. Existing approvals, Keychain items and local state are read in place, so nothing needs to be re-approved.
+
+### Added
+
+- **A second runtime for `adl.recipe.v2`**, written in the Python standard library only. Recipes compose with Kleene three-valued logic, so more doubt can only make a result more cautious. Packets have a frozen shape (`shape_sha256`, padded slots, reversed-order twin questions, a `zz_sink` option and two dynamic `CHECK CODE` sentinels).
+- **Real-time routing.** A local SkillSight shortlist, a frozen 16-question router (`decide_route`) that returns `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN`, and deterministic TRACEPROBE loop-watch predicates that need no model call.
+- **A shared warm Laya worker** on a private Unix domain socket (`0700` folder, `0600` socket, `getpeereid` user check), with load-time model hashing, a per-call file-identity check, a 128 MB MLX cache cap and eviction after ten idle minutes. A `restricted` request that does not fit returns `ABSTAIN_LOCAL_CAPACITY`.
+- **A lean MCP surface.** `qdecide mcp` serves three tools: `decide_route`, `decide_run` and `decide_record`.
+- **A `qdecide` command** with `doctor`, `catalog`, `overlays`, `status`, `policy`, `selftest`, `route`, `run` and `record`. `jev` remains as an alias.
+- **11 generic starter recipes** in `recipes_v2/`: four for engineering (`uncertainty-and-loop-breaker`, `claim-evidence-check`, `diff-blast-and-test-selector`, `ship-readiness-gate`), three for media (`reel-qa`, `longform-qa`, `thumbnail-ab-selector`) and four for analytics (`retention-cliff-diagnoser`, `packaging-and-topic-scorer`, `comment-demand-miner`, `next-action-router`). All ship as `SPECIFICATION_NOT_MODEL_EVALUATED`.
+- **Media checks** that run before any model call: a dual-rate native video split (8 fps for the first three seconds, 1 fps for the rest), a screen for directive text under 6 px in OCR boxes, and polarity-twin audio judging.
+- **A user-level policy** (`scope: "user"`) that ships off, `restricted` and ask-first, with your own cloud providers, spend cap, allowed and denied paths, and a default secret-file deny floor.
+- **User overlay packs.** Validated `adl.recipe.v2` JSON files in `~/.config/qualixar-decision-layer/packs/` add your own recipes without shadowing a built-in one. See [User overlay packs](docs/USER_OVERLAYS.md).
+- **A spend ledger** (SQLite write-ahead log, integer nano-dollars, modality-aware reservation before each paid call) and **hash-chained receipts** that carry `"execution_authorized": false`.
+- **A counterfactual provenance gate** that repeats a high-impact decision without untrusted content and abstains if the action changes.
+- **Calibration without self-labeling.** An outcome can come only from a person or a deterministic test, and a recipe is certified only when an exact Clopper-Pearson lower bound on labeled outcomes clears the bar.
+
+### Changed
+
+- The repository moved from `qualixar/jev-decision-layer` to `qualixar/decision-layer`. GitHub redirects the old address permanently.
+- The default MCP profile now offers the three v2 tools. The 20 `jev_*` tools from 1.x stay available through 2.x as an opt-in `legacy` profile (`qdecide mcp --profile legacy` or `DECISION_LAYER_MCP_PROFILE=legacy`).
+- Composition now runs inside the broker on complete answers. Version 1 compacted a long response before checking it, which could empty the answer.
+- [Security and data handling](docs/SECURITY.md) has a new section on the v2 invariants, and the README describes the v2 runtime.
+
+### Unchanged
+
+- All 55 v1 recipes and 165 synthetic offline fixtures, and the v1 secret screen, consent flow, grants and receipts.
+- The macOS Keychain service names and the state folder under `~/.local/state/qualixar-jev-decision-layer/`.
+- Supported and verified on macOS; Linux experimental; Windows hosted runtime disabled.
+
 ## [1.0.15] — 2026-10-02
 
 ### Fixed
@@ -47,7 +79,7 @@ All notable changes to this project are recorded here. This project follows [Sem
 
 ### Unchanged
 
-- **Computers without such a policy see no difference.** `jev doctor`, `jev_auto_status` and the wizard produce the same output as 1.0.11, and a notice never changes the doctor's overall result or exit code. Hooks, consent, grants and routing are unchanged for every host. 20 MCP tools, 38 recipes, 114 synthetic offline fixtures. Supported and verified on macOS; Linux experimental; Windows hosted runtime disabled. `native_status` remains `NOT_RUN` for every host.
+- **Computers without such a policy see no difference.** `jev doctor`, `jev_auto_status` and the wizard produce the same output as 1.0.11, and a notice never changes the doctor's overall result or exit code. Hooks, consent, grants and routing are unchanged for every host. 20 MCP tools, 38 recipes, 114 synthetic offline fixtures. Supported and verified on macOS; Linux experimental; Windows hosted runtime disabled.
 
 ## [1.0.11] — 2026-09-30
 
@@ -77,7 +109,7 @@ All notable changes to this project are recorded here. This project follows [Sem
 
 ### Unchanged
 
-- **20 MCP tools, 38 recipes, and 114 synthetic offline fixtures.** Codex, Antigravity and VS Code hook files and adapters are unchanged; the Hermes change is limited to how its hook finds the working directory. Supported and verified on macOS; Linux experimental; Windows hosted runtime disabled. `native_status` remains `NOT_RUN` for every host.
+- **20 MCP tools, 38 recipes, and 114 synthetic offline fixtures.** Codex, Antigravity and VS Code hook files and adapters are unchanged; the Hermes change is limited to how its hook finds the working directory. Supported and verified on macOS; Linux experimental; Windows hosted runtime disabled.
 
 ## [1.0.10] — 2026-09-29
 

@@ -6,6 +6,7 @@ __all__ = [
     "agy_hook_v2",
     "analytics",
     "claim_gate",
+    "cli_v2",
     "compose",
     "gd2",
     "laya_worker",

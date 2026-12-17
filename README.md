@@ -1,11 +1,11 @@
-<p align="center"><img src="docs/assets/jev-mark.svg" alt="Qualixar Jev Decision Layer mark" width="56" height="56"></p>
+<p align="center"><img src="docs/assets/jev-mark.svg" alt="Qualixar Decision Layer mark" width="56" height="56"></p>
 
-<h1 align="center">Qualixar Jev Decision Layer for AI Agents</h1>
+<h1 align="center">Qualixar Decision Layer for AI Agents</h1>
 
 <p align="center"><strong>Typed routing for AI agents. Local policy gates. Auditable receipts.</strong><br>
-Give your assistant a bounded task, tool, skill, or review choice. TypeSafe Jev returns a typed answer with confidence; the local layer checks it and records a receipt. Your host keeps execution authority.</p>
+Give your assistant a bounded task, tool, skill, or review choice. A small decision model returns a typed answer with confidence; the local layer checks it and records a receipt. Your host keeps execution authority. Works with Gemini Decision 2, Local Laya, and TypeSafe Jev.</p>
 
-<p align="center"><a href="https://qualixar.com/products/jev-decision-layer">Product page</a> · <a href="docs/DEMO.md">Run the offline demo</a> · <a href="#quick-start-without-a-key">Quick start</a> · <a href="docs/WORKING_WITH_JEV.md">Docs</a> · <a href="docs/HOSTS.md">Host evidence</a> · <a href="docs/SECURITY.md">Security</a></p>
+<p align="center"><a href="https://qualixar.com/products/jev-decision-layer">Product page</a> · <a href="docs/DEMO.md">Run the offline demo</a> · <a href="#quick-start-without-a-key">Quick start</a> · <a href="docs/WORKING_WITH_JEV.md">Docs</a> · <a href="docs/USER_OVERLAYS.md">Your own recipes</a> · <a href="docs/HOSTS.md">Host evidence</a> · <a href="docs/SECURITY.md">Security</a></p>
 
 <p align="center"><img src="docs/assets/jev-acquisition.svg" alt="Bounded choice flows to a typed answer, then local policy gates and a receipt. The host agent retains execution authority." width="1000"></p>
 
@@ -14,38 +14,112 @@ Give your assistant a bounded task, tool, skill, or review choice. TypeSafe Jev 
 On macOS with Python 3.11 or newer and Git, replay the shipped synthetic cases through the real local checking logic:
 
 ```sh
-git clone https://github.com/qualixar/jev-decision-layer.git
-cd jev-decision-layer
+git clone https://github.com/qualixar/decision-layer.git
+cd decision-layer
 plugins/qualixar-jev-decision-layer/scripts/jev selftest
 ```
 
 This makes no provider call and needs no key or enrolled workspace. A passing self-test verifies gate contracts; it does not measure provider accuracy, latency, token savings, or host interception. [Run twenty recipe examples](docs/DEMO.md), then [install for your host](#install-and-upgrade) and approve a workspace in the private setup page.
 
+The repository was called `qualixar/jev-decision-layer` until 2.0.0. GitHub redirects the old address permanently, so existing clones, marketplace entries and links keep working.
+
 ## What it is
 
-Your AI assistant (Claude, Codex, Copilot and others) makes many small decisions on your behalf: which of three formats suits this post, whether a draft meets the brief, which team a request belongs to, whether a search result really answers the question. Qualixar Jev Decision Layer lets the assistant hand one of those **closed questions** to a small, fast decision model and get back a typed answer: one of the options you gave, a position on a scale you defined, or a yes/no likelihood. Every answer carries a confidence and a local receipt ID, and every answer is advice. Your assistant still decides, and still asks you before it acts.
+Your AI assistant (Claude, Codex, Copilot and others) makes many small decisions on your behalf: which of three formats suits this post, whether a draft meets the brief, which team a request belongs to, whether a search result really answers the question. Qualixar Decision Layer lets the assistant hand one of those **closed questions** to a small, fast decision model and get back a typed answer: one of the options you gave, a position on a scale you defined, or a yes/no likelihood. Every answer carries a confidence and a local receipt ID, and every answer is advice. Your assistant still decides, and still asks you before it acts.
 
-It is an open-source (MIT) plugin and local MCP server. The decision model is either hosted [TypeSafe Jev](https://docs.typesafe.ai/introduction/coding-agents) (directly or through OpenRouter) or [Laya](https://github.com/mizorewww/laya-mlx), which runs on your own Mac. Nothing is sent anywhere until you approve a folder in a private setup page on your computer.
+It is an open-source (MIT) plugin and local MCP server, and it is part of the AI Reliability Engineering work at Qualixar: a decision model is useful only when something outside the model checks it, bounds it and records what happened. The decision model is Gemini Decision 2, hosted [TypeSafe Jev](https://docs.typesafe.ai/introduction/coding-agents) (directly or through OpenRouter), or [Laya](https://github.com/mizorewww/laya-mlx), which runs on your own Mac. Qualixar Decision Layer works with Gemini Decision 2, Local Laya, and TypeSafe Jev. Nothing is sent anywhere until you approve a folder in a private setup page on your computer.
 
-[![Version 1.0.15](https://img.shields.io/badge/version-1.0.15-3B82F6?style=flat-square)](https://github.com/qualixar/jev-decision-layer/releases/tag/v1.0.15)
+[![Version 2.0.0](https://img.shields.io/badge/version-2.0.0-3B82F6?style=flat-square)](https://github.com/qualixar/decision-layer/releases/tag/v2.0.0)
 
-**Current release: 1.0.15** — 20 MCP tools, 55 recipes for bounded decisions, 165 synthetic offline fixtures, and five host adapters. This release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
+**Current release: 2.0.0** — a lean three-tool MCP surface, 11 new generic v2 starter recipes, all 55 v1 recipes and 165 synthetic offline fixtures, and five host adapters. The release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
 
 Built by **Varun Pratap Bhardwaj** under **Qualixar**. This is an independent open-source integration, not an official TypeSafe, OpenAI, Anthropic, Google, Microsoft, or Laya product.
 
-## What's new in 1.0.13
+## What's new in 2.0.0
 
-| Where | What changed |
+Version 2.0.0 renames the project from Jev Decision Layer to **Qualixar Decision Layer** and adds a second runtime next to the first. Nothing you set up for 1.x has to be redone.
+
+| Area | What changed |
 |---|---|
-| **Every host** | Choose **Jev**, **Laya** or **Jev + Laya** in setup, and set up local Laya with one command, [`jev laya-install`](#local-laya-optional-apple-silicon-mac). 55 recipes, 17 of them new for content creators, managers and developers. Faster hooks, decisions that run in parallel, and stronger consent and data screening |
-| **Claude Code** | Session and subagent guidance names the exact arguments, including how to keep private content on your Mac under Jev + Laya, and says when an organization policy stops the plugin |
-| **Claude desktop app** | Registration keeps your other servers and warns when the launcher sits in Documents, Desktop or Downloads. Every tool states its exact inputs |
-| **Codex** | Session and subagent context names the exact workspace path and data scope. Hooks start through a launcher that finds Python 3.11 or later, and a prompt hook answers in about a second |
-| **VS Code** | The `.vscode/mcp.json` entry uses `${userHome}`, so the file is safe to commit, and your key order and file permissions are kept |
-| **Antigravity** | The first-step hint names the exact arguments and data scope |
-| **Hermes** | Its tools state the same exact inputs as the MCP server |
+| **Name and address** | Qualixar Decision Layer, at `qualixar/decision-layer`. The old `qualixar/jev-decision-layer` address redirects permanently |
+| **Command line** | `qdecide` is the new command. `jev` stays as an alias, so scripts and muscle memory keep working |
+| **MCP tools** | Three tools by default: `decide_route`, `decide_run` and `decide_record`. The 20 `jev_*` tools remain behind an opt-in `legacy` profile |
+| **v2 runtime** | A pure Python standard-library runtime for the new `adl.recipe.v2` recipe format, with Kleene three-valued composition, frozen question shapes, a spend ledger and hash-chained receipts |
+| **Routing** | A local shortlist, then a frozen 16-question router that returns `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN` |
+| **Starter recipes** | 11 generic v2 recipes for engineering, media and analytics work, next to all 55 v1 recipes and 165 fixtures |
+| **Policy** | A user-level policy that ships off, local-only and ask-first, and that you configure yourself |
+| **Your own recipes** | Drop validated JSON recipes into a per-user folder. See [User overlay packs](docs/USER_OVERLAYS.md) |
+| **State** | Existing local state, Keychain items and workspace approvals are read in place. Nothing is migrated or re-approved |
 
-The [changelog](CHANGELOG.md) has the summary.
+The [changelog](CHANGELOG.md) has the full list. The host sections further down were written for the 1.x tool names; they still apply, and the [lean MCP surface](#lean-mcp-surface-and-the-legacy-profile) section says how to switch profiles.
+
+## Safe by default, configured by you
+
+Version 2 adds a user-level policy (`scope: "user"`) that applies to every folder you have not set up separately. It ships switched off and as strict as it can be:
+
+| Setting | Shipped default | What you can change |
+|---|---|---|
+| `enabled` | `false` | Turn the layer on for your user account |
+| `default_data_classification` | `restricted`, so decisions stay on your Mac | Mark ordinary material `internal-minimized` or `public` so it may use a cloud provider |
+| `media_egress` | `ask`, which stops a cloud call and asks you first | `deny` refuses every cloud call; `allow_paid_cloud` allows the providers you enabled below |
+| `cloud_providers_enabled` | none | Opt in to `gemini-decision-2`, `typesafe`, `openrouter` or `laya-mlx` |
+| `monthly_cap_usd` and `soft_cap_ratio` | $5.00 and 0.80 | Set your own spend cap and the point where optional work stops |
+| `deny_globs` | A default secret floor: `.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`, `.aws/*`, `.ssh/*` and similar | Add patterns, and set `deny_paths` and `allow_paths` for your own folders |
+| `overlay_packs_dir` | `~/.config/qualixar-decision-layer/packs` | Point at another folder |
+
+A folder with its own approval keeps it. A revoked or refused folder stays off for everything inside it and never falls back to your user-level policy. Cloud use is something you opt into one setting at a time. The data classification and egress checks run before any provider is chosen, so a `restricted` request is refused for every cloud provider (`ABSTAIN_RESTRICTED_CLOUD_BLOCKED`) and only Local Laya can decide it. [Security and data handling](docs/SECURITY.md) has the full list.
+
+## Real-time routing and the confusion guard
+
+An agent that picks the wrong tool, or loops on the same failing step, wastes more than it spends on any decision. Version 2 has three layers for that, and only the last one may call a model.
+
+1. **Stage 0, local shortlist.** SkillSight scores your tool and skill descriptions in the orthogonal complement of their shared wording, so the few words that tell two tools apart carry the ranking. It runs on your machine, costs nothing per call, and is built to answer in under 3 ms. An obvious match is answered here with no model call.
+2. **Stage 1, frozen router.** `decide_route` sends a fixed-shape packet of 16 questions (18 with two sentinels) to the decision model: a scope check, the candidates in forward and reversed order, up to 12 pointwise readiness checks and an injection canary. It returns one of `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN`. Abstaining is a normal answer.
+3. **Tier 0, loop watch.** Deterministic TRACEPROBE predicates read the structure of a session, not its prose: three identical failures in a row, the same file rewritten back and forth, repeated searches that open nothing new, a publish step without a fresh receipt, an edit across eight or more files, and 80 percent context use. The first break adds a short advisory cue, the second asks for a different strategy, and the third pauses and asks you. None of it calls a model.
+
+When you choose Local Laya, a single warm worker serves every client of your user account over a private Unix domain socket. The socket sits in a `0700` folder with `0600` permissions, and the worker checks the peer's user ID with `getpeereid`. It hashes the model files when they load and checks their file identity on every call. MLX cache use is capped at 128 MB and the model unloads after ten idle minutes. A `restricted` request that does not fit the local model returns `ABSTAIN_LOCAL_CAPACITY`. It is never sent to a cloud provider instead.
+
+## Lean MCP surface and the legacy profile
+
+The default MCP server (`qdecide mcp`) exposes exactly three tools, so it costs an agent very little of its tool budget:
+
+| Tool | What it does |
+|---|---|
+| `decide_route` | Stage 0 shortlist plus the Stage 1 router for a task, tool, skill or worker choice |
+| `decide_run` | Runs one built-in or overlay `adl.recipe.v2` decision and returns the verdict with a receipt |
+| `decide_record` | Records a real outcome, from a person or a deterministic test, against an earlier receipt |
+
+Catalog browsing, status, policy and self-tests live in the command line, not in the tool list: `qdecide doctor`, `catalog`, `overlays`, `status`, `policy`, `selftest`, `route`, `run` and `record`. `jev` is the same program under its old name.
+
+The 20 `jev_*` tools from 1.x are still available through 2.x as an opt-in `legacy` profile: start the server with `qdecide mcp --profile legacy`, or set `DECISION_LAYER_MCP_PROFILE=legacy`. The host sections below use those tool names, and so do the slash commands in Claude Code.
+
+## Starter recipes
+
+Eleven generic recipes ship in `recipes_v2/`. They are specifications for bounded decisions, not trained models, and each one starts as `SPECIFICATION_NOT_MODEL_EVALUATED`.
+
+| Pack | Recipe | What it decides |
+|---|---|---|
+| `engineering` | `uncertainty-and-loop-breaker` | Whether an agent that keeps failing should change strategy, localize in parallel, ask you, or roll back |
+| `engineering` | `claim-evidence-check` | Whether a claim is supported by a quoted span, with an exact Clopper-Pearson upper bound on the error rate |
+| `engineering` | `diff-blast-and-test-selector` | How wide a change reaches and which tests it needs |
+| `engineering` | `ship-readiness-gate` | Whether the evidence is complete enough to put in front of a person for a go |
+| `media` | `reel-qa` | Reel quality: the first three seconds at 8 fps and the body at 1 fps, a screen for text under 6 px that may be hidden instructions, and audio checks asked as opposite-polarity pairs |
+| `media` | `longform-qa` | The same checks for a long video |
+| `media` | `thumbnail-ab-selector` | Which thumbnail to ship, judged at 4K (3840x2160) and at a 160x90 mobile size, with order-swapped pairwise comparison and slot 1 as the default |
+| `analytics` | `retention-cliff-diagnoser` | What probably caused a drop in audience retention |
+| `analytics` | `packaging-and-topic-scorer` | Whether a title and thumbnail pair is worth a split test, with a Watch-Time Share power gate and Empirical Bayes shrinkage for small samples |
+| `analytics` | `comment-demand-miner` | What viewers ask for, counting one vote per author and requiring at least three distinct authors |
+| `analytics` | `next-action-router` | Which fix or follow-up to make next |
+
+Release rules in a v2 recipe fire only for a calibration cell that has reached `CERTIFIED`. Until you certify one from your own labeled outcomes, a v2 decision can restrain, ask or abstain, and it never releases. Receipts, as in 1.x, carry `"execution_authorized": false`.
+
+## How v2 keeps a decision honest
+
+- **Kleene three-valued composition.** Each condition is true, false or unknown. Restrain rules are ordered before release rules when a recipe is compiled, and they fire on true or unknown. Release rules fire on true alone. A doubtful answer can only make the result more cautious.
+- **Frozen shape.** A recipe compiles into a packet whose layout is hashed (`shape_sha256`), with padded slots, reversed-order twin questions, an `zz_sink` option for "none of these", and two dynamic `CHECK CODE` sentinels that catch a model answering without reading.
+- **Spend ledger.** A SQLite write-ahead-log ledger counts integer nano-dollars. Every paid call reserves its cost first, by modality, and settles the real usage afterwards. A monthly cap breach is committed before you see the failure.
+- **Receipts.** Each decision appends a SHA-256 hash-chained receipt. Outcomes recorded with `decide_record` must come from a person or a deterministic test. A model cannot label its own answer.
+- **Counterfactual provenance.** When untrusted content touches a high-impact action, the layer asks again without that content. If the action changes, the answer becomes `abstain`.
 
 ## Who it is for
 
@@ -104,7 +178,7 @@ One section per host. Each gives the install step, the upgrade step, how to conf
 **Install**
 
 ```sh
-claude plugin marketplace add qualixar/jev-decision-layer
+claude plugin marketplace add qualixar/decision-layer
 claude plugin install qualixar-jev-decision-layer@qualixar
 ```
 
@@ -166,7 +240,7 @@ In our tests the desktop app's Code tab did not start MCP servers that come from
 **Install** (desktop app and CLI):
 
 ```sh
-codex plugin marketplace add qualixar/jev-decision-layer
+codex plugin marketplace add qualixar/decision-layer
 codex plugin add qualixar-jev-decision-layer@qualixar-jev-layer
 ```
 
@@ -211,7 +285,7 @@ Install `plugins/qualixar-jev-decision-layer` through Hermes's own plugin instal
 
 ### From a local checkout
 
-Replace `qualixar/jev-decision-layer` with the path of your clone in the `marketplace add` commands above. A clone also gives you the CLI at `plugins/qualixar-jev-decision-layer/scripts/jev`, for example the offline diagnosis:
+Replace `qualixar/decision-layer` (or the old `qualixar/jev-decision-layer`, which still redirects) with the path of your clone in the `marketplace add` commands above. A clone also gives you the CLI at `plugins/qualixar-jev-decision-layer/scripts/jev`, for example the offline diagnosis:
 
 ```sh
 plugins/qualixar-jev-decision-layer/scripts/jev doctor --workspace /absolute/path/to/your/project
@@ -369,7 +443,7 @@ The shipped recipe floors are demonstration policy settings. The repository does
 
 Support is **not uniform**, and this table separates what has been observed from what has not. "Evidence" means something was run and produced the stated result. "Boundary" is what that evidence does *not* establish.
 
-**Live end-to-end, every setup choice.** For 1.0.13, all 20 tools, all 55 recipes and every hook launcher were run through the shipped MCP launcher, started the way the Claude desktop app starts it, with real decisions: 83 of 83 checks passed with Jev, 83 of 83 with Laya, and 88 of 88 with Jev + Laya, including that restricted decisions stayed on the Mac. That is the shipped server and launchers, not a native tool turn inside each host.
+**Live end-to-end, every setup choice.** For 1.0.13, all 20 tools, all 55 recipes and every hook launcher were run through the shipped MCP launcher, started the way the Claude desktop app starts it, with real decisions: 83 of 83 checks passed with Jev, 83 of 83 with Laya, and 88 of 88 with Jev + Laya, including that restricted decisions stayed on the Mac. That is the shipped server and launchers, not a native tool turn inside each host. Those runs covered the 1.x tool set, which is now the `legacy` profile. The v2 runtime is covered by its own unit tests and offline self-test; no native host turn has been run for the three-tool profile yet.
 
 | Host | Evidence | Boundary |
 |---|---|---|
@@ -387,9 +461,17 @@ The broker reports provider calls and bytes, and the decision receipt lets you i
 
 ## Frequently asked questions
 
-### What is Qualixar Jev Decision Layer?
+### What is Qualixar Decision Layer?
 
-An open-source MCP decision layer that lets an AI assistant hand small, closed choices to TypeSafe Jev or to local Laya, and get a typed answer with a receipt. It adds reusable recipes, per-folder approval, local policy gates and receipts around the model call. Codex, Claude Code, Hermes, Antigravity and VS Code reach the shared runtime through host-specific adapters.
+An open-source MCP decision layer that lets an AI assistant hand small, closed choices to Gemini Decision 2, TypeSafe Jev or local Laya, and get a typed answer with a receipt. It adds reusable recipes, per-folder approval, local policy gates and receipts around the model call. Codex, Claude Code, Hermes, Antigravity and VS Code reach the shared runtime through host-specific adapters.
+
+### I used Jev Decision Layer 1.x. What do I have to do?
+
+Nothing is required. The `jev` command still works next to `qdecide`, your approvals, Keychain items and local state are read in place, and all 55 v1 recipes and 165 fixtures ship unchanged. What differs is the default MCP surface: it now offers `decide_route`, `decide_run` and `decide_record`. If your prompts, rules or permissions name `jev_*` tools, start the server with `qdecide mcp --profile legacy` (or set `DECISION_LAYER_MCP_PROFILE=legacy`) and nothing else changes. The legacy profile stays available through 2.x.
+
+### Can I add my own recipes?
+
+Yes. Save a validated `adl.recipe.v2` JSON file in `~/.config/qualixar-decision-layer/packs/` and check it with `qdecide overlays`. A pack can add recipes but can never replace a built-in one. [User overlay packs](docs/USER_OVERLAYS.md) has the schema, the limits and the error codes.
 
 ### Can a manager or content creator use it without a terminal or JSON?
 
@@ -413,7 +495,7 @@ No. Jev returns a typed recommendation for a bounded question. The host still co
 
 ## Build on it
 
-The source is MIT-licensed. Add a data-only recipe with explicit input fields, a typed question, synthetic normal/uncertain/adversarial fixtures, and an honest limitation; see [CONTRIBUTING.md](CONTRIBUTING.md). Adding a host means writing one adapter against that host's hook contract and its own hook file — never editing another host's. The [rollback guide](docs/ROLLBACK.md) removes the plugin without deleting your project. Upstream code and model rights remain with their authors; see [third-party notices](plugins/qualixar-jev-decision-layer/THIRD_PARTY_NOTICES.md). No Jev or Laya model weights are included.
+The source is MIT-licensed. Add a data-only recipe with explicit input fields, a typed question, synthetic normal/uncertain/adversarial fixtures, and an honest limitation; see [CONTRIBUTING.md](CONTRIBUTING.md). To use a recipe only on your own machine, write an `adl.recipe.v2` overlay pack instead; see [User overlay packs](docs/USER_OVERLAYS.md). Adding a host means writing one adapter against that host's hook contract and its own hook file — never editing another host's. The [rollback guide](docs/ROLLBACK.md) removes the plugin without deleting your project. Upstream code and model rights remain with their authors; see [third-party notices](plugins/qualixar-jev-decision-layer/THIRD_PARTY_NOTICES.md). No Jev or Laya model weights are included.
 
 ## Related Qualixar projects
 

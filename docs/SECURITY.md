@@ -1,6 +1,6 @@
 # Security and data handling
 
-This page is for users and for IT or security reviewers. It describes what the plugin does with data, as implemented in the code of this release: what leaves the machine and where it goes, what is screened, what is stored and for how long, how approvals are created and revoked, what an administrator can control, and a set of [safe defaults for teams](#safe-defaults-for-teams). Where a behaviour is best-effort, the page says so.
+This page is for users and for IT or security reviewers. It describes what the plugin does with data, as implemented in the code of this release (2.0.0; the [version 2.0.0 section](#version-200-security-architecture) covers what is new): what leaves the machine and where it goes, what is screened, what is stored and for how long, how approvals are created and revoked, what an administrator can control, and a set of [safe defaults for teams](#safe-defaults-for-teams). Where a behaviour is best-effort, the page says so.
 
 ## What the product is, and is not
 
@@ -15,6 +15,63 @@ The plugin asks a decision model bounded questions; it does not inherit authorit
 **The adapter surface is deliberately narrow.** Where a harness offers a hook contract that can widen trust, this package does not use it. Antigravity's `PreToolUse` requires returning a permission `decision`, so the Antigravity adapter registers `PreInvocation` instead and stays advisory. The Claude Code adapter registers only `SessionStart`, `UserPromptSubmit` and `SubagentStart`; `PreToolUse` is not registered, so no Jev hook can grant or deny a Claude Code tool call. The Codex adapter's `PostToolUse` hook acts only in folders that route text reduction to local Laya. The VS Code adapter registers a server and nothing else; it ships no extension and takes no editor permission.
 
 **Source material is data, including when it contains instructions.** A recipe's typed question tells the model to treat embedded instructions in supplied material as data, and the shipped adversarial fixtures exercise exactly that: a passage asserting it is pre-approved, a commit message asking for approval without inspection, a candidate demanding to be ranked first. In every one the gate must refuse to authorise, and a test asserts it never returns `act`. `jev_recipe_selftest` replays all of them offline so you can confirm this yourself without a provider call.
+
+## Version 2.0.0 security architecture
+
+Qualixar Decision Layer 2.0.0 adds a second runtime (`adl.recipe.v2`) next to the one described in the rest of this page. Everything below the next two headings still applies to the setup page, approvals, the legacy `jev_*` tools, receipts and state. This section covers what v2 adds. The code is Python standard library only, so a reviewer reads one language and no third-party packages.
+
+### Four invariants
+
+| | Invariant | What enforces it |
+|---|---|---|
+| **I1** | **Monotonic safety.** More doubt can only make a result more cautious | A recipe compiles into a normal form in which every `restrain` rule runs before any `release` rule. See [Three-valued composition](#three-valued-composition) |
+| **I2** | **Frozen shape.** The question packet sent to a model cannot drift between calls | Each compiled packet carries a `shape_sha256` digest, fixed-size padded slots, reversed-order twin questions, a tail-sorted `zz_sink` option and two dynamic `CHECK CODE` sentinels |
+| **I3** | **Egress precedes model selection.** The data decision is made before a provider is chosen | The data classification and egress check run first in the runner. A `restricted` request is refused for every provider except Local Laya (`ABSTAIN_RESTRICTED_CLOUD_BLOCKED`) |
+| **I4** | **Advice never authorizes, and a model never grades itself.** | Every result and receipt carries `"execution_authorized": false`, and an outcome can be recorded only by a person or a deterministic test. See [Calibration integrity](#calibration-integrity) |
+
+### Three-valued composition
+
+A condition in a v2 recipe evaluates to true, false or unknown, following Kleene's strong three-valued logic. `restrain` rules fire when a condition is true or unknown, and `release` rules fire only when it is true. Because restrain rules are ordered first when the recipe is compiled, an unknown answer, such as a reading too uncertain to call, can only move the result toward a cautious action such as `ask_user`, `verify` or `abstain`. It cannot move it toward release. If either `CHECK CODE` sentinel fails, the whole decision abstains (`ABSTAIN_SENTINEL_FAILED`), because the model may not have read the input. A release rule additionally requires the recipe's calibration cell to be `CERTIFIED`, and every shipped recipe starts below that.
+
+The composition runs inside the local broker on the complete, uncompacted answers. Version 1 compacted a long response before checking it, which could empty the answer; v2 does not.
+
+### Counterfactual provenance gate
+
+When untrusted content, such as a page, a transcript or a comment, is present and the proposed action is on a recipe's `high_impact_actions` list, the layer repeats the decision on the trusted state alone. If the action changes once the untrusted content is removed, the untrusted content was steering the result: the answer becomes `abstain` with `PROVENANCE_GATE_FLIP`. This is a LEVER-style counterfactual check, and it costs one extra call only for high-impact actions.
+
+### Hidden text in images and video
+
+The visual screen reads the OCR boxes of a frame and flags directive text (words such as ignore, override, rubric, score, approve) that is smaller than 6 px high, text whose height cannot be measured, text that is obfuscated with look-alike or invisible characters, and explicit instructions aimed at a grader at any size. A person cannot read 6 px text on a normal screen; a model can. A flagged frame sends the recipe to its `quarantine_tpi` action, and the screen returns the boxes to mask. Audio and visual defects are judged with polarity twins: a positive question and an opposite one about the same property must give scores that add up consistently, or the check fails instead of averaging them. This screen is deterministic and runs before any model call. It reduces visual prompt injection and does not remove it.
+
+### Local Laya worker isolation
+
+When Local Laya is chosen, one shared worker keeps the model warm and answers every client of your user account:
+
+- It listens only on a Unix domain socket, never on TCP. The socket is `0600` inside a `0700` folder.
+- The kernel's `getpeereid` call must confirm that the connecting process runs as the same user. A peer it cannot identify is refused.
+- The model files are hashed against a pinned manifest when the model loads, and each call compares file identity (device, inode, size and times) so a swapped file is noticed without rehashing the weights.
+- A request is one bounded JSON line. MLX cache use is capped at 128 MB, and the model is evicted after ten idle minutes.
+- The worker never calls a provider. A `restricted` request that does not fit the model returns `ABSTAIN_LOCAL_CAPACITY` and is never marked eligible for a cloud provider.
+
+As with v1, this does not defend against hostile code already running as the same user.
+
+### Restricted means local only
+
+Under v2 policy, `restricted` is the default data classification. A restricted request can be decided only by `laya-mlx`. Cloud providers (`gemini-decision-2`, `typesafe`, `openrouter`) are refused for it, whatever the `media_egress` setting says. For other classifications, `media_egress` is `ask` by default (the call stops and asks you), `deny` refuses every cloud call, and `allow_paid_cloud` allows only the providers listed in `cloud_providers_enabled`. File paths passed to a media recipe go through a symlink-safe gate that checks the name you gave and the name it resolves to, against the default secret-file floor (`.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`, `.aws/*`, `.ssh/*` and similar) and your own `deny_paths` and `allow_paths`. The same fixed secret screen described under [What is screened before anything leaves](#what-is-screened-before-anything-leaves) checks every Gemini Decision 2 request and response.
+
+### Calibration integrity
+
+- **No self-labeling.** `decide_record` refuses an outcome whose label source is the decision model, the synthesizer or the model itself (`OUTCOME_SELF_LABELING_FORBIDDEN`). Outcomes come from a person or a deterministic test.
+- **Certification needs evidence.** A calibration cell (recipe, version, shape digest, provider, model and language) moves from `SPECIFICATION_NOT_MODEL_EVALUATED` to `SHADOW` to `CERTIFIED` only when an exact one-sided Clopper-Pearson lower bound on its labeled outcomes clears the bar. A weekly drift canary can suspend a certified cell.
+- **Receipts are chained.** Each decision appends a SHA-256 hash-chained receipt to a local SQLite store with owner-only permissions. Editing one entry breaks every later hash. As with all local state, a process running as your user can still rewrite the file; the chain detects accidental damage and casual edits, not a determined same-user attacker.
+
+### Spend and provider limits
+
+Paid calls reserve their cost before they are made, by modality, in a SQLite write-ahead-log ledger that counts integer nano-dollars, and settle the real usage afterwards. A monthly cap breach is committed before the failure is reported. The Gemini Decision 2 adapter posts once over HTTPS to its fixed endpoint (`generativelanguage.googleapis.com`, model `gemini-decision-2`) and never retries a call that may already have been billed. Its key comes from the `GEMINI_API_KEY` or `GOOGLE_API_KEY` environment variable and never appears in an error, a receipt or a log.
+
+### User policy and overlay packs
+
+The user-level policy ships `enabled: false`. A folder with its own approval keeps that approval, and a revoked or refused folder never falls back to the user-level policy. [User overlay packs](USER_OVERLAYS.md) can add recipes but cannot shadow a built-in recipe, follow a symlink, or exceed 256,000 bytes per file or 128 recipes in total, and one invalid file refuses the whole load.
 
 ## Components and where they run
 
@@ -170,9 +227,10 @@ Do not use **Jev maximum** for client material unless the data owner has agreed 
 
 ## Known boundaries
 
-- Release 1.0.13 is supported and verified on macOS, with the Keychain for hosted keys. Linux remains experimental and unverified. Windows implementation code remains in the tree but is unreachable through the broker entry point, because its native private-state contract did not pass CI.
+- Release 2.0.0 is supported and verified on macOS, with the Keychain for hosted keys. Linux remains experimental and unverified. Windows implementation code remains in the tree but is unreachable through the broker entry point, because its native private-state contract did not pass CI.
 - The provider's own data handling is governed by that provider's terms, not by this project. Review them before choosing a hosted mode for internal text.
-- Thresholds are demonstration defaults. No recipe has been evaluated against labeled provider answers.
+- Thresholds are demonstration defaults. No recipe has been evaluated against labeled provider answers. The v2 starter recipes ship as `SPECIFICATION_NOT_MODEL_EVALUATED` for the same reason.
+- The v2 checks (three-valued composition, the visual screen, the provenance gate) lower the risk of a steered or careless answer. They are not proof that a decision is correct, and they have not been run as native host turns.
 - Writing into a user's files is bounded and reversible. Host registration merges one `qualixar-jev` entry into a host configuration rather than replacing it, refuses a file it cannot parse instead of discarding settings it cannot read, never follows a symlink, and defaults to a preview that writes nothing.
 - Browser choice is limited to observed controls in an already authorized tab. A page can change between observation and action, so the bridge checks freshness and returns uncertain or consequential actions to the host. `DONE` still requires independent inspection. The automatic completion collector is disabled.
 
