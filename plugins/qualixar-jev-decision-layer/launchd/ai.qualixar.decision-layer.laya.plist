@@ -6,11 +6,9 @@
   <string>ai.qualixar.decision-layer.laya</string>
   <key>ProgramArguments</key>
   <array>
-    <string>qdecide</string>
-    <string>laya</string>
-    <string>serve</string>
-    <string>--idle-timeout</string>
-    <string>600</string>
+    <string>/bin/sh</string>
+    <string>-lc</string>
+    <string>exec "$HOME/.local/bin/qdecide" laya serve --idle-timeout 600</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

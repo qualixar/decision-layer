@@ -115,9 +115,10 @@
         "op": "all",
         "conditions": [
           {
-            "op": "score_le",
+            "op": "score_tail_le",
             "question": "q_risk_tier",
-            "threshold": 1.0
+            "cut": 1,
+            "m_min": 0.75
           },
           {
             "op": "noul_le",

@@ -126,12 +126,20 @@ def _policy() -> dict:
     return pol
 
 
-def _run(recipe: dict, profile: dict, facts: dict, *, media_parts=None) -> dict:
+def _run(recipe: dict, profile: dict, facts: dict, *, media_parts=None, media_metadata=None) -> dict:
+    if media_parts is None:
+        if recipe.get("id") == "media.thumbnail-ab-selector":
+            media_parts = [{"type": "image", "mime_type": "image/png", "resolution": "high", "data": "iVBORw0KGgo="}]
+            media_metadata = media_metadata or {"images": ["high"]}
+        else:
+            media_parts = [{"type": "video", "mime_type": "video/mp4", "data": "AAAA", "processing": {"type": "static", "start_offset": "0s", "end_offset": "3s", "fps": 8.0}}]
+            media_metadata = media_metadata or {"videos": [{"clip_seconds": 3.0, "fps": 8.0, "resolution": "low"}]}
     return run_v2_recipe(
         recipe,
         {"task": "media qa", "note": "judge the attached media only"},
         facts=facts,
         media_parts=media_parts,
+        media_metadata=media_metadata,
         data_classification="public",
         provider="gemini-decision-2",
         policy_override=_policy(),

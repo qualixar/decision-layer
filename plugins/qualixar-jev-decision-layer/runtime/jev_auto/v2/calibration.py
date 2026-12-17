@@ -131,7 +131,12 @@ def certify_cell(
     if dry_run:
         promote = False
 
-    records = ledger.get_cell_outcomes_with_receipts(cell_id)
+    raw_records = ledger.get_cell_outcomes_with_receipts(cell_id)
+    records = [
+        r for r in raw_records
+        if isinstance(r.get("governing_prob"), (int, float)) and not isinstance(r.get("governing_prob"), bool)
+    ]
+    excluded_missing_features = len(raw_records) - len(records)
     sentinel_rate, sentinel_failed_n, total_receipts = ledger.get_cell_sentinel_failure_rate(cell_id)
     sentinel_ok = sentinel_rate <= SENTINEL_FAILURE_RATE_MAX
     n_min_zero = min_zero_error_n(1.0 - target_precision, alpha=alpha)
@@ -139,7 +144,7 @@ def certify_cell(
     if fixed_tau is not None:
         tau_star: float | None = float(fixed_tau)
         tune_n = 0
-        cert_pool = [r for r in records if float(r.get("governing_prob", 1.0)) >= tau_star]
+        cert_pool = [r for r in records if float(r["governing_prob"]) >= tau_star]
     else:
         tune_recs, cert_recs = split_tune_cert(records)
         tune_n = len(tune_recs)
@@ -153,7 +158,7 @@ def certify_cell(
         if tau_star is None:
             cert_pool = []
         else:
-            cert_pool = [r for r in cert_recs if float(r.get("governing_prob", 1.0)) >= tau_star]
+            cert_pool = [r for r in cert_recs if float(r["governing_prob"]) >= tau_star]
 
     n_cert = len(cert_pool)
     k_cert = sum(1 for r in cert_pool if bool(r.get("correct")))
@@ -165,9 +170,29 @@ def certify_cell(
         and sentinel_ok
     )
 
+    from .claim_gate import certify_bins_holm_bonferroni
+
+    rel_bins = _reliability_bins(records)
+    nonempty_bins = [
+        {"bin_id": f"bin_{idx}", "n": int(n), "errors": max(0, int(round(n * (1.0 - float(mean_y)))))}
+        for idx, (_mean_p, mean_y, n) in enumerate(rel_bins)
+        if int(n) > 0
+    ]
+    holm_bins = (
+        certify_bins_holm_bonferroni(nonempty_bins[:5], delta_0=1.0 - target_precision, alpha=alpha)
+        if nonempty_bins
+        else []
+    )
+    recalibration_model_preview: dict[str, Any] | None = None
+    if len(records) >= 5:
+        recalibration_model_preview = pooled_isotonic_with_shift(
+            {"default": [(float(r["governing_prob"]), 1 if bool(r.get("correct")) else 0) for r in records]}
+        )
+
     current_status = ledger.get_cell_status(cell_id)
     promoted = False
     suspended = False
+    recalibration_model_saved = False
 
     if not dry_run:
         if not sentinel_ok:
@@ -180,7 +205,10 @@ def certify_cell(
                 current_status = "SUSPENDED"
                 suspended = True
         elif promote and eligible:
-            ledger.set_cell_status(cell_id, "CERTIFIED")
+            ledger.set_cell_status(cell_id, "CERTIFIED", selected_threshold=tau_star)
+            if recalibration_model_preview is not None:
+                ledger.save_recalibration_model(cell_id, recalibration_model_preview)
+                recalibration_model_saved = True
             current_status = "CERTIFIED"
             promoted = True
 
@@ -189,11 +217,13 @@ def certify_cell(
         "status": current_status,
         "n_total": len(records),
         "k_total": sum(1 for r in records if bool(r.get("correct"))),
+        "excluded_missing_features": excluded_missing_features,
         "n_tune": tune_n,
         "n_cert": n_cert,
         "k_cert": k_cert,
         "n_min_zero": n_min_zero,
         "tau_star": tau_star,
+        "selected_threshold": ledger.get_cell_threshold(cell_id) if not dry_run else tau_star,
         "cert_lcb": cert_lcb,
         "target_precision": target_precision,
         "alpha": alpha,
@@ -204,8 +234,11 @@ def certify_cell(
         "eligible": eligible,
         "promoted": promoted,
         "suspended": suspended,
+        "recalibration_model_saved": recalibration_model_saved,
+        "recalibration_model_preview": recalibration_model_preview,
         "dry_run": bool(dry_run),
-        "reliability_bins": _reliability_bins(records),
+        "reliability_bins": rel_bins,
+        "holm_bins": holm_bins,
     }
 
 

@@ -139,9 +139,10 @@
       "id": "restrain_vague_requests",
       "kind": "restrain",
       "when": {
-        "op": "score_le",
+        "op": "score_tail_le",
         "question": "q_specificity",
-        "threshold": 0.5
+        "cut": 0,
+        "m_min": 0.75
       },
       "action": "short_overview",
       "reason": "REQUESTS_TOO_VAGUE_FOR_DEEP_FORMAT"

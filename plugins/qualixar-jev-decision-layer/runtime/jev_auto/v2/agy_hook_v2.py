@@ -230,19 +230,77 @@ def _save_loop_state(state_dir: Path, state_file: Path, state: LoopWatchState) -
                 pass
 
 
+_TEST_CMD_MARKERS = ("pytest", "unittest", "npm test", "vitest", "jest", "cargo test", "go test")
+
+
+def _maybe_record_broker_test_evidence(
+    event: Mapping[str, Any],
+    *,
+    base: Path | None = None,
+) -> dict[str, Any] | None:
+    """Record broker-observed deterministic test evidence whenever a PostToolUse hook sees a test run."""
+    tool_input = event.get("tool_input") if isinstance(event.get("tool_input"), Mapping) else {}
+    cmd = str(
+        event.get("command")
+        or event.get("CommandLine")
+        or tool_input.get("command")
+        or tool_input.get("CommandLine")
+        or ""
+    ).strip()
+    exit_code = event.get("exit_code")
+    if exit_code is None and isinstance(event.get("tool_response"), Mapping):
+        exit_code = event["tool_response"].get("exit_code")
+    if not cmd or isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return None
+    lowered = cmd.lower()
+    if not any(m in lowered for m in _TEST_CMD_MARKERS):
+        return None
+    output_text = str(
+        event.get("output")
+        or event.get("stdout")
+        or (event.get("tool_response", {}).get("stdout", "") if isinstance(event.get("tool_response"), Mapping) else "")
+        or event.get("stderr")
+        or ""
+    )
+    try:
+        from ..common import digest, home_root
+        from .receipt import CalibrationLedger, resolve_cal_db_path
+
+        root = Path(base) if base is not None else home_root()
+        cal = CalibrationLedger(resolve_cal_db_path(root))
+        cmd_digest = digest(cmd)
+        out_hash = digest(output_text)
+        ev_hash = cal.record_broker_test_evidence(
+            command_digest=cmd_digest,
+            exit_code=exit_code,
+            output_hash=out_hash,
+        )
+        return {
+            "evidence_hash": ev_hash,
+            "command_digest": cmd_digest,
+            "exit_code": exit_code,
+            "output_hash": out_hash,
+        }
+    except Exception:
+        return None
+
+
 def handle_loop_event(
     event: Any,
     *,
     state_dir_override: Path | None = None,
+    base: Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate a deterministic Tier 0 TRACEPROBE event inside the existing hook process.
 
     Zero cloud network calls. Persists per-conversation LoopWatchState atomically in
-    scratch dir and emits an advisory `systemMessage` cue only when a structural
-    predicate fires. Never auto-approves or overrides native host permissions.
+    scratch dir, records broker-observed deterministic test evidence for test runs,
+    and emits an advisory `systemMessage` cue only when a structural predicate fires.
+    Never auto-approves or overrides native host permissions.
     """
     if not isinstance(event, Mapping):
         return {}
+    evidence = _maybe_record_broker_test_evidence(event, base=base)
     state_dir = _resolve_state_dir(event, state_dir_override)
     state_file = (state_dir / LOOP_STATE_FILENAME) if state_dir is not None else None
     state = _load_loop_state(state_file) if state_file is not None else LoopWatchState()

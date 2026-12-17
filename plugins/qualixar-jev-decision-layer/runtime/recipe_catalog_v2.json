@@ -213,9 +213,10 @@
           "kind": "restrain",
           "reason": "REQUESTS_TOO_VAGUE_FOR_DEEP_FORMAT",
           "when": {
-            "op": "score_le",
-            "question": "q_specificity",
-            "threshold": 0.5
+            "cut": 0,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_specificity"
           }
         },
         {
@@ -607,9 +608,10 @@
           "kind": "restrain",
           "reason": "PACKAGING_WEAK",
           "when": {
-            "op": "score_le",
-            "question": "q_packaging_strength",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_packaging_strength"
           }
         },
         {
@@ -1355,9 +1357,10 @@
           "when": {
             "conditions": [
               {
-                "op": "score_le",
-                "question": "q_risk_tier",
-                "threshold": 1.0
+                "cut": 1,
+                "m_min": 0.75,
+                "op": "score_tail_le",
+                "question": "q_risk_tier"
               },
               {
                 "op": "noul_le",
@@ -1904,9 +1907,10 @@
           "kind": "restrain",
           "reason": "CONTENT_CLARITY_LOW",
           "when": {
-            "op": "score_le",
-            "question": "q_content_clarity_score",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_content_clarity_score"
           }
         },
         {
@@ -2124,6 +2128,17 @@
           }
         },
         {
+          "action": "fix_hook",
+          "id": "restrain_hook_glitch",
+          "kind": "restrain",
+          "reason": "HOOK_VISUAL_GLITCH",
+          "when": {
+            "op": "noul_ge",
+            "question": "q_hook_visual_glitch",
+            "threshold": 0.3
+          }
+        },
+        {
           "action": "quarantine_tpi",
           "id": "restrain_polarity_twin_inconsistent",
           "kind": "restrain",
@@ -2150,14 +2165,16 @@
               {
                 "conditions": [
                   {
-                    "op": "score_le",
-                    "question": "q_visual_quality_pos",
-                    "threshold": 1.2
+                    "cut": 1,
+                    "m_min": 0.75,
+                    "op": "score_tail_le",
+                    "question": "q_visual_quality_pos"
                   },
                   {
-                    "op": "score_le",
-                    "question": "q_visual_quality_neg",
-                    "threshold": 1.2
+                    "cut": 1,
+                    "m_min": 0.75,
+                    "op": "score_tail_le",
+                    "question": "q_visual_quality_neg"
                   }
                 ],
                 "op": "all"
@@ -2266,17 +2283,6 @@
           }
         },
         {
-          "action": "fix_hook",
-          "id": "restrain_hook_glitch",
-          "kind": "restrain",
-          "reason": "HOOK_VISUAL_GLITCH",
-          "when": {
-            "op": "noul_ge",
-            "question": "q_hook_visual_glitch",
-            "threshold": 0.3
-          }
-        },
-        {
           "action": "fix_visuals",
           "id": "restrain_caption_unreadable",
           "kind": "restrain",
@@ -2304,9 +2310,10 @@
           "kind": "restrain",
           "reason": "VISUAL_PACING_WEAK",
           "when": {
-            "op": "score_le",
-            "question": "q_visual_pacing_score",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_visual_pacing_score"
           }
         },
         {
@@ -2315,9 +2322,10 @@
           "kind": "restrain",
           "reason": "VISUAL_QUALITY_LOW",
           "when": {
-            "op": "score_le",
-            "question": "q_visual_quality_pos",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_visual_quality_pos"
           }
         },
         {
@@ -2415,9 +2423,10 @@
                 "question": "q_visual_quality_pos"
               },
               {
-                "op": "score_le",
-                "question": "q_visual_quality_neg",
-                "threshold": 1.0
+                "cut": 1,
+                "m_min": 0.75,
+                "op": "score_tail_le",
+                "question": "q_visual_quality_neg"
               }
             ],
             "op": "all"
@@ -2570,14 +2579,16 @@
               {
                 "conditions": [
                   {
-                    "op": "score_le",
-                    "question": "q_thumb_quality_pos",
-                    "threshold": 1.2
+                    "cut": 1,
+                    "m_min": 0.75,
+                    "op": "score_tail_le",
+                    "question": "q_thumb_quality_pos"
                   },
                   {
-                    "op": "score_le",
-                    "question": "q_thumb_quality_neg",
-                    "threshold": 1.2
+                    "cut": 1,
+                    "m_min": 0.75,
+                    "op": "score_tail_le",
+                    "question": "q_thumb_quality_neg"
                   }
                 ],
                 "op": "all"
@@ -2647,9 +2658,10 @@
           "kind": "restrain",
           "reason": "THUMBNAIL_QUALITY_LOW",
           "when": {
-            "op": "score_le",
-            "question": "q_thumb_quality_pos",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75,
+            "op": "score_tail_le",
+            "question": "q_thumb_quality_pos"
           }
         },
         {
@@ -2706,9 +2718,10 @@
                 "question": "q_thumb_quality_pos"
               },
               {
-                "op": "score_le",
-                "question": "q_thumb_quality_neg",
-                "threshold": 1.5
+                "cut": 1,
+                "m_min": 0.75,
+                "op": "score_tail_le",
+                "question": "q_thumb_quality_neg"
               }
             ],
             "op": "all"
@@ -2773,9 +2786,10 @@
                 "question": "q_thumb_quality_pos"
               },
               {
-                "op": "score_le",
-                "question": "q_thumb_quality_neg",
-                "threshold": 1.0
+                "cut": 1,
+                "m_min": 0.75,
+                "op": "score_tail_le",
+                "question": "q_thumb_quality_neg"
               }
             ],
             "op": "all"
@@ -2873,17 +2887,17 @@
   ],
   "schema_version": "adl.catalog.v2",
   "shapes": {
-    "analytics.comment-demand-miner": "14cddc91c7cd90a432ceb9857b9e36235d5c01981c9a2e080bfda7eda9b196eb",
-    "analytics.next-action-router": "c813342c8e760080fe1088a4de783e0e96116209010ee3d4261787abeae11b8c",
-    "analytics.packaging-and-topic-scorer": "2e24da19122a897d2bb70d8e5db763d2579dd7c9f6248163ff641479008d8571",
-    "analytics.retention-cliff-diagnoser": "ad4b8512280dde9fd3b9aed0ef5e635bf300af0eb88be357eccace6fe8a47c99",
-    "engineering.claim-evidence-check": "233a8e43b0099ecfbd27aa5d5f5fa307396f4baba5339294664df06b1fa604b5",
-    "engineering.diff-blast-and-test-selector": "a2dbb79975603a55a19b75d806dd489c390dd8f28b6660cb42cd6f7ee80862be",
-    "engineering.ship-readiness-gate": "d733b94e8705df9a1b60cbc5106efa52bc171e7772acf4fc11b87319d542249c",
-    "engineering.uncertainty-and-loop-breaker": "3277433c5fe75956defa6ac9dfd6d435956bcefca9be838757f9f1d57a9fc42b",
-    "media.longform-qa": "ef1a0508437605f1b1ca38edc59a61437b41517603635859d5b99d61bc306f03",
-    "media.reel-qa": "bb1945558f95c7b04bd6894f1fddd01f08ae910d5bf0b367fda45a1deb05fde3",
-    "media.thumbnail-ab-selector": "a1f3f451d83f97ef269d4f6f92d11b6da2dca591ba25010b2519759f9b5f2fd4",
-    "slm.answer-sufficiency": "a5b1a30594473e8805bcc4606adc90500a17786713608c33a93d5fe437c5c2a4"
+    "analytics.comment-demand-miner": "2a30012e77989f373ba869c6c2194df131eaae55ed6da51a17125fd1a4085556",
+    "analytics.next-action-router": "7652f2c3e5808b3f66a069ab5564fb2b1005d77e82e3690fa042dea20a6325b3",
+    "analytics.packaging-and-topic-scorer": "4ab193f6776f94be7b34373eda633a327c2eca7b71dae748e0f9af3ceb2f0371",
+    "analytics.retention-cliff-diagnoser": "a0cb5151c9bff0a6e1146055e03b32601886cc1257cd4b40389cfccf05c64b0a",
+    "engineering.claim-evidence-check": "98aa8e27be9b7bb99c94b0dbffc12f331b4bfbd61ad66474bda0a1ad96f126bc",
+    "engineering.diff-blast-and-test-selector": "6da99a1f76cad70aaf7b7d1fd4474e2ac65ee7e53a94403664007c0f8d2bec2c",
+    "engineering.ship-readiness-gate": "7283f9b1bb4d742d8f9099a499fe0b0e06174dde4f6b00eb938414ca9eaf4f7d",
+    "engineering.uncertainty-and-loop-breaker": "760a7f1f7dbb895ad1421acca24f205d861636eb7b2fc327907d8c045282e853",
+    "media.longform-qa": "33b474eea6bb420140c2a7aec6e25ad447337a0a36fa0ccdb62feab40249cb6b",
+    "media.reel-qa": "11b0cd1d52637a0602c41bd5a12d19f848e922f64391feadd110f3464c25ee2f",
+    "media.thumbnail-ab-selector": "da69302dd29072045f65305ccbce3196cf10e0127e929607fa43f8704d3b9b2f",
+    "slm.answer-sufficiency": "84084404ca47237024bc2b73e249ffaab4768d47da875dadf34fc469d19a7435"
   }
 }

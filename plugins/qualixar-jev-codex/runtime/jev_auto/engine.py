@@ -283,6 +283,7 @@ class Engine:
         """Run a catalog-resolved adl.recipe.v2 pack inside the broker before payload compaction."""
         from .v2.ledger import SpendLedger
         from .v2.mcp_v2 import load_v2_catalog_and_overlays
+        from .v2.pack_glue import prepare_recipe_inputs
         from .v2.receipt import CalibrationLedger, resolve_cal_db_path
         from .v2.runner import run_v2_recipe
         from .v2.user_policy import resolve_effective_policy
@@ -300,14 +301,47 @@ class Engine:
         if recipe is None:
             raise AutoError('RECIPE_NOT_FOUND')
 
+        files=req.get('files') or ()
+        media_uri=req.get('media_uri')
+        if files or media_uri:
+            if req.get('media_parts') is not None or req.get('media_metadata') is not None:
+                raise AutoError('MEDIA_INPUT_AMBIGUOUS')
+            prepared=prepare_recipe_inputs(
+                recipe,
+                req.get('state'),
+                files=files,
+                facts=req.get('facts'),
+                policy=eff_policy,
+                media_uri=media_uri,
+                defer_upload=True,
+            )
+            state_in=prepared['state']
+            facts_in=prepared['facts']
+            media_parts_in=prepared['media_parts']
+            media_meta_in=prepared['media_metadata']
+            media_desc_in=prepared['media_descriptors']
+            media_mat_in=prepared['materialize_media_parts']
+            pre_gates_in=prepared['gates_run']
+        else:
+            state_in=req.get('state')
+            facts_in=req.get('facts')
+            media_parts_in=req.get('media_parts')
+            media_meta_in=req.get('media_metadata')
+            media_desc_in=None
+            media_mat_in=None
+            pre_gates_in=()
+
         spend=SpendLedger.from_policy(base,eff_policy)
         cal=CalibrationLedger(resolve_cal_db_path(base))
         return run_v2_recipe(
             recipe,
-            req.get('state'),
-            facts=req.get('facts'),
-            media_parts=req.get('media_parts'),
-            media_metadata=req.get('media_metadata'),
+            state_in,
+            facts=facts_in,
+            media_parts=media_parts_in,
+            media_metadata=media_meta_in,
+            media_descriptors=media_desc_in,
+            media_materializer=media_mat_in,
+            pre_gates=pre_gates_in,
             dynamic_candidates=req.get('dynamic_candidates'),
             data_classification=req.get('data_classification',eff_policy.get('default_data_classification','restricted')),
             provider=req.get('provider','gemini-decision-2'),

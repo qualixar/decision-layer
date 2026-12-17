@@ -251,7 +251,8 @@ def test_decide_route_via_mcp_v2_stage0_and_compact_response(tmp_path):
     assert res["mode"] in {"DISPATCH", "SHORTLIST"}
     assert res["stage"] == "stage0_skillsight"
     assert res["execution_authorized"] is False
-    assert len(json.dumps(res)) < 400
+    # SHORTLIST includes a live redeemable loopback approval_url + ui_resource (<=600 bytes)
+    assert len(json.dumps(res)) < 600
 
 
 def test_v2_argument_validation_rejects_bad_inputs(tmp_path):

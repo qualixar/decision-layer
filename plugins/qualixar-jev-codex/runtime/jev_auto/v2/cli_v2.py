@@ -300,12 +300,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     can_p = sub.add_parser("canary", help="Run pinned N=30 silent-model-drift canary checks.")
     can_sub = can_p.add_subparsers(dest="canary_cmd", required=True)
-    can_run = can_sub.add_parser("run", help="Run the pinned canary suite.")
+    can_run = can_sub.add_parser("run", help="Run the pinned canary suite against GD2 (or --stub for offline dry run).")
     can_run.add_argument("--suite", type=Path, default=None)
     can_run.add_argument("--cell", type=str, default=None)
-    can_run.add_argument("--stub", action="store_true", help="Offline stub replay against baseline probs.")
+    can_run.add_argument("--stub", action="store_true", help="Explicit offline synthetic dry-run against baseline probs.")
     can_run.add_argument("--stub-delta", type=float, default=0.0)
     can_run.add_argument("--base", type=Path, default=None)
+    can_inst = can_sub.add_parser("install-agent", help="Install the weekly macOS LaunchAgent plist for canary runs.")
+    can_inst.add_argument("--qdecide-path", type=Path, default=None)
+    can_inst.add_argument("--launch-agents-dir", type=Path, default=None)
 
     laya_p = sub.add_parser("laya", help="Manage the shared warm local Laya-MLX UDS worker.")
     laya_sub = laya_p.add_subparsers(dest="laya_cmd", required=True)
@@ -315,6 +318,13 @@ def _build_parser() -> argparse.ArgumentParser:
         lp.add_argument("--base", type=Path, default=None)
         if lcmd == "serve":
             lp.add_argument("--idle-timeout", type=float, default=600.0)
+    laya_inst = laya_sub.add_parser("install-agent", help="Install the macOS LaunchAgent plist for the shared Laya worker.")
+    laya_inst.add_argument("--qdecide-path", type=Path, default=None)
+    laya_inst.add_argument("--launch-agents-dir", type=Path, default=None)
+
+    tr_p = sub.add_parser("test-run", help="Execute a deterministic test command as broker and record signed test evidence.")
+    tr_p.add_argument("--base", type=Path, default=None)
+    tr_p.add_argument("command", nargs=argparse.REMAINDER)
 
     ui_p = sub.add_parser("ui", help="Open the local loopback Decision Console in your browser.")
     ui_p.add_argument("--route", type=str, default="/v2/policy")
@@ -509,18 +519,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "canary":
+            if ns.canary_cmd == "install-agent":
+                from .canary import install_launch_agent, render_weekly_canary_launchd_plist
+                import shutil as _shutil
+
+                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                plist = render_weekly_canary_launchd_plist(exe)
+                dst = install_launch_agent(
+                    plist,
+                    "ai.qualixar.decision-layer.canary",
+                    launch_agents_dir=ns.launch_agents_dir,
+                )
+                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe)}, indent=2, sort_keys=True))
+                return 0
             root = Path(ns.base) if ns.base is not None else home_root()
-            cal = CalibrationLedger(resolve_cal_db_path(root)) if ns.base is not None else None
+            cal = CalibrationLedger(resolve_cal_db_path(root))
             rep = run_canary(
                 suite_path=ns.suite,
                 calibration_ledger=cal,
                 cell_id=ns.cell,
-                stub_delta=float(ns.stub_delta) if ns.stub else 0.0,
+                stub_delta=float(ns.stub_delta) if ns.stub else None,
+                dry_run=bool(ns.stub),
             )
             print(json.dumps(rep, indent=2, sort_keys=True))
             return 0 if not rep.get("drifted") else 1
 
         if ns.cmd == "laya":
+            if ns.laya_cmd == "install-agent":
+                from .canary import install_launch_agent, render_laya_launchd_plist
+                import shutil as _shutil
+
+                exe = ns.qdecide_path or Path(_shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+                plist = render_laya_launchd_plist(exe)
+                dst = install_launch_agent(
+                    plist,
+                    "ai.qualixar.decision-layer.laya",
+                    launch_agents_dir=ns.launch_agents_dir,
+                )
+                print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe)}, indent=2, sort_keys=True))
+                return 0
             sock = Path(ns.socket) if ns.socket is not None else default_socket_path(ns.base)
             if ns.laya_cmd == "status":
                 alive = False
@@ -544,6 +581,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from .laya_worker import serve_laya_uds
                 serve_laya_uds(socket_path=sock, idle_timeout_seconds=float(ns.idle_timeout))
                 return 0
+
+        if ns.cmd == "test-run":
+            import subprocess as _subprocess
+
+            cmd_args = list(ns.command)
+            if cmd_args and cmd_args[0] == "--":
+                cmd_args = cmd_args[1:]
+            if not cmd_args:
+                raise AutoError("TEST_COMMAND_REQUIRED")
+            proc = _subprocess.run(cmd_args, capture_output=True, text=True, check=False)
+            root = Path(ns.base) if ns.base is not None else home_root()
+            cal = CalibrationLedger(resolve_cal_db_path(root))
+            from ..common import digest as _digest
+
+            cmd_str = " ".join(cmd_args)
+            cmd_digest = _digest(cmd_str)
+            out_hash = _digest((proc.stdout or "") + (proc.stderr or ""))
+            ev_hash = cal.record_broker_test_evidence(
+                command_digest=cmd_digest,
+                exit_code=int(proc.returncode),
+                output_hash=out_hash,
+            )
+            evidence = {
+                "evidence_hash": ev_hash,
+                "command_digest": cmd_digest,
+                "exit_code": int(proc.returncode),
+                "output_hash": out_hash,
+            }
+            print(json.dumps({"ok": proc.returncode == 0, "exit_code": proc.returncode, "attestation": evidence}, indent=2, sort_keys=True))
+            return int(proc.returncode)
 
         if ns.cmd == "ui":
             from src.adl.api.setup_server import SetupServer, _announce, _open_browser, build_controller

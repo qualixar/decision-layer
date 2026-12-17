@@ -30,7 +30,7 @@ HARD_MAX_TOKENS_INTERACTIVE = 32_768
 HARD_MAX_QUESTIONS_INTERACTIVE = 64
 HARD_MAX_BRANCHES_INTERACTIVE = 400
 HARD_MAX_TOKENS_OFFLINE = 240_000
-HARD_MAX_QUESTIONS_OFFLINE = 100
+HARD_MAX_QUESTIONS_OFFLINE = 102
 HARD_MAX_BRANCHES_OFFLINE = 600
 HARD_MAX_QUESTIONS = HARD_MAX_QUESTIONS_OFFLINE
 
@@ -61,7 +61,7 @@ _PACK_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
 _VALID_COND_OPS = frozenset({
     "noul_ge", "noul_le",
     "choice_is", "choice_in", "choice_accepted",
-    "score_tail_ge",
+    "score_tail_ge", "score_tail_le",
     "score_ge", "score_le",
     "fact_eq", "fact_in", "fact_ge", "fact_le", "fact_truthy",
     "all", "any", "not",
@@ -77,7 +77,7 @@ def _validate_condition(
     depth: int = 0,
     *,
     score_levels: Mapping[str, int] | None = None,
-    require_legacy_score_flag: bool = False,
+    require_legacy_score_flag: bool = True,
 ) -> None:
     if depth > 12 or not isinstance(cond, dict) or not cond:
         raise AutoError("V2_RULE_CONDITION_INVALID")
@@ -124,13 +124,15 @@ def _validate_condition(
             if not isinstance(vals, list) or not vals or not all(isinstance(v, str) for v in vals):
                 raise AutoError("V2_RULE_CONDITION_INVALID")
         return
-    if op == "score_tail_ge":
+    if op in ("score_tail_ge", "score_tail_le"):
         qid = cond.get("question")
         if qid not in question_types or question_types[qid] != "score":
             raise AutoError("V2_RULE_CONDITION_INVALID")
         cut = cond.get("cut")
         max_cut = (score_levels or {}).get(qid, 10) - 1
-        if not isinstance(cut, int) or isinstance(cut, bool) or not 1 <= cut <= max(1, max_cut):
+        min_cut = 0 if op == "score_tail_le" else 1
+        upper_cut = max(0, max_cut - 1) if op == "score_tail_le" else max(1, max_cut)
+        if not isinstance(cut, int) or isinstance(cut, bool) or not min_cut <= cut <= upper_cut:
             raise AutoError("V2_RULE_CONDITION_INVALID")
         m_min = cond.get("m_min", 0.80)
         if not number(m_min, 0.5000001, 1.0):
@@ -266,7 +268,12 @@ def validate_v2_recipe(recipe: Any) -> dict[str, Any]:
         kind = rule.get("kind")
         if kind not in ("restrain", "release"):
             raise AutoError("V2_RULE_KIND_INVALID")
-        _validate_condition(rule.get("when"), question_types, score_levels=score_levels)
+        _validate_condition(
+            rule.get("when"),
+            question_types,
+            score_levels=score_levels,
+            require_legacy_score_flag=True,
+        )
         action = rule.get("action")
         if not isinstance(action, str) or not action.strip():
             raise AutoError("V2_RULE_ACTION_INVALID")
@@ -475,11 +482,35 @@ def compile_frozen_pack(
         raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
 
     normal_rules = _normal_form_rules(validated["rules"])
+    # Include all acceptance thresholds, dispersion configs, and trust/media semantics
+    # inside the shape manifest so any rule or threshold change invalidates prior cells.
+    trust_semantics = {
+        qid: {
+            "trust": q.get("trust"),
+            "max_untrusted_logit_shift": q.get("max_untrusted_logit_shift"),
+            "min_prob": q.get("min_prob"),
+            "max_twin_delta": q.get("max_twin_delta"),
+            "max_sink_prob": q.get("max_sink_prob"),
+        }
+        for qid, q in sorted(validated["questions"].items())
+        if any(
+            q.get(k) is not None
+            for k in ("trust", "max_untrusted_logit_shift", "min_prob", "max_twin_delta", "max_sink_prob")
+        )
+    }
     shape_sha256 = digest({
         "schema_version": RECIPE_V2_SCHEMA_VERSION,
         "id": validated["id"],
         "version": validated["version"],
+        "interactive": interactive,
         "questions": shape_template_questions,
+        "twin_configs": twin_configs,
+        "score_configs": score_configs,
+        "trust_semantics": trust_semantics,
+        "requires_media": bool(validated.get("requires_media", False)),
+        "media_requirements": validated.get("media_requirements"),
+        "untrusted_inputs": validated.get("untrusted_inputs"),
+        "high_impact_actions": list(validated.get("high_impact_actions", [])),
         "rules": normal_rules,
         "allowed_actions": validated["allowed_actions"],
     })

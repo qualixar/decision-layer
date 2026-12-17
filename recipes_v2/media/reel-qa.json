@@ -123,6 +123,17 @@
       "reason": "POLARITY_TWIN_FAILED"
     },
     {
+      "id": "restrain_hook_glitch",
+      "kind": "restrain",
+      "when": {
+        "op": "noul_ge",
+        "question": "q_hook_visual_glitch",
+        "threshold": 0.3
+      },
+      "action": "fix_hook",
+      "reason": "HOOK_VISUAL_GLITCH"
+    },
+    {
       "id": "restrain_polarity_twin_inconsistent",
       "kind": "restrain",
       "when": {
@@ -149,14 +160,16 @@
             "op": "all",
             "conditions": [
               {
-                "op": "score_le",
+                "op": "score_tail_le",
                 "question": "q_visual_quality_pos",
-                "threshold": 1.2
+                "cut": 1,
+                "m_min": 0.75
               },
               {
-                "op": "score_le",
+                "op": "score_tail_le",
                 "question": "q_visual_quality_neg",
-                "threshold": 1.2
+                "cut": 1,
+                "m_min": 0.75
               }
             ]
           }
@@ -265,17 +278,6 @@
       "reason": "VOICE_HOOK_STRESS"
     },
     {
-      "id": "restrain_hook_glitch",
-      "kind": "restrain",
-      "when": {
-        "op": "noul_ge",
-        "question": "q_hook_visual_glitch",
-        "threshold": 0.3
-      },
-      "action": "fix_hook",
-      "reason": "HOOK_VISUAL_GLITCH"
-    },
-    {
       "id": "restrain_caption_unreadable",
       "kind": "restrain",
       "when": {
@@ -301,9 +303,10 @@
       "id": "restrain_pacing",
       "kind": "restrain",
       "when": {
-        "op": "score_le",
+        "op": "score_tail_le",
         "question": "q_visual_pacing_score",
-        "threshold": 1.5
+        "cut": 1,
+        "m_min": 0.75
       },
       "action": "fix_visuals",
       "reason": "VISUAL_PACING_WEAK"
@@ -312,9 +315,10 @@
       "id": "restrain_visual_quality",
       "kind": "restrain",
       "when": {
-        "op": "score_le",
+        "op": "score_tail_le",
         "question": "q_visual_quality_pos",
-        "threshold": 1.5
+        "cut": 1,
+        "m_min": 0.75
       },
       "action": "fix_visuals",
       "reason": "VISUAL_QUALITY_LOW"
@@ -413,9 +417,10 @@
             "m_min": 0.75
           },
           {
-            "op": "score_le",
+            "op": "score_tail_le",
             "question": "q_visual_quality_neg",
-            "threshold": 1.0
+            "cut": 1,
+            "m_min": 0.75
           }
         ]
       },

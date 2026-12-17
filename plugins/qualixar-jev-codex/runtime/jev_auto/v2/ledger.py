@@ -391,21 +391,42 @@ class SpendLedger:
         ).fetchall()
         ratios: list[float] = []
         by_mod_totals: dict[str, int] = {}
+        by_mod_ratios: dict[str, list[float]] = {}
+        histogram = {
+            "below_1_05": 0,
+            "1_05_to_1_50": 0,
+            "1_50_to_2_00": 0,
+            "above_2_00": 0,
+        }
         under_1_05 = 0
         for res_nano, set_nano, mod_json in rows:
             ratio = float(res_nano) / float(set_nano)
             ratios.append(ratio)
             if ratio < 1.05:
                 under_1_05 += 1
+                histogram["below_1_05"] += 1
+            elif ratio <= 1.50:
+                histogram["1_05_to_1_50"] += 1
+            elif ratio <= 2.00:
+                histogram["1_50_to_2_00"] += 1
+            else:
+                histogram["above_2_00"] += 1
+            dominant_mod = "text"
             if mod_json:
                 try:
                     parsed = json.loads(mod_json)
                     if isinstance(parsed, dict):
+                        non_text_best = ("", 0)
                         for mk, mv in parsed.items():
                             if isinstance(mv, int) and not isinstance(mv, bool):
                                 by_mod_totals[str(mk)] = by_mod_totals.get(str(mk), 0) + mv
+                                if str(mk) != "text" and mv > non_text_best[1]:
+                                    non_text_best = (str(mk), mv)
+                        if non_text_best[0]:
+                            dominant_mod = non_text_best[0]
                 except ValueError:
                     pass
+            by_mod_ratios.setdefault(dominant_mod, []).append(ratio)
         ratios.sort()
         if not ratios:
             return {
@@ -416,9 +437,22 @@ class SpendLedger:
                 "below_1_05_count": 0,
                 "alert_below_1_05": False,
                 "billed_tokens_by_modality": {},
+                "by_modality_ratios": {},
+                "ratio_histogram": histogram,
             }
         mid = len(ratios) // 2
         median = ratios[mid] if len(ratios) % 2 == 1 else 0.5 * (ratios[mid - 1] + ratios[mid])
+        per_mod_summary: dict[str, dict[str, Any]] = {}
+        for mk, rlist in sorted(by_mod_ratios.items()):
+            rlist.sort()
+            m_mid = len(rlist) // 2
+            m_med = rlist[m_mid] if len(rlist) % 2 == 1 else 0.5 * (rlist[m_mid - 1] + rlist[m_mid])
+            per_mod_summary[mk] = {
+                "count": len(rlist),
+                "min_ratio": round(rlist[0], 4),
+                "median_ratio": round(m_med, 4),
+                "max_ratio": round(rlist[-1], 4),
+            }
         return {
             "settled_count": len(ratios),
             "min_ratio": round(ratios[0], 4),
@@ -427,6 +461,8 @@ class SpendLedger:
             "below_1_05_count": under_1_05,
             "alert_below_1_05": under_1_05 > 0,
             "billed_tokens_by_modality": by_mod_totals,
+            "by_modality_ratios": per_mod_summary,
+            "ratio_histogram": histogram,
         }
 
     def reservation_honesty_telemetry(self, *, month: str | None = None, now: float | None = None) -> dict[str, Any]:
@@ -714,9 +750,13 @@ def _raise_busy(exc: sqlite3.OperationalError) -> None:
 
 
 def _lock_file(path: Path) -> None:
-    if os.name == "nt" or not path.exists() or path.is_symlink():
+    if os.name == "nt" or path.is_symlink():
         return
-    path.chmod(0o600)
+    try:
+        if path.exists():
+            path.chmod(0o600)
+    except FileNotFoundError:
+        pass
 
 
 def _lock_sidecars(path: Path) -> None:

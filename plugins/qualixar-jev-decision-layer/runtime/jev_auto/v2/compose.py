@@ -358,7 +358,7 @@ def evaluate_condition_k3(
             return K3.T if candidate == cond["value"] else K3.F
         return K3.T if candidate in cond["values"] else K3.F
 
-    if op == "score_tail_ge":
+    if op in ("score_tail_ge", "score_tail_le"):
         gate = score_gates.get(cond["question"])
         if not isinstance(gate, Mapping) or not gate.get("passed"):
             return K3.U
@@ -367,6 +367,17 @@ def evaluate_condition_k3(
             return K3.U
         cut = int(cond["cut"])
         m_min = float(cond.get("m_min", 0.80))
+        if op == "score_tail_le":
+            # Lower-tail mass sum_{k <= cut} p_k equals upper-tail mass on reversed distribution at cut' = (K-1) - cut.
+            rev_probs = list(reversed(probs))
+            rev_cut = (len(probs) - 1) - cut
+            return score_signal_k3(
+                rev_probs,
+                rev_cut,
+                m_min,
+                min_c_mad=gate.get("min_c_mad"),
+                min_c_var=gate.get("min_c_var"),
+            )
         return score_signal_k3(
             probs,
             cut,
@@ -439,6 +450,7 @@ def compose_decision(
     *,
     facts: Mapping[str, Any] | None = None,
     calibration_status: str | None = None,
+    certified_threshold: float | None = None,
 ) -> dict[str, Any]:
     """Compose a typed, fail-closed v2 decision inside the broker before any compaction."""
     eff_facts = dict(facts or {})
@@ -569,7 +581,8 @@ def compose_decision(
             }
         resolved_action = action_spec
 
-    # 5. Calibration cap: uncertified recipes NEVER release actions
+    # 5. Calibration cap: uncertified recipes NEVER release actions, and certified
+    # recipes enforce their persisted LTT threshold (tau_star) at runtime.
     capped = False
     final_action = resolved_action
     status = "DECIDED"
@@ -578,6 +591,18 @@ def compose_decision(
         final_action = "verify" if "verify" in allowed_actions else "abstain"
         status = "CAPPED_UNCERTIFIED"
         reasons.append(f"RELEASE_CAPPED_BY_CALIBRATION:{eff_cal_status}")
+    elif (
+        matched_rule["kind"] == "release"
+        and eff_cal_status == CALIBRATION_STATUS_CERTIFIED
+        and certified_threshold is not None
+    ):
+        tau = float(certified_threshold)
+        gov = min(release_question_probs.values()) if release_question_probs else None
+        if gov is None or gov < tau:
+            capped = True
+            final_action = "verify" if "verify" in allowed_actions else "abstain"
+            status = "CAPPED_BELOW_THRESHOLD"
+            reasons.append(f"RELEASE_BELOW_CERTIFIED_THRESHOLD:{tau:.4f}")
 
     return {
         "status": status,

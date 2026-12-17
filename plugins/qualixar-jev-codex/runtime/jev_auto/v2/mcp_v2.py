@@ -38,8 +38,8 @@ from .pack_glue import prepare_recipe_inputs
 from .providers_v2 import select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
 from .router import decide_route
-from .runner import run_v2_recipe
-from .schema import load_overlay_packs, validate_v2_recipe
+from .runner import run_v2_multi_item, run_v2_recipe
+from .schema import compile_frozen_pack, load_overlay_packs, validate_v2_recipe
 from .user_policy import (
     DEFAULT_MONTHLY_CAP_USD,
     check_media_egress,
@@ -167,6 +167,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "facts": {"type": "object"},
                     "files": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
                     "media_uri": {"type": "string", "minLength": 8, "maxLength": 4096},
+                    "items": {"type": "array", "minItems": 1, "maxItems": 100},
                     "data_classification": dc,
                     "workspace_path": wp,
                     "untrusted_content": {"type": ["string", "object", "array"]},
@@ -280,6 +281,23 @@ def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
     if raw.get("gates"):
         out["gates"] = list(raw["gates"])
+    rid = str(raw.get("recipe_id") or "")
+    include_evidence = rid.startswith(("media.", "slm."))
+    if include_evidence and isinstance(raw.get("question_probs"), Mapping) and raw["question_probs"]:
+        out["question_probs"] = {
+            str(k): round(float(v), 4)
+            for k, v in raw["question_probs"].items()
+            if isinstance(v, (int, float))
+        }
+    usage = raw.get("usage")
+    if include_evidence and isinstance(usage, Mapping) and usage:
+        compact_usage: dict[str, Any] = {}
+        if isinstance(usage.get("input_tokens"), int):
+            compact_usage["input_tokens"] = usage["input_tokens"]
+        if isinstance(usage.get("by_modality"), Mapping):
+            compact_usage["by_modality"] = dict(usage["by_modality"])
+        if compact_usage:
+            out["usage"] = compact_usage
     _forward_approval(raw, out)
     return out
 
@@ -309,11 +327,7 @@ def _compact_route_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         out["missing_args"] = missing
     if raw.get("status"):
         out["status"] = raw["status"]
-    if raw.get("approval_id"):
-        out["approval_id"] = raw["approval_id"]
-        if raw.get("status") == "ASK_HUMAN" or raw.get("mode") == "MUST_ASK":
-            if raw.get("approval_url"):
-                out["approval_url"] = raw["approval_url"]
+    _forward_approval(raw, out)
     return out
 
 
@@ -436,19 +450,43 @@ def dispatch_v2(
     if name == "decide_route":
         req_approval_id = clean.get("approval_id")
         provided_args = dict(clean.get("provided_args") or {})
+        route_data_class = clean.get("data_classification", default_class)
+        route_policy_fp = digest({
+            "enabled": eff_policy.get("enabled"),
+            "cloud_providers_enabled": sorted(str(p) for p in eff_policy.get("cloud_providers_enabled", ())),
+            "monthly_cap_usd": eff_policy.get("monthly_cap_usd"),
+        })
+        route_candidates_sig = digest(
+            sorted(
+                (
+                    str(c.get("id", "")),
+                    str(c.get("description", "")),
+                    tuple(sorted(str(a) for a in (c.get("required_args") or ()))),
+                )
+                for c in clean["candidates"]
+                if isinstance(c, Mapping)
+            )
+        )
+        route_bound_extra = {
+            "need_sha256": digest(clean["need"]),
+            "candidates_sha256": route_candidates_sig,
+            "provided_args_sha256": digest(provided_args),
+            "context_sha256": digest(clean.get("context_summary") or ""),
+            "policy_fingerprint": route_policy_fp,
+        }
         route_choice_digest = compute_request_digest(
             kind="shortlist",
             recipe_id="router.frozen16q",
-            data_classification=clean.get("data_classification", default_class),
+            data_classification=route_data_class,
             workspace_path=str(workspace_path) if workspace_path else None,
-            extra={"need_sha256": digest(clean["need"])},
+            extra=route_bound_extra,
         )
         route_args_digest = compute_request_digest(
             kind="must_ask",
             recipe_id="router.frozen16q",
-            data_classification=clean.get("data_classification", default_class),
+            data_classification=route_data_class,
             workspace_path=str(workspace_path) if workspace_path else None,
-            extra={"need_sha256": digest(clean["need"])},
+            extra=route_bound_extra,
         )
         pass_egress_approval_id = req_approval_id
         if req_approval_id is not None:
@@ -585,6 +623,19 @@ def dispatch_v2(
             "reasons": ["MEDIA_REQUIRED"],
         })
 
+    if clean.get("items") is not None:
+        return run_v2_multi_item(
+            recipe,
+            clean["items"],
+            data_classification=data_class,
+            workspace_path=workspace_path,
+            base=base,
+            gd2_client=gd2_client,
+            spend_ledger=s_ledger,
+            calibration_ledger=c_ledger,
+            policy_override=eff_policy,
+        )
+
     prepared: dict[str, Any] | None = None
     if not has_any_media:
         prepared = prepare_recipe_inputs(recipe, clean["input"], (), clean.get("facts"), eff_policy)
@@ -602,7 +653,8 @@ def dispatch_v2(
         laya_socket_path=laya_socket_path,
     )
 
-    # Egress is decided before any media is read or any provider is called.
+    # Egress is decided before any media upload or provider call; compute local SHA-256 content hashes
+    # so HMAC approvals bind strictly to exact file contents, shape_sha256, input text, and policy.
     egress = check_media_egress(
         eff_policy,
         data_classification=data_class,
@@ -610,15 +662,36 @@ def dispatch_v2(
         media_present=has_any_media,
     )
     run_approval_id = clean.get("approval_id")
+    import hashlib as _hashlib
+
     media_file_descriptors = []
     for fpath in validated_files:
+        p = Path(fpath)
+        fsize = 0
+        fsha = ""
         try:
-            fsize = Path(fpath).stat().st_size
+            fsize = p.stat().st_size
+            h = _hashlib.sha256()
+            with p.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            fsha = h.hexdigest()
         except OSError:
-            fsize = 0
-        media_file_descriptors.append({"path": fpath, "size_bytes": int(fsize)})
+            pass
+        media_file_descriptors.append({"path": fpath, "size_bytes": int(fsize), "sha256": fsha})
     if media_uri:
-        media_file_descriptors.append({"path": str(media_uri), "size_bytes": 0})
+        media_file_descriptors.append({"path": str(media_uri), "size_bytes": 0, "sha256": digest(str(media_uri))})
+
+    pre_compiled = compile_frozen_pack(recipe, state=clean["input"])
+    policy_fp = digest({
+        "enabled": eff_policy.get("enabled"),
+        "media_egress": eff_policy.get("media_egress"),
+        "cloud_providers_enabled": sorted(str(p) for p in eff_policy.get("cloud_providers_enabled", ())),
+        "monthly_cap_usd": eff_policy.get("monthly_cap_usd"),
+    })
 
     approved_egress = False
     if not egress["allowed"]:
@@ -627,11 +700,17 @@ def dispatch_v2(
             req_digest = compute_request_digest(
                 kind=kind,
                 recipe_id=recipe["id"],
+                shape_sha256=pre_compiled["shape_sha256"],
                 data_classification=data_class,
                 provider=selected_provider,
                 media_files=media_file_descriptors,
                 workspace_path=str(workspace_path) if workspace_path else None,
-                extra={"media_present": has_any_media},
+                extra={
+                    "media_present": has_any_media,
+                    "input_sha256": digest(clean["input"]),
+                    "untrusted_sha256": digest(clean.get("untrusted_content")) if clean.get("untrusted_content") is not None else None,
+                    "policy_fingerprint": policy_fp,
+                },
             )
             if run_approval_id is not None:
                 a_store.verify_and_consume(run_approval_id, req_digest)
@@ -646,6 +725,7 @@ def dispatch_v2(
                     request_digest=req_digest,
                     summary={
                         "recipe_id": recipe["id"],
+                        "shape_sha256": pre_compiled["shape_sha256"],
                         "provider": selected_provider,
                         "data_classification": data_class,
                         "media_present": has_any_media,
@@ -677,6 +757,7 @@ def dispatch_v2(
             clean.get("facts"),
             eff_policy,
             media_uri=media_uri,
+            defer_upload=True,
         )
         if prepared["media_required_missing"]:
             return _media_missing()
@@ -696,6 +777,8 @@ def dispatch_v2(
         facts=prepared["facts"],
         media_parts=prepared["media_parts"] or None,
         media_metadata=prepared["media_metadata"] if prepared["media_parts"] else None,
+        media_descriptors=prepared.get("media_descriptors"),
+        media_materializer=prepared.get("materialize_media_parts"),
         data_classification=data_class,
         provider=selected_provider,
         workspace_path=workspace_path,
@@ -805,9 +888,8 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                 row = store.get_approval(aid)
                 if row is None:
                     raise AutoError("MCP_RESOURCE_NOT_FOUND")
-                console_base = os.environ.get("DECISION_CONSOLE_URL") or "http://127.0.0.1:0"
                 html_doc = render_ui_approval_widget(
-                    row, console_url=f"{console_base.rstrip('/')}/v2/approvals/{aid}"
+                    row, console_url=store.approval_launch_url(aid)
                 )
                 result = {
                     "contents": [
@@ -831,7 +913,27 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                         store = ApprovalStore(resolve_approvals_db_path(base))
                         row = store.get_approval(str(output["approval_id"]))
                         if row is not None:
-                            output = {**output, "elicitation_hint": build_elicitation_request(row)}
+                            elicit_payload = build_elicitation_request(row)
+                            if os.environ.get("DECISION_LAYER_MCP_ACTIVE_ELICITATION") == "1":
+                                elicit_id = f"elicit-{row['approval_id']}"
+                                print(
+                                    canonical({
+                                        "jsonrpc": "2.0",
+                                        "id": elicit_id,
+                                        "method": elicit_payload["method"],
+                                        "params": elicit_payload["params"],
+                                    }).decode(),
+                                    flush=True,
+                                )
+                                reply_line = sys.stdin.buffer.readline(512_001)
+                                if reply_line:
+                                    try:
+                                        elicit_resp = decode(reply_line)
+                                        if isinstance(elicit_resp, Mapping) and elicit_resp.get("id") == elicit_id:
+                                            output = {**output, "elicitation_response": elicit_resp.get("result")}
+                                    except Exception:
+                                        pass
+                            output = {**output, "elicitation_hint": elicit_payload}
                     result = {"content": [{"type": "text", "text": canonical(output).decode()}], "isError": False}
                 except Exception as err:
                     safe = str(err) if isinstance(err, AutoError) else "DECISION_TOOL_UNAVAILABLE"

@@ -67,6 +67,7 @@ def default_user_policy() -> dict[str, Any]:
         "deny_globs": list(DEFAULT_SECRET_GLOBS),
         "deny_paths": [],
         "allow_paths": [],
+        "allow_files_api_upload": False,
         "overlay_packs_dir": str(Path.home() / DEFAULT_OVERLAY_DIR_NAME),
     }
 
@@ -132,6 +133,10 @@ def validate_user_policy(policy: Any) -> dict[str, Any]:
     for list_field in ("deny_globs", "deny_paths", "allow_paths"):
         if not _is_valid_string_list(policy.get(list_field)):
             raise AutoError("USER_POLICY_INVALID")
+
+    allow_upload = policy.get("allow_files_api_upload", False)
+    if not isinstance(allow_upload, bool):
+        raise AutoError("USER_POLICY_INVALID")
 
     overlay_dir = policy.get("overlay_packs_dir")
     if (

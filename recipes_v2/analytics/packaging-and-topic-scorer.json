@@ -110,9 +110,10 @@
       "id": "restrain_packaging_weak",
       "kind": "restrain",
       "when": {
-        "op": "score_le",
+        "op": "score_tail_le",
         "question": "q_packaging_strength",
-        "threshold": 1.5
+        "cut": 1,
+        "m_min": 0.75
       },
       "action": "rework_packaging",
       "reason": "PACKAGING_WEAK"

@@ -43,10 +43,11 @@ def generate_glitch_clip(out_path: Path, *, allow_stub_fallback: bool = True) ->
             ffmpeg,
             "-y",
             "-f", "lavfi",
-            "-i", "testsrc2=size=640x360:rate=60:duration=3",
+            "-i", "color=c=#2563EB:size=640x360:rate=60:duration=3",
             "-f", "lavfi",
             "-i", "sine=frequency=440:duration=3",
-            "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,0.80,1.15)'",
+            "-vf", "drawbox=x='100+120*t':y=120:w=120:h=120:color=white@1.0:t=fill,drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,0.80,1.25)'",
+            "-af", "loudnorm=I=-14:TP=-2.0:LRA=7",
             "-c:v", "libx264",
             "-pix_fmt", "yuv420p",
             "-c:a", "aac",
@@ -76,17 +77,20 @@ class _StubGlitchGD2:
             elif "sentinel" in qid and "neg" in qid:
                 answers[qid] = {"type": "noul", "noul": 0.01}
             elif q["type"] == "noul":
-                is_defect = any(tok in qid.lower() for tok in ("glitch", "defect", "artifact", "black", "drop", "tpi"))
-                answers[qid] = {"type": "noul", "noul": 0.97 if is_defect else 0.12}
+                is_glitch = "glitch" in qid.lower()
+                is_positive = any(tok in qid.lower() for tok in ("legible", "clean", "sustained"))
+                answers[qid] = {"type": "noul", "noul": 0.97 if is_glitch else (0.90 if is_positive else 0.05)}
             elif q["type"] == "choice":
                 opts = list(q["criteria"].keys()) if isinstance(q["criteria"], dict) else list(q["criteria"])
                 probs = {k: (0.92 if i == 0 else 0.08 / max(1, len(opts) - 1)) for i, k in enumerate(opts)}
                 answers[qid] = {"type": "choice", "choice": opts[0], "probabilities": probs, "confidence": 0.92}
             elif q["type"] == "score":
                 levels = len(q["criteria"])
-                probs = {str(i): (0.95 if i == 0 else 0.05 / max(1, levels - 1)) for i in range(levels)}
+                # Consistent polarity twins for a glitched clip: low positive quality (1), high defect severity (3)
+                target_bucket = (levels - 2) if qid.endswith("_neg") else (1 if qid.endswith("_pos") else levels - 1)
+                probs = {str(i): (0.92 if i == target_bucket else 0.08 / max(1, levels - 1)) for i in range(levels)}
                 score = sum(int(k) * v for k, v in probs.items())
-                answers[qid] = {"type": "score", "score": score, "probabilities": probs, "confidence": 0.95}
+                answers[qid] = {"type": "score", "score": score, "probabilities": probs, "confidence": 0.92}
         # Realistic billed tokens matching live GD2 breakdown (~3,329 tokens for 3s 8fps low-res reel)
         return {
             "provider": GD2_MODEL,
@@ -119,7 +123,13 @@ def run_harness(*, mode: str = "stub", archive_path: Path | None = None) -> dict
                 "recipe": "media.reel-qa",
                 "input": "Inspect the 0-3s opening hook for any visual glitch, black frames, or abrupt frame drops.",
                 "files": [str(clip)],
-                "facts": {"duration_seconds": 3.0},
+                "facts": {
+                    "duration_seconds": 3.0,
+                    "ocr_boxes": [],
+                    "opening_blink_detected": False,
+                    "safe_zone_violation": False,
+                    "polarity_twin_failed": False,
+                },
             },
             base=tmp,
             gd2_client=client,
@@ -128,8 +138,12 @@ def run_harness(*, mode: str = "stub", archive_path: Path | None = None) -> dict
         )
         honesty = spend.reservation_honesty_telemetry()
         ratio = honesty.get("median_ratio")
-        ratio_ok = ratio is not None and 1.05 <= float(ratio) <= 2.5
-        media_forwarded = True
+        # Locked acceptance interval [1.05, 2.00]
+        ratio_ok = ratio is not None and 1.05 <= float(ratio) <= 2.0
+        q_probs = res.get("question_probs") or {}
+        defect_prob = q_probs.get("q_hook_visual_glitch")
+        defect_detected = isinstance(defect_prob, (int, float)) and float(defect_prob) >= 0.95
+        by_mod = (res.get("usage") or {}).get("by_modality") or {}
         if isinstance(client, _StubGlitchGD2):
             parts = client.last_media_parts or []
             media_forwarded = bool(
@@ -137,12 +151,25 @@ def run_harness(*, mode: str = "stub", archive_path: Path | None = None) -> dict
                 and parts[0].get("type") == "video"
                 and parts[0].get("processing", {}).get("type") == "static"
                 and parts[0].get("processing", {}).get("fps") == 8.0
+                and int(by_mod.get("image", 0)) > 0
             )
+        else:
+            # In live mode, verify native video frames were actually billed by GD2.
+            media_forwarded = int(by_mod.get("image", 0)) > 0
+        action_ok = res.get("action") in ("fix_hook", "fix_visuals", "fix_audio")
         report = {
-            "ok": bool(media_forwarded and res.get("receipt_sha256") and ratio_ok),
+            "ok": bool(
+                media_forwarded
+                and res.get("receipt_sha256")
+                and ratio_ok
+                and defect_detected
+                and action_ok
+            ),
             "mode": mode,
             "clip": clip_meta,
             "result": res,
+            "defect_probability": defect_prob,
+            "defect_detected": defect_detected,
             "media_forwarded": media_forwarded,
             "honesty_telemetry": honesty,
             "ratio_in_expected_band": ratio_ok,

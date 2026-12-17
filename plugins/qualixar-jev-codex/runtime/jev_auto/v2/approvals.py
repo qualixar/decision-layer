@@ -8,23 +8,31 @@ digest. No tool argument can self-grant approval.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import hashlib
 import hmac
 import html
+import json
 import os
 import secrets
+import socket
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
 
 from ..common import AutoError, canonical, decode, digest, home_root, private_dir, trusted_path
 
 DEFAULT_APPROVALS_DB = "approvals.sqlite3"
 DEFAULT_APPROVAL_TTL_SECONDS = 600.0
+CONSOLE_RUNTIME_FILENAME = "console_runtime.json"
 _HMAC_KEY_BYTES = 32
+_AUTO_CONSOLE_LOCK = threading.Lock()
+_AUTO_CONSOLES: dict[Path, Any] = {}
 
 APPROVAL_KINDS = frozenset({
     "egress_ask",
@@ -71,6 +79,112 @@ def resolve_approvals_db_path(base: Path | str | None = None) -> Path:
     return root / DEFAULT_APPROVALS_DB
 
 
+def _is_loopback_port_open(base_url: str) -> bool:
+    try:
+        parsed = urlparse(base_url)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port or parsed.port <= 0:
+            return False
+        with socket.create_connection(("127.0.0.1", int(parsed.port)), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def discover_console_base_url(state_base: Path | str | None = None) -> str | None:
+    """Discover a live loopback Decision Console from `<state_base>/console_runtime.json`."""
+    root = Path(state_base).expanduser().absolute() if state_base is not None else home_root()
+    rt = root / CONSOLE_RUNTIME_FILENAME
+    if not rt.is_file() or rt.is_symlink():
+        return None
+    try:
+        data = json.loads(rt.read_text(encoding="utf-8"))
+        base_url = str(data.get("base_url") or "").rstrip("/")
+        pid = int(data.get("pid") or 0)
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return None
+        if base_url and _is_loopback_port_open(base_url):
+            return base_url
+    except Exception:
+        return None
+    return None
+
+
+def _shutdown_auto_consoles() -> None:
+    with _AUTO_CONSOLE_LOCK:
+        servers = list(_AUTO_CONSOLES.values())
+        _AUTO_CONSOLES.clear()
+    for srv in servers:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+
+
+atexit.register(_shutdown_auto_consoles)
+
+
+def ensure_loopback_console(state_base: Path | str | None = None) -> str | None:
+    """Discover or lazily start an authenticated loopback Decision Console bound to `127.0.0.1:<port>`."""
+    root = Path(state_base).expanduser().absolute() if state_base is not None else home_root()
+    found = discover_console_base_url(root)
+    if found:
+        return found
+    if os.environ.get("DECISION_CONSOLE_NO_AUTOSTART") == "1":
+        return None
+    with _AUTO_CONSOLE_LOCK:
+        existing = _AUTO_CONSOLES.get(root)
+        if existing is not None:
+            url = f"http://127.0.0.1:{existing.server_port}"
+            if _is_loopback_port_open(url):
+                return url
+            try:
+                existing.server_close()
+            except Exception:
+                pass
+            _AUTO_CONSOLES.pop(root, None)
+        try:
+            from src.adl.api.setup_server import SetupController, SetupServer
+
+            private_dir(root)
+            controller = SetupController(root)
+            server = SetupServer(("127.0.0.1", 0), controller, state_base=root)
+            if root != home_root().expanduser().absolute():
+                server.console.credential_store = None
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.1},
+                daemon=True,
+                name="qdl-auto-console",
+            )
+            thread.start()
+            _AUTO_CONSOLES[root] = server
+            return f"http://127.0.0.1:{server.server_port}"
+        except Exception:
+            return None
+
+
+def resolve_console_base_url(
+    *,
+    console_base_url: str | None = None,
+    state_base: Path | str | None = None,
+) -> str:
+    """Resolve a live loopback Decision Console base URL (never returns port 0)."""
+    for candidate in (console_base_url, os.environ.get("DECISION_CONSOLE_URL")):
+        if isinstance(candidate, str) and candidate.strip():
+            cleaned = candidate.strip().rstrip("/")
+            parsed = urlparse(cleaned)
+            if parsed.port != 0:
+                return cleaned
+    started = ensure_loopback_console(state_base)
+    if started:
+        return started.rstrip("/")
+    raise AutoError("DECISION_CONSOLE_UNAVAILABLE")
+
+
 def compute_request_digest(
     *,
     kind: str,
@@ -88,12 +202,13 @@ def compute_request_digest(
         (
             {
                 "path": str(item.get("path", "")),
-                "size_bytes": int(item.get("size_bytes", 0)),
+                "size_bytes": int(item.get("size_bytes", item.get("size", 0))),
+                "sha256": str(item.get("sha256", "")),
             }
             for item in media_files
             if isinstance(item, Mapping)
         ),
-        key=lambda x: (x["path"], x["size_bytes"]),
+        key=lambda x: (x["path"], x["size_bytes"], x["sha256"]),
     )
     payload = {
         "kind": str(kind),
@@ -327,8 +442,59 @@ class ApprovalStore:
                     granted_at REAL NOT NULL,
                     PRIMARY KEY (folder_path, provider)
                 );
+                CREATE TABLE IF NOT EXISTS used_launch_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    used_at REAL NOT NULL
+                );
                 """
             )
+
+    def mint_launch_token(self, approval_id: str) -> str:
+        """Mint an HMAC-bound single-use browser launch token for `/v2/approvals/<id>?t=...`."""
+        key = self._hmac_key()
+        return hmac.new(key, f"console-launch:{approval_id}".encode("utf-8"), hashlib.sha256).hexdigest()[:40]
+
+    def verify_and_consume_launch_token(self, approval_id: str, supplied: str, *, now: float | None = None) -> bool:
+        """Verify and consume a single-use per-approval console launch token."""
+        if not isinstance(approval_id, str) or not approval_id or not isinstance(supplied, str) or not supplied.isascii():
+            return False
+        row = self.get_approval(approval_id)
+        if row is None:
+            return False
+        ts = time.time() if now is None else float(now)
+        if ts > float(row["expires_at"]):
+            return False
+        expected = self.mint_launch_token(approval_id)
+        if not hmac.compare_digest(supplied.encode("ascii"), expected.encode("ascii")):
+            return False
+        tok_hash = hashlib.sha256(f"{approval_id}:{supplied}".encode("ascii")).hexdigest()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                seen = c.execute(
+                    "SELECT 1 FROM used_launch_tokens WHERE token_hash = ?",
+                    (tok_hash,),
+                ).fetchone()
+                if seen is not None:
+                    c.execute("ROLLBACK")
+                    return False
+                c.execute(
+                    "INSERT INTO used_launch_tokens(token_hash, used_at) VALUES (?, ?)",
+                    (tok_hash, ts),
+                )
+                c.execute("COMMIT")
+                return True
+            except Exception:
+                c.execute("ROLLBACK")
+                return False
+
+    def approval_launch_url(self, approval_id: str, *, console_base_url: str | None = None) -> str:
+        base_url = resolve_console_base_url(
+            console_base_url=console_base_url,
+            state_base=self.path.parent,
+        )
+        launch_tok = self.mint_launch_token(approval_id)
+        return f"{base_url}/v2/approvals/{approval_id}?t={launch_tok}"
 
     def _key_path(self) -> Path:
         return self.path.with_name(self.path.name + ".hmac.key")
@@ -412,7 +578,7 @@ class ApprovalStore:
             except Exception:
                 c.execute("ROLLBACK")
                 raise
-        base_url = (console_base_url or os.environ.get("DECISION_CONSOLE_URL") or "http://127.0.0.1:0").rstrip("/")
+        approval_url = self.approval_launch_url(approval_id, console_base_url=console_base_url)
         return {
             "approval_id": approval_id,
             "kind": kind,
@@ -424,7 +590,7 @@ class ApprovalStore:
             "created_at": ts,
             "expires_at": expires_at,
             "status": "pending",
-            "approval_url": f"{base_url}/v2/approvals/{approval_id}",
+            "approval_url": approval_url,
             "ui_resource": f"ui://qualixar-decision/approval/{approval_id}",
         }
 

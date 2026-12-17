@@ -208,6 +208,44 @@ class SetupServer(ThreadingHTTPServer):
         self.request_count = 0
         self.review: tuple[str, str, float] | None = None
         self._watch_stop = threading.Event()
+        self._runtime_file = self._register_console_runtime(state_base)
+
+    def _register_console_runtime(self, state_base: Path | None) -> Path | None:
+        if state_base is None:
+            return None
+        try:
+            root = Path(state_base).expanduser().absolute()
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            rt = root / "console_runtime.json"
+            payload = json.dumps({
+                "base_url": f"http://127.0.0.1:{self.server_port}",
+                "pid": os.getpid(),
+                "port": int(self.server_port),
+                "started_at": time.time(),
+            }).encode("utf-8")
+            old = os.umask(0o077)
+            try:
+                tmp = root / f".console_runtime.{os.getpid()}.{self.server_port}.tmp"
+                tmp.write_bytes(payload)
+                if os.name != "nt":
+                    tmp.chmod(0o600)
+                os.replace(tmp, rt)
+            finally:
+                os.umask(old)
+            return rt
+        except Exception:
+            return None
+
+    def server_close(self) -> None:
+        rt = getattr(self, "_runtime_file", None)
+        if isinstance(rt, Path) and rt.is_file():
+            try:
+                data = json.loads(rt.read_text(encoding="utf-8"))
+                if int(data.get("pid") or 0) == os.getpid() and int(data.get("port") or 0) == int(self.server_port):
+                    rt.unlink(missing_ok=True)
+            except Exception:
+                pass
+        super().server_close()
 
     @property
     def launch_path(self) -> str:
@@ -313,8 +351,8 @@ class _SetupHandler(BaseHTTPRequestHandler):
                 and self.server.setup_session.matches(session=values[0], csrf=self.server.setup_session.csrf))
 
     def _redeem_launch_link(self) -> bool:
-        """Accept only `/setup?t=<token>`, once. Anything else is not a launch link."""
-        _route, separator, query = self.path.partition("?")
+        """Accept `/setup?t=<token>` or `/v2/*?t=<token>`, once. Anything else is refused."""
+        route, separator, query = self.path.partition("?")
         if not separator:
             return False
         try:
@@ -322,7 +360,16 @@ class _SetupHandler(BaseHTTPRequestHandler):
         except ValueError:
             return False
         tokens = fields.get("t", [])
-        return set(fields) == {"t"} and len(tokens) == 1 and self.server.redeem_launch_token(tokens[0])
+        if set(fields) != {"t"} or len(tokens) != 1:
+            return False
+        tok = tokens[0]
+        if self.server.redeem_launch_token(tok):
+            return True
+        if route.startswith("/v2/approvals/"):
+            aid = route[len("/v2/approvals/"):].strip("/")
+            if aid and hasattr(self.server.console, "verify_approval_launch_token"):
+                return bool(self.server.console.verify_approval_launch_token(aid, tok))
+        return False
 
     def _limited(self) -> bool:
         self.server.request_count += 1

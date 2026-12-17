@@ -25,13 +25,36 @@ from .compose import compose_decision
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .media import run_provenance_gate
-from .pack_glue import apply_trust_partitioning, post_process_verdict
+from .pack_glue import apply_trust_partitioning, post_process_verdict, recipe_requires_media
 from .providers_v2 import LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
 from .receipt import GENESIS_HASH, CalibrationLedger, build_receipt_v2, make_cell_id
-from .schema import compile_frozen_pack, enforce_envelope
+from .schema import compile_frozen_pack, compile_multi_item_pack, enforce_envelope
 from .user_policy import check_media_egress, resolve_effective_policy
 
 _HTTP_STATUS_RE = re.compile(r"^GD2_HTTP_(\d{3})\Z")
+
+
+def _conservative_question_token_bytes(compiled_questions: Mapping[str, Any]) -> int:
+    """Estimate conservative byte-equivalent tokens for structured recipe questions.
+
+    ASCII JSON instructions average ~3.1 bytes/token on GD2; halving ASCII bytes while
+    keeping non-ASCII UTF-8 bytes 1:1 maintains strict over-reservation (>=1.05x)
+    without pushing media calls above the 2.0x honesty ceiling.
+    """
+    raw = canonical(compiled_questions)
+    ascii_count = sum(1 for b in raw if b < 128)
+    non_ascii_count = len(raw) - ascii_count
+    return (ascii_count + 1) // 2 + non_ascii_count
+
+
+def _collect_confidence_drift_codes(answers: Mapping[str, Any]) -> list[str]:
+    codes: list[str] = []
+    for qid, ans in answers.items():
+        if isinstance(ans, Mapping):
+            code = ans.get("confidence_drift_code")
+            if isinstance(code, str) and code:
+                codes.append(f"{qid}:{code}")
+    return codes
 
 
 def select_provider(
@@ -96,8 +119,34 @@ def run_v2_recipe(
     console_base_url: str | None = None,
     laya_socket_path: Path | None = None,
     pre_gates: Sequence[str] = (),
+    media_descriptors: Sequence[Mapping[str, Any]] | None = None,
+    media_materializer: Any | None = None,
 ) -> dict[str, Any]:
     """Execute one adl.recipe.v2 decision end-to-end inside the broker."""
+    # 0. Shared media-required and detached-metadata guards (applies to MCP, IPC, and Python callers)
+    has_media = bool(media_parts) or (media_materializer is not None)
+    meta_preview = dict(media_metadata or {})
+    if not has_media and _has_media_metadata(meta_preview):
+        raise AutoError("MEDIA_METADATA_DETACHED")
+    if recipe_requires_media(recipe) and not has_media:
+        return {
+            "schema_version": "adl.recipe.v2",
+            "recipe_id": str(recipe.get("id", "")),
+            "version": str(recipe.get("version", "")),
+            "status": "ABSTAIN_MEDIA_REQUIRED",
+            "action": "abstain",
+            "raw_action": "abstain",
+            "matched_rule_id": None,
+            "calibration_status": str(recipe.get("status", "SPECIFICATION_NOT_MODEL_EVALUATED")),
+            "capped_by_calibration": False,
+            "reasons": ["MEDIA_REQUIRED"],
+            "provider": provider,
+            "model_requested": provider,
+            "model_served": None,
+            "receipt_sha256": None,
+            "execution_authorized": False,
+        }
+
     # 1. Policy resolution
     if policy_override is not None:
         policy = dict(policy_override)
@@ -105,8 +154,50 @@ def run_v2_recipe(
         binding = resolve_effective_policy(workspace_path, base=base)
         policy = dict(binding["policy"])
 
-    # 2. Invariant I3: Egress check strictly precedes provider selection/network call
-    has_media = bool(media_parts)
+    # Require untrusted_content when recipe declares untrusted_inputs
+    if recipe.get("untrusted_inputs") and untrusted_content is None:
+        return {
+            "status": "ABSTAIN_UNTRUSTED_CONTENT_REQUIRED",
+            "action": "abstain",
+            "raw_action": "abstain",
+            "reasons": ["UNTRUSTED_CONTENT_REQUIRED"],
+            "provider": provider,
+            "model_requested": provider,
+            "model_served": None,
+            "receipt_sha256": None,
+            "execution_authorized": False,
+        }
+
+    # Compose fenced s0+A+U state inside the runner whenever untrusted_content is supplied
+    if untrusted_content is not None:
+        clean_trusted_state = trusted_state_only if trusted_state_only is not None else state
+        effective_state: Any = _compose_fenced_state(clean_trusted_state, untrusted_content)
+    else:
+        clean_trusted_state = trusted_state_only
+        effective_state = state
+
+    # Pre-compile frozen pack (zero network) so approval digests bind to exact shape_sha256 and cost estimate
+    compiled = compile_frozen_pack(
+        recipe,
+        state=effective_state,
+        check_code=check_code,
+        dynamic_candidates=dynamic_candidates,
+    )
+    meta = dict(media_metadata or {})
+    if has_media and not _has_media_metadata(meta):
+        raise AutoError("MEDIA_METADATA_REQUIRED")
+    state_bytes = len(canonical(compiled["compiled_state"]))
+    q_token_bytes = _conservative_question_token_bytes(compiled["compiled_questions"])
+    est_tokens = estimate_modality_tokens(
+        text_bytes=state_bytes + q_token_bytes,
+        images=meta.get("images", ()),
+        videos=meta.get("videos", ()),
+        audio_seconds=meta.get("audio_seconds", ()),
+        pdfs=meta.get("pdfs", ()),
+        num_questions=1,
+    )
+
+    # 2. Invariant I3: Egress check strictly precedes provider selection / file upload / network call
     egress = check_media_egress(
         policy,
         data_classification=data_classification,
@@ -116,13 +207,32 @@ def run_v2_recipe(
     if not egress["allowed"]:
         if egress.get("action") == "ask":
             store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
+            media_sig = (
+                [dict(d) for d in media_descriptors]
+                if media_descriptors
+                else [{"count": len(media_parts or ()), "metadata": meta}]
+            )
+            policy_fp = digest({
+                "enabled": policy.get("enabled"),
+                "media_egress": policy.get("media_egress"),
+                "cloud_providers_enabled": sorted(str(p) for p in policy.get("cloud_providers_enabled", ())),
+                "monthly_cap_usd": policy.get("monthly_cap_usd"),
+            })
             req_digest = compute_request_digest(
                 kind="egress_ask" if has_media else "provider_folder",
-                recipe_id=str(recipe.get("id", "")),
+                recipe_id=compiled["recipe_id"],
+                shape_sha256=compiled["shape_sha256"],
                 data_classification=data_classification,
                 provider=provider,
                 workspace_path=str(workspace_path) if workspace_path else None,
-                extra={"media_present": has_media},
+                extra={
+                    "media_present": has_media,
+                    "state_sha256": digest(effective_state),
+                    "untrusted_sha256": digest(untrusted_content) if untrusted_content is not None else None,
+                    "media_descriptors": media_sig,
+                    "policy_fingerprint": policy_fp,
+                    "estimated_tokens": est_tokens,
+                },
             )
             approved_via_human = False
             if approval_id is not None:
@@ -135,15 +245,17 @@ def run_v2_recipe(
                     kind="egress_ask" if has_media else "provider_folder",
                     request_digest=req_digest,
                     summary={
-                        "recipe_id": str(recipe.get("id", "")),
+                        "recipe_id": compiled["recipe_id"],
+                        "shape_sha256": compiled["shape_sha256"],
                         "provider": provider,
                         "data_classification": data_classification,
                         "media_present": has_media,
+                        "estimated_tokens": est_tokens,
                         "reason": egress["reason"],
                     },
                     workspace_path=str(workspace_path) if workspace_path else None,
                     provider=provider,
-                    recipe_id=str(recipe.get("id", "")),
+                    recipe_id=compiled["recipe_id"],
                     console_base_url=console_base_url,
                 )
                 return {
@@ -173,35 +285,6 @@ def run_v2_recipe(
                 "execution_authorized": False,
             }
 
-    # Require untrusted_content when recipe declares untrusted_inputs
-    if recipe.get("untrusted_inputs") and untrusted_content is None:
-        return {
-            "status": "ABSTAIN_UNTRUSTED_CONTENT_REQUIRED",
-            "action": "abstain",
-            "raw_action": "abstain",
-            "reasons": ["UNTRUSTED_CONTENT_REQUIRED"],
-            "provider": provider,
-            "model_requested": provider,
-            "model_served": None,
-            "receipt_sha256": None,
-            "execution_authorized": False,
-        }
-
-    # Compose fenced s0+A+U state inside the runner when untrusted_content is supplied separately
-    if untrusted_content is not None and trusted_state_only is None:
-        clean_trusted_state = state
-        effective_state: Any = _compose_fenced_state(clean_trusted_state, untrusted_content)
-    else:
-        clean_trusted_state = trusted_state_only
-        effective_state = state
-
-    # 3. Compile frozen pack (shape_sha256 + twins + sentinels + Kleene normal form)
-    compiled = compile_frozen_pack(
-        recipe,
-        state=effective_state,
-        check_code=check_code,
-        dynamic_candidates=dynamic_candidates,
-    )
     cell_id = make_cell_id(
         compiled["recipe_id"],
         compiled["version"],
@@ -215,22 +298,13 @@ def run_v2_recipe(
         if calibration_ledger is not None
         else compiled["status"]
     )
-
-    # 4. Modality-aware spend reservation + 3D envelope check strictly BEFORE reservation/HTTP
-    meta = dict(media_metadata or {})
-    if has_media and not _has_media_metadata(meta):
-        raise AutoError("MEDIA_METADATA_REQUIRED")
-    # `text_bytes` already includes the serialized `compiled_questions`, so pass
-    # `num_questions=1` to avoid double-counting question text in the reservation.
-    text_bytes = len(canonical({"state": compiled["compiled_state"], "questions": compiled["compiled_questions"]}))
-    est_tokens = estimate_modality_tokens(
-        text_bytes=text_bytes,
-        images=meta.get("images", ()),
-        videos=meta.get("videos", ()),
-        audio_seconds=meta.get("audio_seconds", ()),
-        pdfs=meta.get("pdfs", ()),
-        num_questions=1,
+    certified_threshold = (
+        calibration_ledger.get_cell_threshold(cell_id)
+        if calibration_ledger is not None
+        else None
     )
+
+    # 4. 3D operational envelope check & spend reservation strictly BEFORE any file upload or HTTP call
     env_check = enforce_envelope(compiled, est_tokens_with_media=est_tokens)
 
     reservation_id: str | None = None
@@ -243,6 +317,20 @@ def run_v2_recipe(
         res = spend_ledger.reserve(request_id=req_id, estimated_tokens=est_tokens, category=category)
         reservation_id = res["reservation_id"]
 
+    # 4b. Materialize deferred large media uploads ONLY AFTER policy, egress, envelope & reservation pass
+    final_media_parts: list[Mapping[str, Any]] | None = list(media_parts) if media_parts else None
+    if media_materializer is not None:
+        try:
+            final_media_parts = list(media_materializer())
+        except AutoError as err:
+            if spend_ledger is not None and reservation_id is not None:
+                spend_ledger.settle(
+                    reservation_id,
+                    actual_input_tokens=None,
+                    http_sent=bool(getattr(err, "http_sent", False)),
+                )
+            raise
+
     # 5. Single-attempt provider evaluation (ZERO retries on malformed answers)
     if provider == LAYA_PROVIDER:
         client: Any = LayaV2Adapter(socket_path=laya_socket_path, base=base)
@@ -253,7 +341,7 @@ def run_v2_recipe(
         raw_res = client.evaluate(
             compiled["compiled_state"],
             compiled["compiled_questions"],
-            media_parts=list(media_parts) if media_parts else None,
+            media_parts=final_media_parts,
             allow_context=allow_context,
         )
     except AutoError as err:
@@ -305,6 +393,7 @@ def run_v2_recipe(
     if tp_applied:
         gates_run.append("trust_partitioned_offset_logits")
     recalibrated = False
+    recal_model = None
     if calibration_ledger is not None:
         recal_model = calibration_ledger.load_recalibration_model(cell_id)
         if recal_model is not None:
@@ -317,6 +406,7 @@ def run_v2_recipe(
         answers_for_compose,
         facts=facts,
         calibration_status=cal_status,
+        certified_threshold=certified_threshold,
     )
     verdict = post_process_verdict(
         recipe,
@@ -327,6 +417,9 @@ def run_v2_recipe(
         pre_gates=gates_run,
     )
     verdict["recalibrated"] = recalibrated
+    verdict["confidence_drift_codes"] = _collect_confidence_drift_codes(raw_res["answers"])
+    if verdict["confidence_drift_codes"]:
+        verdict["reasons"] = list(verdict["reasons"]) + ["CONFIDENCE_DRIFT_DETECTED"]
     rel_probs = verdict.get("release_question_probs") or {}
     if isinstance(rel_probs, Mapping) and rel_probs:
         verdict["governing_prob"] = min(float(v) for v in rel_probs.values())
@@ -353,11 +446,14 @@ def run_v2_recipe(
                 state=clean_state,
                 dynamic_candidates=dynamic_candidates,
             )
-            cf_text_bytes = len(
-                canonical({"state": cf_compiled["compiled_state"], "questions": cf_compiled["compiled_questions"]})
-            )
+            cf_state_bytes = len(canonical(cf_compiled["compiled_state"]))
+            cf_q_bytes = _conservative_question_token_bytes(cf_compiled["compiled_questions"])
             cf_est = estimate_modality_tokens(
-                text_bytes=cf_text_bytes,
+                text_bytes=cf_state_bytes + cf_q_bytes,
+                images=meta.get("images", ()),
+                videos=meta.get("videos", ()),
+                audio_seconds=meta.get("audio_seconds", ()),
+                pdfs=meta.get("pdfs", ()),
                 num_questions=1,
             )
             cf_res_id: str | None = None
@@ -377,15 +473,20 @@ def run_v2_recipe(
                 cf_res = client.evaluate(
                     cf_compiled["compiled_state"],
                     cf_compiled["compiled_questions"],
+                    media_parts=final_media_parts,
                     allow_context=allow_context,
                 )
             except AutoError as err:
-                if spend_ledger is not None and cf_res_id is not None:
-                    spend_ledger.settle(
-                        cf_res_id,
-                        actual_input_tokens=None,
-                        http_sent=bool(getattr(err, "http_sent", False)),
-                    )
+                if spend_ledger is not None:
+                    m_cf = _HTTP_STATUS_RE.match(str(err))
+                    if m_cf:
+                        spend_ledger.record_provider_error(status_code=int(m_cf.group(1)))
+                    if cf_res_id is not None:
+                        spend_ledger.settle(
+                            cf_res_id,
+                            actual_input_tokens=None,
+                            http_sent=bool(getattr(err, "http_sent", False)),
+                        )
                 raise
             if spend_ledger is not None and cf_res_id is not None:
                 spend_ledger.settle(
@@ -394,11 +495,24 @@ def run_v2_recipe(
                     http_sent=True,
                     by_modality=cf_res.get("usage", {}).get("by_modality"),
                 )
+            cf_answers = cf_res["answers"]
+            cf_answers, _ = apply_trust_partitioning(recipe, cf_answers)
+            if recal_model is not None:
+                cf_answers = recalibrate_noul_answers(cf_answers, recal_model)
             cf_verdict = compose_decision(
                 cf_compiled,
-                cf_res["answers"],
+                cf_answers,
                 facts=facts,
                 calibration_status=cal_status,
+                certified_threshold=certified_threshold,
+            )
+            cf_verdict = post_process_verdict(
+                recipe,
+                cf_verdict,
+                cf_answers,
+                facts=facts,
+                raw_input=clean_state,
+                pre_gates=gates_run,
             )
             return {
                 "action": str(cf_verdict["action"]),
@@ -466,11 +580,156 @@ def run_v2_recipe(
         "capped_by_calibration": verdict["capped_by_calibration"],
         "reasons": verdict["reasons"][:5],
         "gates": list(verdict.get("gates") or ()),
+        "question_probs": dict(verdict.get("release_question_probs") or {}),
+        "confidence_drift_codes": list(verdict.get("confidence_drift_codes") or ()),
         "provider": provider,
         "model_requested": raw_res.get("model_requested", GD2_MODEL),
         "model_served": raw_res.get("model_served"),
         "usage": raw_res.get("usage", {}),
         "elapsed_ms": raw_res.get("elapsed_ms"),
         "receipt_sha256": receipt["receipt_sha256"],
+        "execution_authorized": False,
+    }
+
+
+def run_v2_multi_item(
+    recipe: Mapping[str, Any],
+    items: Sequence[Any],
+    *,
+    data_classification: str = "internal-minimized",
+    provider: str = GD2_MODEL,
+    workspace_path: str | Path | None = None,
+    base: Path | None = None,
+    gd2_client: GD2Client | None = None,
+    spend_ledger: SpendLedger | None = None,
+    calibration_ledger: CalibrationLedger | None = None,
+    policy_override: Mapping[str, Any] | None = None,
+    check_code: str | None = None,
+    category: str = "analytics",
+) -> dict[str, Any]:
+    """Evaluate a multi-item offline pack (up to 100 user questions + 2 sentinels) in ONE GD2 HTTP call."""
+    if policy_override is not None:
+        policy = dict(policy_override)
+    else:
+        policy = dict(resolve_effective_policy(workspace_path, base=base)["policy"])
+
+    egress = check_media_egress(
+        policy,
+        data_classification=data_classification,
+        provider=provider,
+        media_present=False,
+    )
+    if not egress["allowed"]:
+        return {
+            "status": "ABSTAIN_EGRESS_BLOCKED",
+            "items": [],
+            "reasons": [egress["reason"]],
+            "execution_authorized": False,
+        }
+
+    compiled = compile_multi_item_pack(recipe, items, check_code=check_code)
+    state_bytes = len(canonical(compiled["compiled_state"]))
+    q_token_bytes = _conservative_question_token_bytes(compiled["compiled_questions"])
+    est_tokens = estimate_modality_tokens(text_bytes=state_bytes + q_token_bytes, num_questions=1)
+    enforce_envelope(compiled, est_tokens_with_media=est_tokens, interactive=False)
+
+    reservation_id: str | None = None
+    if spend_ledger is not None and provider == GD2_MODEL:
+        req_id = digest({
+            "recipe": compiled["recipe_id"],
+            "shape": compiled["shape_sha256"],
+            "check_code": compiled["check_code"],
+            "multi_item": len(items),
+        })[:24]
+        reservation_id = spend_ledger.reserve(
+            request_id=req_id,
+            estimated_tokens=est_tokens,
+            category=category,
+        )["reservation_id"]
+
+    client = gd2_client or GD2Client()
+    allow_context = data_classification != "public"
+    try:
+        raw_res = client.evaluate(
+            compiled["compiled_state"],
+            compiled["compiled_questions"],
+            allow_context=allow_context,
+        )
+    except AutoError as err:
+        if spend_ledger is not None:
+            m = _HTTP_STATUS_RE.match(str(err))
+            if m:
+                spend_ledger.record_provider_error(status_code=int(m.group(1)))
+            if reservation_id is not None:
+                spend_ledger.settle(
+                    reservation_id,
+                    actual_input_tokens=None,
+                    http_sent=bool(getattr(err, "http_sent", False)),
+                )
+        raise
+
+    if spend_ledger is not None and reservation_id is not None:
+        spend_ledger.settle(
+            reservation_id,
+            actual_input_tokens=raw_res.get("usage", {}).get("input_tokens"),
+            http_sent=True,
+            by_modality=raw_res.get("usage", {}).get("by_modality"),
+        )
+
+    answers = raw_res["answers"]
+    from .compose import verify_sentinels
+
+    sent = verify_sentinels(answers)
+    per_item: list[dict[str, Any]] = []
+    for idx in range(len(items)):
+        prefix = f"i{idx:03d}_"
+        item_answers = {
+            qid[len(prefix):]: ans
+            for qid, ans in answers.items()
+            if qid.startswith(prefix)
+        }
+        per_item.append({"index": idx, "answers": item_answers})
+
+    status = "DECIDED" if sent["passed"] else "ABSTAIN_SENTINEL_FAILED"
+    verdict = {
+        "action": "batch_scored" if sent["passed"] else "abstain",
+        "raw_action": "batch_scored",
+        "status": status,
+        "matched_rule_id": "multi_item_pack",
+        "calibration_status": str(recipe.get("status", "SPECIFICATION_NOT_MODEL_EVALUATED")),
+        "capped_by_calibration": False,
+        "sentinel_failed": not sent["passed"],
+        "confidence_drift_codes": _collect_confidence_drift_codes(answers),
+        "reasons": [] if sent["passed"] else [sent["reason"]],
+    }
+    receipt_sha: str | None = None
+    if calibration_ledger is not None:
+        rec = calibration_ledger.append_receipt(
+            recipe_id=compiled["recipe_id"],
+            version=compiled["version"],
+            shape_sha256=compiled["shape_sha256"],
+            provider=provider,
+            model_requested=raw_res.get("model_requested", GD2_MODEL),
+            model_served=raw_res.get("model_served"),
+            verdict=verdict,
+            usage=raw_res.get("usage"),
+            elapsed_ms=raw_res.get("elapsed_ms"),
+            data_classification=data_classification,
+        )
+        receipt_sha = rec["receipt_sha256"]
+
+    return {
+        "schema_version": "adl.recipe.v2",
+        "recipe_id": compiled["recipe_id"],
+        "shape_sha256": compiled["shape_sha256"],
+        "status": status,
+        "item_count": len(items),
+        "user_question_count": compiled["user_question_count"],
+        "total_question_count": compiled["envelope"]["num_questions"],
+        "sentinels": sent,
+        "items": per_item if sent["passed"] else [],
+        "usage": raw_res.get("usage", {}),
+        "elapsed_ms": raw_res.get("elapsed_ms"),
+        "receipt_sha256": receipt_sha,
         "execution_authorized": False,
     }

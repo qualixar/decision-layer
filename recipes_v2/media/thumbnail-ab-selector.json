@@ -132,14 +132,16 @@
             "op": "all",
             "conditions": [
               {
-                "op": "score_le",
+                "op": "score_tail_le",
                 "question": "q_thumb_quality_pos",
-                "threshold": 1.2
+                "cut": 1,
+                "m_min": 0.75
               },
               {
-                "op": "score_le",
+                "op": "score_tail_le",
                 "question": "q_thumb_quality_neg",
-                "threshold": 1.2
+                "cut": 1,
+                "m_min": 0.75
               }
             ]
           }
@@ -207,9 +209,10 @@
       "id": "restrain_quality_low",
       "kind": "restrain",
       "when": {
-        "op": "score_le",
+        "op": "score_tail_le",
         "question": "q_thumb_quality_pos",
-        "threshold": 1.5
+        "cut": 1,
+        "m_min": 0.75
       },
       "action": "redesign_thumbnail",
       "reason": "THUMBNAIL_QUALITY_LOW"
@@ -267,9 +270,10 @@
             "m_min": 0.75
           },
           {
-            "op": "score_le",
+            "op": "score_tail_le",
             "question": "q_thumb_quality_neg",
-            "threshold": 1.5
+            "cut": 1,
+            "m_min": 0.75
           }
         ]
       },
@@ -334,9 +338,10 @@
             "m_min": 0.75
           },
           {
-            "op": "score_le",
+            "op": "score_tail_le",
             "question": "q_thumb_quality_neg",
-            "threshold": 1.0
+            "cut": 1,
+            "m_min": 0.75
           }
         ]
       },

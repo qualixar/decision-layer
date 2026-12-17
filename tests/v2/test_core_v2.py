@@ -98,7 +98,7 @@ def _sample_v2_recipe(*, status: str = "CERTIFIED") -> dict:
                     "conditions": [
                         {"op": "noul_ge", "question": "q_safe", "threshold": 0.80},
                         {"op": "choice_accepted", "question": "q_route"},
-                        {"op": "score_ge", "question": "q_quality", "threshold": 2.0},
+                        {"op": "score_ge", "question": "q_quality", "threshold": 2.0, "legacy_expected_value": True},
                     ],
                 },
                 "action": "$pick.q_route",

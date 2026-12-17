@@ -188,8 +188,8 @@ def build_pdf_document_part(
 
 
 def validate_media_uri(uri: str) -> dict[str, str]:
-    """Validate an external media URI (YouTube or signed HTTPS only; blocks SSRF/local/file)."""
-    from urllib.parse import urlparse
+    """Validate an external media URI (YouTube, Gemini Files API, or signed HTTPS only; blocks SSRF/local/file)."""
+    from urllib.parse import parse_qs, urlparse
     import ipaddress
 
     if not isinstance(uri, str) or not uri.strip() or len(uri) > 4096 or "\x00" in uri:
@@ -207,9 +207,18 @@ def validate_media_uri(uri: str) -> dict[str, str]:
     except ValueError:
         pass
     is_youtube = host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be")
+    is_gemini_files = host == "generativelanguage.googleapis.com" and "/files/" in parsed.path
+    if not is_youtube and not is_gemini_files:
+        qs = {k.lower() for k in parse_qs(parsed.query).keys()}
+        signed_keys = {
+            "sig", "signature", "x-amz-signature", "x-goog-signature",
+            "token", "sv", "se", "sp", "expires", "policy",
+        }
+        if not (qs & signed_keys):
+            raise AutoError("MEDIA_URI_UNSIGNED")
     return {
         "uri": uri.strip(),
-        "kind": "youtube" if is_youtube else "https",
+        "kind": "youtube" if is_youtube else ("gemini_files" if is_gemini_files else "https"),
         "host": host,
     }
 

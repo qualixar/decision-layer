@@ -52,6 +52,7 @@ V2_CONSOLE_ROUTES = (
     "/v2/calibration",
     "/v2/ledger",
     "/v2/overlays",
+    "/v2/laya",
     "/v2/legacy",
     "/v2/receipts",
 )
@@ -64,6 +65,7 @@ _V2_NAV = (
     ("/v2/calibration", "Calibration"),
     ("/v2/ledger", "Ledger"),
     ("/v2/overlays", "Overlays"),
+    ("/v2/laya", "Laya"),
     ("/v2/legacy", "Legacy"),
     ("/v2/receipts", "Receipts"),
     ("/setup", "v1 Setup"),
@@ -226,6 +228,10 @@ class DecisionConsole:
         vals = form.get(key)
         return vals[0] if vals else default
 
+    def verify_approval_launch_token(self, approval_id: str, token: str) -> bool:
+        """Verify and consume a single-use per-approval launch token from `/v2/approvals/<id>?t=...`."""
+        return self._approval_store().verify_and_consume_launch_token(approval_id, token)
+
     def handle_get(self, path: str, csrf: str, *, notice: str = "") -> tuple[int, bytes]:
         clean_path = path.split("?", 1)[0].rstrip("/") or "/v2"
         if clean_path == "/v2":
@@ -245,6 +251,8 @@ class DecisionConsole:
             return 200, self._render_ledger(csrf, notice=notice)
         if clean_path == "/v2/overlays":
             return 200, self._render_overlays(csrf, notice=notice)
+        if clean_path == "/v2/laya":
+            return 200, self._render_laya(csrf, notice=notice)
         if clean_path == "/v2/legacy":
             return 200, self._render_legacy(csrf, notice=notice)
         if clean_path == "/v2/receipts":
@@ -266,6 +274,8 @@ class DecisionConsole:
                 return self._post_ledger(form, csrf)
             if clean_path == "/v2/overlays":
                 return self._post_overlays(form, csrf)
+            if clean_path == "/v2/laya":
+                return self._post_laya(form, csrf)
             if clean_path == "/v2/legacy":
                 return self._post_legacy(form, csrf)
             return 404, _console_page("Not Found", "/v2", "<p>Unknown Decision Console action.</p>")
@@ -335,7 +345,10 @@ class DecisionConsole:
             "<div class='card'><h2>Text Cloud Providers</h2>"
             f"{provider_boxes}</div>"
             "<div class='card'><h2>Media Egress Policy (Images / Video / Audio / PDF)</h2>"
-            f"{media_radios}</div>"
+            f"{media_radios}"
+            f"<label><input type='checkbox' name='allow_files_api_upload' value='yes'{' checked' if pol.get('allow_files_api_upload') else ''}> "
+            "Allow Gemini Files API upload for large media (&gt;100 MB video/audio or &gt;50 MB PDF, strictly after envelope and budget checks)</label>"
+            "</div>"
             "<div class='card'><h2>Spend Budget &amp; Path Boundaries</h2>"
             f"<label>Monthly cap (USD) <input name='monthly_cap_usd' type='number' step='0.5' min='0' max='1000' value='{_esc(pol.get('monthly_cap_usd', DEFAULT_MONTHLY_CAP_USD))}'></label>"
             f"<label>Soft-cap alert ratio <input name='soft_cap_ratio' type='number' step='0.05' min='0.1' max='1.0' value='{_esc(pol.get('soft_cap_ratio', 0.8))}'></label>"
@@ -353,6 +366,7 @@ class DecisionConsole:
         cls_val = self._first(form, "default_data_classification", cur["default_data_classification"])
         cur["default_data_classification"] = cls_val
         cur["media_egress"] = self._first(form, "media_egress", cur["media_egress"])
+        cur["allow_files_api_upload"] = self._first(form, "allow_files_api_upload") == "yes"
         providers = [p for p in form.get("providers", []) if p in V2_SUPPORTED_PROVIDERS]
         cur["cloud_providers_enabled"] = list(dict.fromkeys(providers))
         try:
@@ -553,7 +567,9 @@ class DecisionConsole:
                 recs = cal.get_cell_outcomes_with_receipts(cid)
                 if recs:
                     pooled_obs[cell["recipe_id"]] = [
-                        (float(r["governing_prob"]), 1.0 if r["correct"] else 0.0) for r in recs
+                        (float(r["governing_prob"]), 1.0 if r["correct"] else 0.0)
+                        for r in recs
+                        if isinstance(r.get("governing_prob"), (int, float))
                     ]
             else:
                 ev = cal.evaluate_certification(cid, promote=False)
@@ -604,13 +620,36 @@ class DecisionConsole:
             for r in recent
         )
 
+        canary_rows = "".join(
+            "<tr>"
+            f"<td><code>{_esc(ch['cell_id'][:12])}</code></td>"
+            f"<td>{_esc(ch['tier'])}</td>"
+            f"<td>{ch['linf']:.4f}</td>"
+            f"<td>{ch['t_stat']:.3f}</td>"
+            f"<td>{'DRIFT' if ch['drifted'] else 'OK'}</td>"
+            "</tr>"
+            for ch in (cal.list_canary_history(limit=15) if hasattr(cal, "list_canary_history") else [])
+        )
         body = (
             "<div class='card'><h2>Calibration Cells</h2>"
             "<table><thead><tr><th>Cell</th><th>Samples</th><th>Cert CP-LCB</th><th>Sentinel Fail</th><th>Status</th><th>Actions</th></tr></thead>"
             f"<tbody>{''.join(cell_rows) or '<tr><td colspan=6>No cells recorded yet.</td></tr>'}</tbody></table></div>"
             "<div class='card'><h2>Reliability Diagram &amp; Pooled Isotonic Preview</h2>"
             f"{_reliability_svg(bins)}{pooled_preview_html}</div>"
-            "<div class='card'><h2>Human Outcome Labeling (mints single-use HMAC attestation server-side)</h2>"
+            "<div class='card'><h2>Weekly Drift Canary History &amp; LaunchAgent</h2>"
+            "<table><thead><tr><th>Cell</th><th>Tier</th><th>L_inf</th><th>t-stat</th><th>Result</th></tr></thead>"
+            f"<tbody>{canary_rows or '<tr><td colspan=5>No canary runs recorded yet.</td></tr>'}</tbody></table>"
+            "<form method='post' action='/v2/calibration' style='margin-top:.75rem'>"
+            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<input type='hidden' name='op' value='install_canary_agent'>"
+            "<button type='submit' class='secondary'>Install Weekly Canary LaunchAgent</button></form></div>"
+            "<div class='card'><h2>Human Outcome Labeling (Single &amp; Bulk — server-side HMAC attestation)</h2>"
+            "<form method='post' action='/v2/calibration' style='margin-bottom:1rem'>"
+            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<input type='hidden' name='op' value='bulk_label'>"
+            "<label>Bulk label receipts (one per line: <code>receipt_sha256,true|false,outcome</code>)"
+            "<textarea name='bulk_lines' rows='3'></textarea></label>"
+            "<button type='submit' class='secondary'>Record Bulk Labels</button></form>"
             "<table><thead><tr><th>Receipt</th><th>Recipe</th><th>Action</th><th>Label</th></tr></thead>"
             f"<tbody>{label_rows or '<tr><td colspan=4>No receipts available to label.</td></tr>'}</tbody></table></div>"
         )
@@ -619,6 +658,39 @@ class DecisionConsole:
     def _post_calibration(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
         op = self._first(form, "op")
         cal = self._cal_ledger()
+        if op == "install_canary_agent":
+            from jev_auto.v2.canary import install_launch_agent, render_weekly_canary_launchd_plist
+
+            exe = Path(shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+            dst = install_launch_agent(
+                render_weekly_canary_launchd_plist(exe),
+                "ai.qualixar.decision-layer.canary",
+                launch_agents_dir=self.base / "LaunchAgents" if self.base != home_root() else None,
+            )
+            return 200, self._render_calibration(csrf, notice=f"Installed weekly canary LaunchAgent at {dst}.")
+        if op == "bulk_label":
+            raw_lines = self._first(form, "bulk_lines", "").splitlines()
+            count = 0
+            for raw in raw_lines:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 2:
+                    raise AutoError("BULK_LABEL_LINE_INVALID")
+                rsha = parts[0]
+                correct = parts[1].lower() in ("true", "1", "yes")
+                outcome = parts[2] if len(parts) >= 3 and parts[2] else "human_bulk_verified"
+                att = cal.mint_human_ui_attestation(rsha)
+                cal.record_outcome(
+                    receipt_sha256=rsha,
+                    observed_outcome=outcome,
+                    correct=correct,
+                    label_source="human_ui",
+                    attestation=att,
+                )
+                count += 1
+            return 200, self._render_calibration(csrf, notice=f"Recorded {count} bulk human_ui label(s).")
         if op == "label":
             rsha = self._first(form, "receipt_sha256").strip()
             outcome = self._first(form, "observed_outcome", "human_verified").strip() or "human_verified"
@@ -644,7 +716,10 @@ class DecisionConsole:
             res = certify_cell(cal, cid, promote=True)
             if not res["promoted"]:
                 raise AutoError("CALIBRATION_NOT_ELIGIBLE")
-            return 200, self._render_calibration(csrf, notice=f"Promoted cell {cid[:12]} to CERTIFIED (LCB={res['cert_lcb']:.4f}).")
+            return 200, self._render_calibration(
+                csrf,
+                notice=f"Promoted cell {cid[:12]} to CERTIFIED (LCB={res['cert_lcb']:.4f}, tau*={res.get('tau_star')}).",
+            )
         raise AutoError("CALIBRATION_OP_INVALID")
 
     # ------------------------------------------------------------------
@@ -672,10 +747,24 @@ class DecisionConsole:
         spent_usd = float(summary.get("spent_nano_usd", 0)) / 1e9
         cap_usd = float(summary.get("monthly_cap_nano_usd", int(DEFAULT_MONTHLY_CAP_USD * 1e9))) / 1e9
         honesty = summary.get("honesty_telemetry") or {}
+        hist = honesty.get("ratio_histogram") or {}
+        mod_rows = "".join(
+            f"<tr><td>{_esc(mk)}</td><td>{mv['count']}</td><td>{mv['min_ratio']}</td>"
+            f"<td>{mv['median_ratio']}</td><td>{mv['max_ratio']}</td></tr>"
+            for mk, mv in sorted((honesty.get("by_modality_ratios") or {}).items())
+        )
+        alert_banner = (
+            "<p role='alert'><strong>ALERT:</strong> One or more reservations settled below 1.05x headroom.</p>"
+            if honesty.get("alert_below_1_05")
+            else ""
+        )
         honesty_html = (
+            f"{alert_banner}"
             f"<p class='hint'>Reservation honesty (T_reserve / T_billed): "
             f"median={_esc(honesty.get('median_ratio'))}, min={_esc(honesty.get('min_ratio'))}, "
-            f"below 1.05x={int(honesty.get('below_1_05_count', 0))}</p>"
+            f"max={_esc(honesty.get('max_ratio'))}, below 1.05x={int(honesty.get('below_1_05_count', 0))} · "
+            f"Histogram: &lt;1.05={int(hist.get('below_1_05', 0))}, 1.05-1.50={int(hist.get('1_05_to_1_50', 0))}, "
+            f"1.50-2.00={int(hist.get('1_50_to_2_00', 0))}, &gt;2.00={int(hist.get('above_2_00', 0))}</p>"
         )
         body = (
             "<div class='card'><h2>Spend Overview</h2>"
@@ -688,11 +777,65 @@ class DecisionConsole:
             "<input type='hidden' name='op' value='sweep'>"
             "<button type='submit' class='secondary'>Sweep Stale Reservations (&gt;15 min)</button></form></div>"
             f"{latch_block}"
+            "<div class='card'><h2>Per-Modality Reservation Honesty</h2>"
+            "<table><thead><tr><th>Modality</th><th>Count</th><th>Min</th><th>Median</th><th>Max</th></tr></thead>"
+            f"<tbody>{mod_rows or '<tr><td colspan=5>No settled calls yet.</td></tr>'}</tbody></table></div>"
             "<div class='card'><h2>Spend by Category</h2>"
             "<table><thead><tr><th>Category</th><th>Spent (USD)</th></tr></thead>"
             f"<tbody>{cat_rows or '<tr><td colspan=2>No spend recorded this month.</td></tr>'}</tbody></table></div>"
         )
         return _console_page("Spend Ledger", "/v2/ledger", body, notice=notice)
+
+    def _render_laya(self, csrf: str, *, notice: str = "") -> bytes:
+        from jev_auto.v2.laya_worker import LayaUDSClient, default_socket_path
+
+        alive = False
+        status_text = "stopped"
+        sock_display = ""
+        try:
+            sock = default_socket_path(self.base)
+            sock_display = str(sock)
+            if sock.exists():
+                try:
+                    info = LayaUDSClient(sock, timeout=0.5).status()
+                    alive = True
+                    status_text = f"running (loaded={info.get('model_loaded')})"
+                except Exception as err:
+                    status_text = f"unreachable ({err})"
+        except AutoError as err:
+            sock_display = str(self.base / "laya-uds" / "laya-v2.sock")
+            status_text = f"unavailable ({err})"
+        body = (
+            "<div class='card'><h2>Shared Warm Local Laya-MLX Worker</h2>"
+            f"<p>Socket: <code>{_esc(sock_display)}</code> · Status: <span class='badge {'ok' if alive else 'warn'}'>{_esc(status_text)}</span></p>"
+            "<form method='post' action='/v2/laya' style='display:inline'>"
+            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<button type='submit' name='op' value='install_agent'>Install Laya LaunchAgent</button> "
+            "<button type='submit' name='op' value='stop' class='danger'>Stop Worker</button>"
+            "</form></div>"
+        )
+        return _console_page("Local Laya Worker", "/v2/laya", body, notice=notice)
+
+    def _post_laya(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
+        op = self._first(form, "op")
+        if op == "install_agent":
+            from jev_auto.v2.canary import install_launch_agent, render_laya_launchd_plist
+
+            exe = Path(shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+            dst = install_launch_agent(
+                render_laya_launchd_plist(exe),
+                "ai.qualixar.decision-layer.laya",
+                launch_agents_dir=self.base / "LaunchAgents" if self.base != home_root() else None,
+            )
+            return 200, self._render_laya(csrf, notice=f"Installed Laya LaunchAgent at {dst}.")
+        if op == "stop":
+            from jev_auto.v2.laya_worker import LayaUDSClient, default_socket_path
+
+            sock = default_socket_path(self.base)
+            if sock.exists():
+                LayaUDSClient(sock, timeout=1.0).shutdown()
+            return 200, self._render_laya(csrf, notice="Requested shared Laya worker shutdown.")
+        raise AutoError("LAYA_OP_INVALID")
 
     def _post_ledger(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
         op = self._first(form, "op")

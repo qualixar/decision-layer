@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import re
 import secrets
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -43,6 +44,7 @@ from .schema import (
 from . import user_policy as _user_policy
 
 ROUTER_RECIPE_ID = "engineering.tool-and-skill-router"
+_HTTP_STATUS_RE = re.compile(r"^GD2_HTTP_(\d{3})\Z")
 ROUTER_VERSION = "2.0.0"
 FROZEN_SLOT_COUNT = 12
 
@@ -806,12 +808,26 @@ def decide_route(
     all_cands = [_normalize_candidate(c, i) for i, c in enumerate(candidates, start=1)]
     cands_by_id = {c["id"]: c for c in all_cands}
 
-    # Resolve policy strictly before Stage 0 writes any receipt (revocation/deny always wins)
+    # Resolve policy strictly before Stage 0 writes any receipt (revocation/disabled always wins)
     if policy_override is not None:
         policy = dict(policy_override)
     else:
         binding = _user_policy.resolve_effective_policy(workspace_path, base=base)
         policy = dict(binding["policy"])
+
+    if policy.get("revoked") or policy.get("enabled") is False:
+        reason = "POLICY_REVOKED" if policy.get("revoked") else "USER_POLICY_DISABLED"
+        return {
+            "mode": "ABSTAIN",
+            "selected_id": None,
+            "candidates": [],
+            "companions": [],
+            "missing_args": [],
+            "stage": "policy_blocked",
+            "reasons": [reason],
+            "receipt_sha256": None,
+            "execution_authorized": False,
+        }
 
     # Stage 0: Local SkillSight ($0) shortlisting & unmistakable short-circuit
     stage1_cands = all_cands
@@ -850,6 +866,12 @@ def decide_route(
                 if calibration_ledger is not None
                 else CALIBRATION_STATUS_SPEC
             )
+            stage0_threshold = (
+                calibration_ledger.get_cell_threshold(stage0_cell_id)
+                if calibration_ledger is not None
+                else None
+            )
+            stage0_gov_prob = max(0.0, min(1.0, float(s0.get("top_score", 1.0))))
             capped = False
             mode = raw_mode
             final_selected: str | None = sel_id
@@ -858,6 +880,16 @@ def decide_route(
                 mode = "SHORTLIST"
                 final_selected = None
                 reasons = reasons + [f"RELEASE_CAPPED_BY_CALIBRATION:{stage0_cal_status}"]
+            elif (
+                raw_mode == "DISPATCH"
+                and stage0_cal_status == CALIBRATION_STATUS_CERTIFIED
+                and stage0_threshold is not None
+                and stage0_gov_prob < float(stage0_threshold)
+            ):
+                capped = True
+                mode = "SHORTLIST"
+                final_selected = None
+                reasons = reasons + [f"RELEASE_BELOW_CERTIFIED_THRESHOLD:{float(stage0_threshold):.4f}"]
 
             verdict_for_receipt = {
                 "action": final_selected if mode == "DISPATCH" else mode.lower(),
@@ -866,6 +898,8 @@ def decide_route(
                 "matched_rule_id": "stage0_skillsight",
                 "calibration_status": stage0_cal_status,
                 "capped_by_calibration": capped,
+                "governing_prob": stage0_gov_prob,
+                "sentinel_failed": False,
                 "reasons": reasons,
             }
             receipt_sha = _record_route_receipt(
@@ -930,6 +964,11 @@ def decide_route(
     if not egress["allowed"]:
         if egress.get("action") == "ask":
             store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
+            policy_fp = digest({
+                "enabled": policy.get("enabled"),
+                "cloud_providers_enabled": sorted(str(p) for p in policy.get("cloud_providers_enabled", ())),
+                "monthly_cap_usd": policy.get("monthly_cap_usd"),
+            })
             req_digest = compute_request_digest(
                 kind="provider_folder",
                 recipe_id=ROUTER_RECIPE_ID,
@@ -937,7 +976,13 @@ def decide_route(
                 data_classification=data_classification,
                 provider=provider,
                 workspace_path=str(workspace_path) if workspace_path else None,
-                extra={"need_sha256": digest(need)},
+                extra={
+                    "need_sha256": digest(need),
+                    "candidates_sha256": digest([(c["id"], c["description"]) for c in stage1_cands]),
+                    "provided_args_sha256": digest(dict(provided_args or {})),
+                    "context_sha256": digest(context_summary or ""),
+                    "policy_fingerprint": policy_fp,
+                },
             )
             approved_via_human = False
             if approval_id is not None:
@@ -1027,12 +1072,16 @@ def decide_route(
             allow_context=allow_context,
         )
     except AutoError as err:
-        if spend_ledger is not None and reservation_id is not None:
-            http_sent = bool(getattr(err, "http_sent", False))
-            try:
-                spend_ledger.settle(reservation_id, actual_input_tokens=None, http_sent=http_sent)
-            except TypeError:
-                spend_ledger.settle(reservation_id, actual_input_tokens=None)
+        if spend_ledger is not None:
+            m = _HTTP_STATUS_RE.match(str(err))
+            if m:
+                spend_ledger.record_provider_error(status_code=int(m.group(1)))
+            if reservation_id is not None:
+                http_sent = bool(getattr(err, "http_sent", False))
+                try:
+                    spend_ledger.settle(reservation_id, actual_input_tokens=None, http_sent=http_sent)
+                except TypeError:
+                    spend_ledger.settle(reservation_id, actual_input_tokens=None)
         raise
 
     if spend_ledger is not None and reservation_id is not None:
@@ -1068,17 +1117,50 @@ def decide_route(
         if calibration_ledger is not None
         else CALIBRATION_STATUS_SPEC
     )
+    stage1_threshold = (
+        calibration_ledger.get_cell_threshold(stage1_cell_id)
+        if calibration_ledger is not None
+        else None
+    )
+    diag = mece.get("diagnostics") or {}
+    stage1_gov_prob: float | None = None
+    if isinstance(diag.get("p_top"), (int, float)):
+        stage1_gov_prob = float(diag["p_top"])
+    elif mece.get("candidates"):
+        stage1_gov_prob = float(mece["candidates"][0].get("score", 0.0))
+    stage1_sentinel_failed = any(
+        isinstance(r, str) and ("SENTINEL" in r.upper() or "CANARY" in r.upper())
+        for r in mece.get("reasons", ())
+    )
+    drift_codes = [
+        f"{qid}:{ans['confidence_drift_code']}"
+        for qid, ans in raw_res["answers"].items()
+        if isinstance(ans, Mapping) and isinstance(ans.get("confidence_drift_code"), str) and ans["confidence_drift_code"]
+    ]
 
     # Calibration cap: DISPATCH is a release and MUST cap to SHORTLIST unless cell is certified
+    # and meets its persisted LTT threshold (tau_star).
     capped = False
     final_mode = mece["mode"]
     final_selected = mece["selected_id"]
     final_reasons = list(mece["reasons"]) + list(env_check["warnings"])
+    if drift_codes:
+        final_reasons.append("CONFIDENCE_DRIFT_DETECTED")
     if mece["mode"] == "DISPATCH" and stage1_cal_status != CALIBRATION_STATUS_CERTIFIED:
         capped = True
         final_mode = "SHORTLIST"
         final_selected = None
         final_reasons.append(f"RELEASE_CAPPED_BY_CALIBRATION:{stage1_cal_status}")
+    elif (
+        mece["mode"] == "DISPATCH"
+        and stage1_cal_status == CALIBRATION_STATUS_CERTIFIED
+        and stage1_threshold is not None
+        and (stage1_gov_prob is None or stage1_gov_prob < float(stage1_threshold))
+    ):
+        capped = True
+        final_mode = "SHORTLIST"
+        final_selected = None
+        final_reasons.append(f"RELEASE_BELOW_CERTIFIED_THRESHOLD:{float(stage1_threshold):.4f}")
 
     verdict_for_receipt = {
         "action": final_selected if final_mode == "DISPATCH" else final_mode.lower(),
@@ -1087,6 +1169,9 @@ def decide_route(
         "matched_rule_id": mece["reasons"][0] if mece["reasons"] else mece["mode"],
         "calibration_status": stage1_cal_status,
         "capped_by_calibration": capped,
+        "governing_prob": stage1_gov_prob,
+        "sentinel_failed": stage1_sentinel_failed,
+        "confidence_drift_codes": drift_codes,
         "reasons": final_reasons,
     }
     receipt_sha = _record_route_receipt(

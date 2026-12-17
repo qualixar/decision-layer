@@ -29,11 +29,13 @@ Pure standard library.
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -242,21 +244,55 @@ def _inline(part: dict[str, Any], b64: str) -> dict[str, Any]:
 
 
 class _Asset:
-    __slots__ = ("path", "mime", "kind", "size", "_b64", "file_uri")
+    __slots__ = ("path", "mime", "kind", "size", "sha256", "_b64", "file_uri", "pending_upload", "_override_bytes")
 
-    def __init__(self, path: Path, mime: str, size: int, *, file_uri: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        mime: str,
+        size: int,
+        sha256: str,
+        *,
+        file_uri: str | None = None,
+        pending_upload: bool = False,
+    ) -> None:
         self.path = path
         self.mime = mime
         self.kind = _kind(mime)
         self.size = size
+        self.sha256 = sha256
         self._b64: str | None = None
         self.file_uri = file_uri
+        self.pending_upload = pending_upload
+        self._override_bytes: bytes | None = None
 
     @property
     def b64(self) -> str:
         if self._b64 is None:
-            self._b64 = base64.b64encode(self.path.read_bytes()).decode("ascii")
+            raw = self._override_bytes if self._override_bytes is not None else self.path.read_bytes()
+            self._b64 = base64.b64encode(raw).decode("ascii")
         return self._b64
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "mime": self.mime,
+            "kind": self.kind,
+            "size": self.size,
+            "sha256": self.sha256,
+            "pending_upload": self.pending_upload,
+        }
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _load_assets(
@@ -264,6 +300,7 @@ def _load_assets(
     policy: Mapping[str, Any],
     *,
     files_api_uploader: Callable[[Path, str], dict[str, Any]] | None = None,
+    defer_upload: bool = True,
 ) -> list[_Asset]:
     deny_globs = policy.get("deny_globs") or _media.DEFAULT_SECRET_GLOBS
     deny_dirs = [Path(p) for p in policy.get("deny_paths", ())]
@@ -281,19 +318,34 @@ def _load_assets(
         size = resolved.stat().st_size
         if size <= 0:
             raise AutoError("MEDIA_FILE_EMPTY")
+        content_sha = _file_sha256(resolved)
         cap = MAX_INLINE_PDF_BYTES if mime == "application/pdf" else MAX_INLINE_MEDIA_BYTES
         file_uri: str | None = None
+        pending_upload = False
         if size > cap:
             if allow_upload:
-                uploaded = (
-                    files_api_uploader(resolved, mime)
-                    if files_api_uploader is not None
-                    else upload_file_to_gemini_files_api(resolved, mime)
-                )
-                file_uri = str(uploaded["file_uri"])
+                if defer_upload:
+                    # Defer network upload until after policy, egress, envelope & ledger reservation pass.
+                    pending_upload = True
+                else:
+                    uploaded = (
+                        files_api_uploader(resolved, mime)
+                        if files_api_uploader is not None
+                        else upload_file_to_gemini_files_api(resolved, mime)
+                    )
+                    file_uri = str(uploaded["file_uri"])
             else:
                 raise AutoError("MEDIA_TOO_LARGE")
-        assets.append(_Asset(resolved, mime, size, file_uri=file_uri))
+        assets.append(
+            _Asset(
+                resolved,
+                mime,
+                size,
+                content_sha,
+                file_uri=file_uri,
+                pending_upload=pending_upload,
+            )
+        )
     return assets
 
 
@@ -349,7 +401,7 @@ def _static_parts(
     gates.append(f"{kind_label}_qa_token_budget")
     metadata["videos"].extend(_video_metadata(built["stream_plan"]))
     metadata["audio_seconds"].append(duration)
-    if asset.file_uri:
+    if asset.file_uri or asset.pending_upload:
         return [dict(p) for p in built["parts"]]
     return [_inline(dict(p), asset.b64) for p in built["parts"]]
 
@@ -357,6 +409,8 @@ def _static_parts(
 def _image_part(asset: _Asset, resolution: str) -> dict[str, Any]:
     if asset.file_uri:
         return {"type": "image", "mime_type": asset.mime, "resolution": resolution, "uri": asset.file_uri}
+    if asset.pending_upload:
+        return {"type": "image", "mime_type": asset.mime, "resolution": resolution, "uri": "__pending_upload__"}
     return {"type": "image", "mime_type": asset.mime, "resolution": resolution, "data": asset.b64}
 
 
@@ -381,8 +435,8 @@ def _generic_part(
         assert duration is not None
         layers = _content_layers_for(facts, raw_input)
         return build_static_video_part(
-            inline_b64=None if asset.file_uri else asset.b64,
-            file_uri=asset.file_uri,
+            inline_b64=None if (asset.file_uri or asset.pending_upload) else asset.b64,
+            file_uri=asset.file_uri or ("__pending_upload__" if asset.pending_upload else None),
             mime_type=asset.mime,
             start_offset="0s",
             end_offset=f"{max(1, math.ceil(duration))}s",
@@ -395,12 +449,14 @@ def _generic_part(
     if asset.kind == "audio":
         if asset.file_uri:
             return {"type": "audio", "mime_type": asset.mime, "uri": asset.file_uri}
+        if asset.pending_upload:
+            return {"type": "audio", "mime_type": asset.mime, "uri": "__pending_upload__"}
         return {"type": "audio", "mime_type": asset.mime, "data": asset.b64}
     # PDF document part with explicit page_options.content_layers
     gates.append("pdf_page_options_part")
     return build_pdf_document_part(
-        inline_b64=None if asset.file_uri else asset.b64,
-        file_uri=asset.file_uri,
+        inline_b64=None if (asset.file_uri or asset.pending_upload) else asset.b64,
+        file_uri=asset.file_uri or ("__pending_upload__" if asset.pending_upload else None),
         mime_type=asset.mime,
         resolution="low",
         content_layers=("image", "text"),
@@ -470,18 +526,100 @@ def _run_claim_pre_gate(raw_input: Any, out_facts: dict[str, Any], gates: list[s
         out_facts["span_exists_all_ok"] = missing_spans == 0
 
 
-def _run_media_pre_gates(raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
+def _run_local_ffmpeg_dsp(path: Path) -> tuple[str, str, str] | None:
+    """Run local FFmpeg volumedetect, ebur128, and silencedetect on a real media file."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not path.is_file() or path.stat().st_size < 1024:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-nostats",
+                "-i", str(path),
+                "-af", "volumedetect,ebur128=peak=true,silencedetect=noise=-45dB:d=1.5",
+                "-f", "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    stderr = proc.stderr or ""
+    if proc.returncode != 0 or not stderr.strip():
+        return None
+    return stderr, stderr, stderr
+
+
+def _mask_flagged_ocr_boxes_on_media(asset: _Asset, tpi_report: Mapping[str, Any]) -> bool:
+    """Black-box mask flagged <6px/TPI bounding boxes on a local video/image before encoding."""
+    boxes = tpi_report.get("masked_boxes") or tpi_report.get("flagged_boxes") or ()
+    if not boxes or asset.kind not in ("video", "image"):
+        return False
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or asset.size < 1024:
+        return False
+    filters: list[str] = []
+    for box in boxes:
+        if not isinstance(box, Mapping):
+            continue
+        x = max(0, int(box.get("x", 0)))
+        y = max(0, int(box.get("y", 0)))
+        w = max(4, int(box.get("w", box.get("width", 16))))
+        h = max(4, int(box.get("h", box.get("height", 16))))
+        filters.append(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black@1.0:t=fill")
+    if not filters:
+        return False
+    ext = asset.path.suffix or (".mp4" if asset.kind == "video" else ".png")
+    with tempfile.TemporaryDirectory(prefix="qdl-ocr-mask-") as td:
+        out_path = Path(td) / f"masked{ext}"
+        cmd = [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", ",".join(filters)]
+        if asset.kind == "video":
+            cmd.extend(["-c:a", "copy"])
+        cmd.append(str(out_path))
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=20, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            asset._override_bytes = out_path.read_bytes()
+            asset._b64 = None
+            return True
+    return False
+
+
+def _run_media_pre_gates(
+    raw_input: Any,
+    out_facts: dict[str, Any],
+    gates: list[str],
+    *,
+    local_assets: Sequence[_Asset] = (),
+) -> None:
     """Wire OCR <6px TPI masking and FFmpeg audio DSP facts into media QA recipes."""
     ocr_boxes = _lookup("ocr_boxes", out_facts, raw_input)
-    if isinstance(ocr_boxes, Sequence) and not isinstance(ocr_boxes, (str, bytes)) and ocr_boxes:
+    if isinstance(ocr_boxes, Sequence) and not isinstance(ocr_boxes, (str, bytes)):
         tpi = _media_qa.screen_visual_ocr_tpi(ocr_boxes)
         gates.append("visual_ocr_tpi_screen")
         out_facts["ocr_tpi_flagged"] = bool(tpi.get("flagged", False))
         out_facts["ocr_tpi_report"] = tpi
+        if tpi.get("flagged") and local_assets:
+            if any(_mask_flagged_ocr_boxes_on_media(a, tpi) for a in local_assets):
+                gates.append("visual_ocr_tpi_pixel_masked")
 
     vol_log = _lookup("volumedetect_stderr", out_facts, raw_input)
     ebur_log = _lookup("ebur128_stderr", out_facts, raw_input)
     sil_log = _lookup("silencedetect_stderr", out_facts, raw_input)
+    if not any(isinstance(x, str) and x.strip() for x in (vol_log, ebur_log, sil_log)):
+        for asset in local_assets:
+            if asset.kind in ("video", "audio"):
+                measured = _run_local_ffmpeg_dsp(asset.path)
+                if measured is not None:
+                    vol_log, ebur_log, sil_log = measured
+                    break
     if any(isinstance(x, str) and x.strip() for x in (vol_log, ebur_log, sil_log)):
         dsp = _media_qa.parse_ffmpeg_audio_dsp_facts(
             volumedetect_stderr=vol_log if isinstance(vol_log, str) else "",
@@ -490,9 +628,15 @@ def _run_media_pre_gates(raw_input: Any, out_facts: dict[str, Any], gates: list[
         )
         gates.append("ffmpeg_audio_dsp_facts")
         out_facts["audio_dsp"] = dsp
-        for k in ("lufs_in_range", "true_peak_ok", "silence_gap_ok"):
-            if k in dsp:
-                out_facts.setdefault(k, dsp[k])
+        for k in ("clipping_detected", "lufs_out_of_range", "silence_gap_detected"):
+            if dsp.get(k) is not None:
+                out_facts.setdefault(k, bool(dsp[k]))
+        if dsp.get("lufs_out_of_range") is not None:
+            out_facts.setdefault("lufs_in_range", not bool(dsp["lufs_out_of_range"]))
+        if dsp.get("clipping_detected") is not None:
+            out_facts.setdefault("true_peak_ok", not bool(dsp["clipping_detected"]))
+        if dsp.get("silence_gap_detected") is not None:
+            out_facts.setdefault("silence_gap_ok", not bool(dsp["silence_gap_detected"]))
 
 
 def _run_analytics_pre_gates(recipe_id: str, raw_input: Any, out_facts: dict[str, Any], gates: list[str]) -> None:
@@ -572,6 +716,11 @@ def _cliff_window(facts: Mapping[str, Any], raw_input: Any) -> tuple[float, floa
     return None
 
 
+def recipe_requires_media(recipe: Mapping[str, Any]) -> bool:
+    """Public check whether a v2 recipe requires real media parts."""
+    return _recipe_requires_media(recipe)
+
+
 def prepare_recipe_inputs(
     recipe: Mapping[str, Any],
     raw_input: Any,
@@ -581,20 +730,26 @@ def prepare_recipe_inputs(
     *,
     media_uri: str | None = None,
     files_api_uploader: Callable[[Path, str], dict[str, Any]] | None = None,
+    defer_upload: bool = True,
 ) -> dict[str, Any]:
-    """Build run state, model media parts, ledger metadata, and deterministic pre-gate facts."""
+    """Build run state, model media parts, ledger metadata, and deterministic pre-gate facts.
+
+    When `defer_upload=True` (the default), files above the inline cap are inspected
+    locally (path, MIME, size, SHA-256) WITHOUT uploading. Callers invoke the returned
+    `materialize_media_parts()` callable ONLY AFTER policy, egress, operational envelope,
+    and ledger reservation succeed.
+    """
     recipe_id = str(recipe.get("id", "")) if isinstance(recipe, Mapping) else ""
     policy = policy or {}
     out_facts: dict[str, Any] = dict(facts or {})
     metadata: dict[str, Any] = {"images": [], "videos": [], "audio_seconds": [], "pdfs": []}
     gates: list[str] = []
+    descriptors: list[dict[str, Any]] = []
 
     # Deterministic text/domain pre-gates ALWAYS run before model invocation
     _run_html_pre_screen(raw_input, out_facts, gates)
     if recipe_id == "engineering.claim-evidence-check" or _lookup("claims", out_facts, raw_input) is not None:
         _run_claim_pre_gate(raw_input, out_facts, gates)
-    if recipe_id.startswith("media."):
-        _run_media_pre_gates(raw_input, out_facts, gates)
     if recipe_id.startswith("analytics."):
         _run_analytics_pre_gates(recipe_id, raw_input, out_facts, gates)
 
@@ -602,6 +757,8 @@ def prepare_recipe_inputs(
         "state": raw_input,
         "media_parts": [],
         "media_metadata": metadata,
+        "media_descriptors": descriptors,
+        "materialize_media_parts": None,
         "facts": out_facts,
         "gates_run": gates,
         "media_required_missing": False,
@@ -611,29 +768,58 @@ def prepare_recipe_inputs(
     if media_uri:
         validated_uri = validate_media_uri(media_uri)
         gates.append("media_uri_validated")
-        dur_hint = _positive(_lookup("duration_seconds", out_facts, raw_input)) or 60.0
-        parts.append({
-            "type": "video" if validated_uri["kind"] == "youtube" else "document",
-            "uri": validated_uri["uri"],
-            "resolution": "low",
-        })
         if validated_uri["kind"] == "youtube":
+            dur_hint = _positive(_lookup("duration_seconds", out_facts, raw_input))
+            if dur_hint is None:
+                raise AutoError("REMOTE_MEDIA_BOUNDS_REQUIRED")
+            parts.append({
+                "type": "video",
+                "uri": validated_uri["uri"],
+                "resolution": "low",
+            })
             metadata["videos"].append({"clip_seconds": dur_hint, "fps": 1.0, "resolution": "low"})
-            metadata["audio_seconds"].append(dur_hint)
+            descriptors.append({"uri": validated_uri["uri"], "kind": "youtube", "duration_seconds": dur_hint})
         else:
-            metadata["pdfs"].append({"pages": 4, "extracted_text_bytes": 4096, "resolution": "low"})
+            pages_hint = _lookup("pdf_pages", out_facts, raw_input)
+            if not isinstance(pages_hint, int) or isinstance(pages_hint, bool) or pages_hint <= 0:
+                raise AutoError("REMOTE_MEDIA_BOUNDS_REQUIRED")
+            text_bytes_hint = _lookup("extracted_text_bytes", out_facts, raw_input)
+            tb = int(text_bytes_hint) if isinstance(text_bytes_hint, int) and not isinstance(text_bytes_hint, bool) and text_bytes_hint >= 0 else pages_hint * 1024
+            parts.append({
+                "type": "document",
+                "uri": validated_uri["uri"],
+                "resolution": "low",
+            })
+            metadata["pdfs"].append({"pages": pages_hint, "extracted_text_bytes": tb, "resolution": "low"})
+            descriptors.append({"uri": validated_uri["uri"], "kind": validated_uri["kind"], "pages": pages_hint})
 
     requires_media = _recipe_requires_media(recipe)
     if not files and not parts:
+        if recipe_id.startswith("media."):
+            _run_media_pre_gates(raw_input, out_facts, gates)
         if requires_media:
             result["media_required_missing"] = True
         return result
 
+    assets: list[_Asset] = []
     if files:
-        assets = _load_assets(files, policy, files_api_uploader=files_api_uploader)
+        assets = _load_assets(
+            files,
+            policy,
+            files_api_uploader=files_api_uploader,
+            defer_upload=defer_upload,
+        )
         gates.extend(["media_path", "mime_type", "inline_size_cap"])
         out_facts.setdefault("validated_file_count", len(assets))
+        descriptors.extend(a.descriptor() for a in assets)
 
+    if recipe_id.startswith("media."):
+        _run_media_pre_gates(raw_input, out_facts, gates, local_assets=assets)
+
+    def _build_asset_parts() -> list[dict[str, Any]]:
+        built_parts: list[dict[str, Any]] = list(parts)
+        if not assets:
+            return built_parts
         videos = [a for a in assets if a.kind == "video"]
         images = [a for a in assets if a.kind == "image"]
         layers = _content_layers_for(out_facts, raw_input)
@@ -641,10 +827,10 @@ def prepare_recipe_inputs(
         if recipe_id in ("media.reel-qa", "media.longform-qa"):
             if not videos:
                 result["media_required_missing"] = True
-                return result
+                return []
             label = "reel" if recipe_id == "media.reel-qa" else "longform"
             video = videos[0]
-            parts.extend(
+            built_parts.extend(
                 _static_parts(
                     label,
                     video,
@@ -658,9 +844,9 @@ def prepare_recipe_inputs(
         elif recipe_id == "media.thumbnail-ab-selector":
             if not images:
                 result["media_required_missing"] = True
-                return result
+                return []
             for image in images:
-                parts.append(_image_part(image, "high"))
+                built_parts.append(_image_part(image, "high"))
                 metadata["images"].append("high")
             gates.append("thumbnail_image_parts")
         elif recipe_id == "analytics.retention-cliff-diagnoser" and videos and _cliff_window(out_facts, raw_input):
@@ -668,8 +854,8 @@ def prepare_recipe_inputs(
             start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
             duration = _duration_for(video, out_facts, raw_input)
             built = _analytics.build_retention_cliff_part(
-                path=None if video.file_uri else video.path,
-                file_uri=video.file_uri,
+                path=None if (video.file_uri or video.pending_upload) else video.path,
+                file_uri=video.file_uri or ("__pending_upload__" if video.pending_upload else None),
                 cliff_start_s=start,
                 cliff_end_s=end,
                 duration_seconds=duration,
@@ -677,21 +863,77 @@ def prepare_recipe_inputs(
                 content_layers=layers,
             )
             window = built["window"]
-            parts.extend(
-                dict(p) if video.file_uri else _inline(dict(p), video.b64)
+            built_parts.extend(
+                dict(p) if (video.file_uri or video.pending_upload) else _inline(dict(p), video.b64)
                 for p in built["parts"]
             )
             metadata["videos"].append({"clip_seconds": window["seconds"], "fps": 2.0, "resolution": "high"})
-            metadata["audio_seconds"].append(window["seconds"])
             gates.append("retention_cliff_token_budget")
         else:
             for asset in assets:
                 duration = (
                     _duration_for(asset, out_facts, raw_input) if asset.kind in ("video", "audio") else None
                 )
-                parts.append(_generic_part(asset, duration, metadata, gates, out_facts, raw_input))
+                built_parts.append(_generic_part(asset, duration, metadata, gates, out_facts, raw_input))
+        return built_parts
 
-    result["media_parts"] = parts
+    pending_assets = [a for a in assets if a.pending_upload]
+    if pending_assets:
+        # Compute metadata & descriptors locally WITHOUT uploading or base64-reading huge files!
+        temp_parts = _build_asset_parts()
+        if result["media_required_missing"]:
+            return result
+
+        def _materialize_after_authorized() -> list[dict[str, Any]]:
+            for a in pending_assets:
+                if _file_sha256(a.path) != a.sha256:
+                    raise AutoError("MEDIA_CONTENT_MODIFIED")
+                uploaded = (
+                    files_api_uploader(a.path, a.mime)
+                    if files_api_uploader is not None
+                    else upload_file_to_gemini_files_api(a.path, a.mime)
+                )
+                a.file_uri = str(uploaded["file_uri"])
+                a.pending_upload = False
+            # Rebuild parts with finalized file_uri (without duplicating metadata/gates)
+            dummy_meta: dict[str, Any] = {"images": [], "videos": [], "audio_seconds": [], "pdfs": []}
+            dummy_gates: list[str] = []
+            final_parts: list[dict[str, Any]] = list(parts)
+            videos = [a for a in assets if a.kind == "video"]
+            images = [a for a in assets if a.kind == "image"]
+            layers = _content_layers_for(out_facts, raw_input)
+            if recipe_id in ("media.reel-qa", "media.longform-qa") and videos:
+                label = "reel" if recipe_id == "media.reel-qa" else "longform"
+                final_parts.extend(
+                    _static_parts(label, videos[0], _duration_for(videos[0], out_facts, raw_input), policy, dummy_meta, dummy_gates, content_layers=layers)
+                )
+            elif recipe_id == "media.thumbnail-ab-selector" and images:
+                for img in images:
+                    final_parts.append(_image_part(img, "high"))
+            elif recipe_id == "analytics.retention-cliff-diagnoser" and videos and _cliff_window(out_facts, raw_input):
+                video = videos[0]
+                start, end = _cliff_window(out_facts, raw_input)  # type: ignore[misc]
+                built = _analytics.build_retention_cliff_part(
+                    path=None if video.file_uri else video.path,
+                    file_uri=video.file_uri,
+                    cliff_start_s=start,
+                    cliff_end_s=end,
+                    duration_seconds=_duration_for(video, out_facts, raw_input),
+                    mime_type=video.mime,
+                    content_layers=layers,
+                )
+                final_parts.extend(dict(p) if video.file_uri else _inline(dict(p), video.b64) for p in built["parts"])
+            else:
+                for a in assets:
+                    dur = _duration_for(a, out_facts, raw_input) if a.kind in ("video", "audio") else None
+                    final_parts.append(_generic_part(a, dur, dummy_meta, dummy_gates, out_facts, raw_input))
+            return final_parts
+
+        result["media_parts"] = temp_parts
+        result["materialize_media_parts"] = _materialize_after_authorized
+        return result
+
+    result["media_parts"] = _build_asset_parts()
     return result
 
 

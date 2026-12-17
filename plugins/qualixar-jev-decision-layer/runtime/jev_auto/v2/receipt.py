@@ -124,6 +124,8 @@ def build_receipt_v2(
         "governing_prob": verdict.get("governing_prob"),
         "sentinel_failed": bool(verdict.get("sentinel_failed", False)),
         "recalibrated": bool(verdict.get("recalibrated", False)),
+        "confidence_drift_codes": list(verdict.get("confidence_drift_codes", [])),
+        "question_probs": dict(verdict.get("release_question_probs", {})) if isinstance(verdict.get("release_question_probs"), Mapping) else {},
         "reasons": list(verdict.get("reasons", [])),
         "usage": dict(usage or {}),
         "elapsed_ms": elapsed_ms,
@@ -184,7 +186,8 @@ class CalibrationLedger:
                     language TEXT NOT NULL,
                     status TEXT NOT NULL,
                     updated_at REAL NOT NULL,
-                    suspend_reason TEXT
+                    suspend_reason TEXT,
+                    selected_threshold REAL
                 );
                 CREATE TABLE IF NOT EXISTS outcomes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -224,6 +227,9 @@ class CalibrationLedger:
                 );
                 """
             )
+            cols = {row[1] for row in c.execute("PRAGMA table_info(cells)").fetchall()}
+            if "selected_threshold" not in cols:
+                c.execute("ALTER TABLE cells ADD COLUMN selected_threshold REAL")
 
     def _key_path(self) -> Path:
         return self.path.with_name(self.path.name + ".attest.key")
@@ -402,7 +408,7 @@ class CalibrationLedger:
         with self._conn() as c:
             rows = c.execute(
                 "SELECT cell_id, recipe_id, version, shape_sha256, provider, model, language, "
-                "status, updated_at, suspend_reason FROM cells ORDER BY updated_at DESC"
+                "status, updated_at, suspend_reason, selected_threshold FROM cells ORDER BY updated_at DESC"
             ).fetchall()
         return [
             {
@@ -416,6 +422,7 @@ class CalibrationLedger:
                 "status": r[7],
                 "updated_at": r[8],
                 "suspend_reason": r[9],
+                "selected_threshold": r[10],
             }
             for r in rows
         ]
@@ -457,12 +464,13 @@ class CalibrationLedger:
         for rsha, correct, source, rec_at, raw_body in rows:
             body = decode(raw_body)
             gp = body.get("governing_prob")
+            parsed_gp = float(gp) if isinstance(gp, (int, float)) and not isinstance(gp, bool) else None
             out.append({
                 "receipt_sha256": rsha,
                 "correct": bool(correct),
                 "label_source": source,
                 "recorded_at": rec_at,
-                "governing_prob": float(gp) if isinstance(gp, (int, float)) and not isinstance(gp, bool) else 1.0,
+                "governing_prob": parsed_gp,
                 "sentinel_failed": bool(body.get("sentinel_failed", False)),
             })
         return out
@@ -567,12 +575,20 @@ class CalibrationLedger:
             row = c.execute("SELECT status FROM cells WHERE cell_id = ?", (cell_id,)).fetchone()
         return row[0] if row else "SPECIFICATION_NOT_MODEL_EVALUATED"
 
+    def get_cell_threshold(self, cell_id: str) -> float | None:
+        with self._conn() as c:
+            row = c.execute("SELECT selected_threshold FROM cells WHERE cell_id = ?", (cell_id,)).fetchone()
+        if not row or row[0] is None:
+            return None
+        return float(row[0])
+
     def set_cell_status(
         self,
         cell_id: str,
         status: str,
         *,
         suspend_reason: str | None = None,
+        selected_threshold: float | None = None,
         now: float | None = None,
     ) -> None:
         if status not in CALIBRATION_STATUSES:
@@ -581,10 +597,16 @@ class CalibrationLedger:
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
             try:
-                cur = c.execute(
-                    "UPDATE cells SET status = ?, updated_at = ?, suspend_reason = ? WHERE cell_id = ?",
-                    (status, ts, suspend_reason, cell_id),
-                )
+                if selected_threshold is not None:
+                    cur = c.execute(
+                        "UPDATE cells SET status = ?, updated_at = ?, suspend_reason = ?, selected_threshold = ? WHERE cell_id = ?",
+                        (status, ts, suspend_reason, float(selected_threshold), cell_id),
+                    )
+                else:
+                    cur = c.execute(
+                        "UPDATE cells SET status = ?, updated_at = ?, suspend_reason = ? WHERE cell_id = ?",
+                        (status, ts, suspend_reason, cell_id),
+                    )
                 if cur.rowcount == 0:
                     raise AutoError("CALIBRATION_CELL_NOT_FOUND")
                 c.execute("COMMIT")
