@@ -19,8 +19,24 @@ from .settings import enrollment_binding
 _ADVISORY = " Its answers are advisory and never replace native permissions or completion checks."
 
 
+def _is_loop_watch_event(event: dict[str, Any]) -> bool:
+    if event.get("hook_event_name") in ("PostToolUse", "Stop"):
+        return True
+    if any(k in event for k in ("tool_name", "toolName", "event_type", "loopWatchEvent")):
+        return True
+    return False
+
+
 def handle(event: Any, *, binding_loader: Callable[[Path], dict[str, Any]] = enrollment_binding) -> dict[str, Any]:
-    if not isinstance(event, dict) or type(event.get("invocationNum")) is not int or event["invocationNum"] != 0:
+    if not isinstance(event, dict):
+        return {}
+    if _is_loop_watch_event(event):
+        try:
+            from .v2.agy_hook_v2 import handle_loop_event
+            return handle_loop_event(event)
+        except Exception:
+            return {}
+    if type(event.get("invocationNum")) is not int or event["invocationNum"] != 0:
         return {}
     paths = event.get("workspacePaths")
     if not isinstance(paths, list) or not 1 <= len(paths) <= 16 or not isinstance(paths[0], str):
@@ -33,7 +49,13 @@ def handle(event: Any, *, binding_loader: Callable[[Path], dict[str, Any]] = enr
         # The short form carries the exact arguments; the full form is too
         # long for a one-step ephemeral message.
         hint = guidance("UserPromptSubmit", binding, path)
-    except Exception:
+    except Exception as err:
+        if str(err) == "WORKSPACE_NOT_ENROLLED":
+            try:
+                from .v2.agy_hook_v2 import handle_pre_invocation
+                return handle_pre_invocation(event)
+            except Exception:
+                return {}
         return {}
     return {"injectSteps": [{"ephemeralMessage": hint + _ADVISORY}]} if hint else {}
 

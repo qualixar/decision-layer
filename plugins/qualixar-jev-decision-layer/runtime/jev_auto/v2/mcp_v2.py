@@ -21,12 +21,21 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .. import __version__
-from ..common import AutoError, canonical, decode, home_root
+from ..common import AutoError, canonical, decode, digest, home_root
+from .approvals import (
+    ApprovalStore,
+    build_elicitation_request,
+    compute_request_digest,
+    render_ui_approval_widget,
+    resolve_approvals_db_path,
+    supports_elicitation,
+)
 from .gd2 import GD2_MODEL, GD2Client
 from . import ledger as _ledger_mod
 from .ledger import SpendLedger
 from .media import validate_media_path
 from .pack_glue import prepare_recipe_inputs
+from .providers_v2 import select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
 from .router import decide_route
 from .runner import run_v2_recipe
@@ -55,6 +64,7 @@ _V2_HINTS = {
     "OUTCOME_ATTESTATION_INVALID": "The attestation is missing, wrong, or already used. Labels come from the local Decision Console or broker-observed test evidence.",
     "MEDIA_TOO_LARGE": "Inline media is capped at 100 MB (50 MB for PDFs). Trim or compress the file.",
     "MEDIA_DURATION_UNKNOWN": "Pass facts.duration_seconds for media whose length cannot be read.",
+    "APPROVAL_INVALID": "The approval_id is missing, forged, expired, denied, already used, or bound to a different request. Approve in the local Decision Console.",
 }
 
 
@@ -127,6 +137,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "provided_args": {"type": "object"},
                     "context_summary": {"type": "string", "maxLength": 1200},
                     "data_classification": dc,
+                    "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
                 },
                 "required": ["need", "candidates"],
                 "additionalProperties": False,
@@ -152,6 +163,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "workspace_path": wp,
                     "untrusted_content": {"type": ["string", "object", "array"]},
                     "trusted_state_only": {"type": ["string", "object", "array"]},
+                    "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
                 },
                 "required": ["recipe", "input"],
                 "additionalProperties": False,
@@ -251,6 +263,7 @@ def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         "status": raw.get("status"),
         "action": raw.get("action", "abstain"),
         "raw_action": raw.get("raw_action", "abstain"),
+        "provider": raw.get("provider"),
         "calibration_status": raw.get("calibration_status"),
         "capped_by_calibration": bool(raw.get("capped_by_calibration", False)),
         "reasons": list(raw.get("reasons") or ())[:5],
@@ -262,27 +275,35 @@ def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _forward_approval(raw: Mapping[str, Any], out: dict[str, Any]) -> None:
-    for key in ("approval_id", "approval_url"):
+    for key in ("approval_id", "approval_url", "ui_resource"):
         if raw.get(key):
             out[key] = raw[key]
 
 
 def _compact_route_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Keep decide_route responses strictly compact (<=120 tokens) and advisory."""
-    out = {
+    out: dict[str, Any] = {
         "mode": raw.get("mode", "ABSTAIN"),
         "selected_id": raw.get("selected_id"),
         "candidates": list(raw.get("candidates") or ())[:3],
-        "companions": list(raw.get("companions") or ())[:5],
-        "missing_args": list(raw.get("missing_args") or ())[:5],
         "stage": raw.get("stage"),
         "reasons": list(raw.get("reasons") or ())[:3],
         "receipt_sha256": raw.get("receipt_sha256"),
         "execution_authorized": False,
     }
+    companions = list(raw.get("companions") or ())[:5]
+    if companions:
+        out["companions"] = companions
+    missing = list(raw.get("missing_args") or ())[:5]
+    if missing:
+        out["missing_args"] = missing
     if raw.get("status"):
         out["status"] = raw["status"]
-    _forward_approval(raw, out)
+    if raw.get("approval_id"):
+        out["approval_id"] = raw["approval_id"]
+        if raw.get("status") == "ASK_HUMAN" or raw.get("mode") == "MUST_ASK":
+            if raw.get("approval_url"):
+                out["approval_url"] = raw["approval_url"]
     return out
 
 
@@ -315,6 +336,7 @@ def _egress_stop(recipe_id: str, egress: Mapping[str, Any]) -> dict[str, Any]:
         "reasons": [egress["reason"]],
         "approval_id": egress.get("approval_id"),
         "approval_url": egress.get("approval_url"),
+        "ui_resource": egress.get("ui_resource"),
     })
 
 
@@ -333,6 +355,9 @@ def dispatch_v2(
     policy_override: Mapping[str, Any] | None = None,
     stage0_shortlister: Any = None,
     house_companions: Mapping[str, Sequence[str]] | None = None,
+    approval_store: ApprovalStore | None = None,
+    console_base_url: str | None = None,
+    laya_socket_path: Path | None = None,
 ) -> dict[str, Any]:
     """Validate and dispatch one v2 MCP tool call (or legacy call if profile='legacy')."""
     chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
@@ -396,7 +421,55 @@ def dispatch_v2(
         s_ledger = s_ledger or default_s
         c_ledger = c_ledger or default_c
 
+    a_store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
+
     if name == "decide_route":
+        req_approval_id = clean.get("approval_id")
+        provided_args = dict(clean.get("provided_args") or {})
+        route_choice_digest = compute_request_digest(
+            kind="shortlist",
+            recipe_id="router.frozen16q",
+            data_classification=clean.get("data_classification", default_class),
+            workspace_path=str(workspace_path) if workspace_path else None,
+            extra={"need_sha256": digest(clean["need"])},
+        )
+        route_args_digest = compute_request_digest(
+            kind="must_ask",
+            recipe_id="router.frozen16q",
+            data_classification=clean.get("data_classification", default_class),
+            workspace_path=str(workspace_path) if workspace_path else None,
+            extra={"need_sha256": digest(clean["need"])},
+        )
+        pass_egress_approval_id = req_approval_id
+        if req_approval_id is not None:
+            existing = a_store.get_approval(req_approval_id)
+            if existing is None:
+                raise AutoError("APPROVAL_INVALID")
+            if existing["kind"] == "shortlist":
+                consumed = a_store.verify_and_consume(req_approval_id, route_choice_digest)
+                picked_id = str((consumed.get("payload") or {}).get("selected_id", "")).strip()
+                valid_ids = {c["id"] for c in clean["candidates"]}
+                if not picked_id or picked_id not in valid_ids:
+                    raise AutoError("APPROVAL_INVALID")
+                return _compact_route_result({
+                    "mode": "DISPATCH",
+                    "status": "HUMAN_SELECTED",
+                    "selected_id": picked_id,
+                    "candidates": [{"id": picked_id, "score": 1.0}],
+                    "companions": [],
+                    "missing_args": [],
+                    "stage": "human_console_choice",
+                    "reasons": ["HUMAN_SHORTLIST_SELECTED"],
+                    "receipt_sha256": None,
+                    "execution_authorized": False,
+                })
+            if existing["kind"] == "must_ask":
+                consumed = a_store.verify_and_consume(req_approval_id, route_args_digest)
+                supplied = (consumed.get("payload") or {}).get("args")
+                if isinstance(supplied, Mapping):
+                    provided_args.update(supplied)
+                pass_egress_approval_id = None
+
         # Stage 0 SkillSight always runs unless the caller supplied its own shortlister.
         s0_index = None
         if stage0_shortlister is None:
@@ -411,7 +484,7 @@ def dispatch_v2(
             clean["candidates"],
             stage0_index=s0_index,
             stage0_shortlister=stage0_shortlister,
-            provided_args=clean.get("provided_args"),
+            provided_args=provided_args or None,
             context_summary=clean.get("context_summary"),
             house_companions=house_companions,
             data_classification=clean.get("data_classification", default_class),
@@ -421,7 +494,49 @@ def dispatch_v2(
             spend_ledger=s_ledger,
             calibration_ledger=c_ledger,
             policy_override=eff_policy,
+            approval_id=pass_egress_approval_id,
+            approval_store=a_store,
+            console_base_url=console_base_url,
         )
+        if res.get("mode") == "MUST_ASK" and not res.get("approval_id"):
+            pending = a_store.create_pending(
+                kind="must_ask",
+                request_digest=route_args_digest,
+                summary={
+                    "selected_id": res.get("selected_id"),
+                    "missing_args": list(res.get("missing_args") or ()),
+                    "need_sha256": digest(clean["need"]),
+                    "reason": "MUST_ASK_REQUIRED_ARGS",
+                },
+                workspace_path=str(workspace_path) if workspace_path else None,
+                recipe_id="router.frozen16q",
+                console_base_url=console_base_url,
+            )
+            res = {
+                **res,
+                "approval_id": pending["approval_id"],
+                "approval_url": pending["approval_url"],
+                "ui_resource": pending["ui_resource"],
+            }
+        elif res.get("mode") == "SHORTLIST" and not res.get("approval_id"):
+            pending = a_store.create_pending(
+                kind="shortlist",
+                request_digest=route_choice_digest,
+                summary={
+                    "candidates": list(res.get("candidates") or ()),
+                    "need_sha256": digest(clean["need"]),
+                    "reason": "HUMAN_SHORTLIST_SELECTION",
+                },
+                workspace_path=str(workspace_path) if workspace_path else None,
+                recipe_id="router.frozen16q",
+                console_base_url=console_base_url,
+            )
+            res = {
+                **res,
+                "approval_id": pending["approval_id"],
+                "approval_url": pending["approval_url"],
+                "ui_resource": pending["ui_resource"],
+            }
         return _compact_route_result(res)
 
     # name == "decide_run"
@@ -464,15 +579,81 @@ def dispatch_v2(
         if prepared["media_required_missing"]:
             return _media_missing()
 
-    # Egress is decided before any media is read or any provider is chosen.
+    # Provider selection respects data classification (restricted -> local laya-mlx when available).
+    rough_tokens = max(1, len(canonical(clean["input"])) // 3)
+    selected_provider = select_provider(
+        eff_policy,
+        data_class,
+        rough_tokens,
+        media_present=bool(validated_files),
+        base=base,
+        laya_socket_path=laya_socket_path,
+    )
+
+    # Egress is decided before any media is read or any provider is called.
     egress = check_media_egress(
         eff_policy,
         data_classification=data_class,
-        provider=GD2_MODEL,
+        provider=selected_provider,
         media_present=bool(validated_files),
     )
+    run_approval_id = clean.get("approval_id")
+    media_file_descriptors = []
+    for fpath in validated_files:
+        try:
+            fsize = Path(fpath).stat().st_size
+        except OSError:
+            fsize = 0
+        media_file_descriptors.append({"path": fpath, "size_bytes": int(fsize)})
+
+    approved_egress = False
     if not egress["allowed"]:
-        return _egress_stop(recipe["id"], egress)
+        if egress.get("action") == "ask":
+            kind = "egress_ask" if validated_files else "provider_folder"
+            req_digest = compute_request_digest(
+                kind=kind,
+                recipe_id=recipe["id"],
+                data_classification=data_class,
+                provider=selected_provider,
+                media_files=media_file_descriptors,
+                workspace_path=str(workspace_path) if workspace_path else None,
+                extra={"media_present": bool(validated_files)},
+            )
+            if run_approval_id is not None:
+                a_store.verify_and_consume(run_approval_id, req_digest)
+                approved_egress = True
+            elif a_store.has_folder_provider_grant(
+                workspace_path, selected_provider, require_media=bool(validated_files)
+            ):
+                approved_egress = True
+            if not approved_egress:
+                pending = a_store.create_pending(
+                    kind=kind,
+                    request_digest=req_digest,
+                    summary={
+                        "recipe_id": recipe["id"],
+                        "provider": selected_provider,
+                        "data_classification": data_class,
+                        "media_present": bool(validated_files),
+                        "media_files": media_file_descriptors,
+                        "reason": egress["reason"],
+                    },
+                    workspace_path=str(workspace_path) if workspace_path else None,
+                    provider=selected_provider,
+                    recipe_id=recipe["id"],
+                    console_base_url=console_base_url,
+                )
+                return _egress_stop(
+                    recipe["id"],
+                    {
+                        **egress,
+                        "approval_id": pending["approval_id"],
+                        "approval_url": pending["approval_url"],
+                        "ui_resource": pending["ui_resource"],
+                    },
+                )
+        else:
+            return _egress_stop(recipe["id"], egress)
 
     if prepared is None:
         prepared = prepare_recipe_inputs(
@@ -481,6 +662,15 @@ def dispatch_v2(
         if prepared["media_required_missing"]:
             return _media_missing()
 
+    runner_policy = dict(eff_policy)
+    if approved_egress:
+        providers_enabled = list(runner_policy.get("cloud_providers_enabled") or [])
+        if selected_provider not in providers_enabled:
+            providers_enabled.append(selected_provider)
+        runner_policy["cloud_providers_enabled"] = providers_enabled
+        if validated_files:
+            runner_policy["media_egress"] = "allow_paid_cloud"
+
     res = run_v2_recipe(
         recipe,
         prepared["state"],
@@ -488,15 +678,18 @@ def dispatch_v2(
         media_parts=prepared["media_parts"] or None,
         media_metadata=prepared["media_metadata"] if prepared["media_parts"] else None,
         data_classification=data_class,
-        provider=GD2_MODEL,
+        provider=selected_provider,
         workspace_path=workspace_path,
         base=base,
         gd2_client=gd2_client,
         spend_ledger=s_ledger,
         calibration_ledger=c_ledger,
-        policy_override=eff_policy,
+        policy_override=runner_policy,
         untrusted_content=clean.get("untrusted_content"),
         trusted_state_only=clean.get("trusted_state_only"),
+        approval_store=a_store,
+        console_base_url=console_base_url,
+        laya_socket_path=laya_socket_path,
     )
     return _compact_run_result(res)
 
@@ -524,6 +717,7 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
         legacy = legacy_mod
 
     initialized = False
+    client_elicitation = False
     while True:
         line = sys.stdin.buffer.readline(512_001)
         if not line:
@@ -547,11 +741,15 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                 raise AutoError("MCP_PARAMS")
             if method == "initialize":
                 proto = params.get("protocolVersion")
+                client_elicitation = supports_elicitation(params.get("capabilities"))
                 initialized = True
                 result = {
                     "protocolVersion": proto if proto in MCP_VERSIONS else MCP_VERSIONS[0],
                     "serverInfo": {"name": "qualixar-decision-layer", "version": __version__},
-                    "capabilities": {"tools": {"listChanged": False}},
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
                     "instructions": (
                         "Qualixar Decision Layer v2.0 advisory control plane. "
                         "Use decide_route, decide_run, and decide_record. "
@@ -564,6 +762,42 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                 raise AutoError("MCP_INITIALIZE_FIRST")
             elif method == "tools/list":
                 result = {"tools": definitions_v2(profile=chosen, legacy=legacy)}
+            elif method == "resources/list":
+                store = ApprovalStore(resolve_approvals_db_path(base))
+                items = store.list_pending()
+                result = {
+                    "resources": [
+                        {
+                            "uri": f"ui://qualixar-decision/approval/{item['approval_id']}",
+                            "name": f"Approval {item['approval_id']} ({item['kind']})",
+                            "mimeType": "text/html",
+                        }
+                        for item in items
+                    ]
+                }
+            elif method == "resources/read":
+                uri = str(params.get("uri", ""))
+                prefix = "ui://qualixar-decision/approval/"
+                if not uri.startswith(prefix):
+                    raise AutoError("MCP_RESOURCE_NOT_FOUND")
+                aid = uri[len(prefix):].strip()
+                store = ApprovalStore(resolve_approvals_db_path(base))
+                row = store.get_approval(aid)
+                if row is None:
+                    raise AutoError("MCP_RESOURCE_NOT_FOUND")
+                console_base = os.environ.get("DECISION_CONSOLE_URL") or "http://127.0.0.1:0"
+                html_doc = render_ui_approval_widget(
+                    row, console_url=f"{console_base.rstrip('/')}/v2/approvals/{aid}"
+                )
+                result = {
+                    "contents": [
+                        {
+                            "uri": uri,
+                            "mimeType": "text/html",
+                            "text": html_doc,
+                        }
+                    ]
+                }
             elif method == "tools/call":
                 try:
                     output = dispatch_v2(
@@ -573,6 +807,11 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                         legacy=legacy,
                         base=base,
                     )
+                    if client_elicitation and output.get("approval_id"):
+                        store = ApprovalStore(resolve_approvals_db_path(base))
+                        row = store.get_approval(str(output["approval_id"]))
+                        if row is not None:
+                            output = {**output, "elicitation_hint": build_elicitation_request(row)}
                     result = {"content": [{"type": "text", "text": canonical(output).decode()}], "isError": False}
                 except Exception as err:
                     safe = str(err) if isinstance(err, AutoError) else "DECISION_TOOL_UNAVAILABLE"

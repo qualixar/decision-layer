@@ -3,9 +3,11 @@ name: jev-use-cases
 description: Use Jev decision contracts and the 55-recipe catalog for bounded choices such as task/tool/skill routing, work-item priority, creator content format, file ranking, context sieving, injection triage, claim verification, patch review, retry decisions, research ranking and memory admission. Read the required fields first; use synthetic fixtures offline before a live call.
 ---
 
-# Jev decision contracts
+# Decision Layer v2 recipes and legacy contracts
 
-Twenty bounded decision workflows, each with a fixed input contract and a locally evaluated gate. They are older and narrower than the recipe catalog: a contract names its required fields exactly and refuses anything else. Reach for one when the question matches a contract; use `jev_recipe_catalog` when it does not.
+Use **`decide_route`** for closed-list routing across tools, skills, or workflows, and **`decide_run`** for built-in or user-overlay `adl.recipe.v2` recipes (`engineering.*`, `media.*`, `analytics.*`). Inspect available recipes offline with `qdecide catalog` and verify contracts offline with `qdecide selftest`. Record attested human or broker-observed test outcomes with **`decide_record`** (or in the Decision Console Calibration Studio at `/v2/calibration`).
+
+Legacy v1 contracts (`jev_catalog`, `jev_describe`, `jev_run_fixture`, `jev_evaluate`, `jev_recipe_try`) remain available under `DECISION_LAYER_MCP_PROFILE=legacy` for backward compatibility.
 
 ## Why call these at all
 

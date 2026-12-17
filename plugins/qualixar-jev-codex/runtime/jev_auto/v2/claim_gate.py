@@ -342,6 +342,125 @@ def evaluate_bin_risk(
     }
 
 
+def empirical_bernstein_ucb(
+    mean_loss: float,
+    sample_var: float,
+    n: int,
+    *,
+    alpha: float = 0.05,
+) -> float:
+    """Maurer-Pontil one-sided Empirical Bernstein UCB for bounded losses L_j in [0, 1].
+
+    UCB_EB = mean_loss + sqrt(2 * sample_var * ln(2/alpha) / n) + 7 * ln(2/alpha) / (3 * (n - 1)).
+    """
+    n = _check_count("n", n)
+    alpha = _check_open_unit("alpha", alpha)
+    if (
+        isinstance(mean_loss, bool)
+        or not isinstance(mean_loss, (int, float))
+        or not math.isfinite(mean_loss)
+        or not (0.0 <= float(mean_loss) <= 1.0)
+    ):
+        raise ValueError("mean_loss must be in [0, 1]")
+    if (
+        isinstance(sample_var, bool)
+        or not isinstance(sample_var, (int, float))
+        or not math.isfinite(sample_var)
+        or float(sample_var) < 0.0
+    ):
+        raise ValueError("sample_var must be >= 0")
+    if n < 2:
+        return 1.0
+    log_term = math.log(2.0 / alpha)
+    bound = (
+        float(mean_loss)
+        + math.sqrt(2.0 * float(sample_var) * log_term / n)
+        + (7.0 * log_term) / (3.0 * (n - 1))
+    )
+    return min(1.0, bound)
+
+
+def min_zero_loss_eb_n(delta_eff: float, alpha: float = 0.05) -> int:
+    """Smallest n_b such that Empirical Bernstein UCB <= delta_eff at mean_loss = sample_var = 0."""
+    delta_eff = _check_open_unit("delta_eff", delta_eff)
+    alpha = _check_open_unit("alpha", alpha)
+    n = max(2, math.ceil(1.0 + (7.0 * math.log(2.0 / alpha)) / (3.0 * delta_eff)))
+    while empirical_bernstein_ucb(0.0, 0.0, n, alpha=alpha) > delta_eff:
+        n += 1
+    return n
+
+
+def evaluate_continuous_bin_risk(
+    losses: Sequence[float],
+    *,
+    delta_0: float = 0.05,
+    kappa: float = 1.0,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Certify a continuous fractional-loss bin L_j in [0, 1] using Maurer-Pontil EB UCB."""
+    vals = [float(x) for x in losses]
+    n = len(vals)
+    delta_0 = _check_open_unit("delta_0", delta_0)
+    alpha = _check_open_unit("alpha", alpha)
+    if isinstance(kappa, bool) or not isinstance(kappa, (int, float)) or not math.isfinite(kappa) or kappa <= 0.0:
+        raise ValueError("kappa must be > 0")
+    delta_eff = delta_0 / float(kappa)
+    if n < 2:
+        return {
+            "certified": False,
+            "ucb": 1.0,
+            "delta_eff": delta_eff,
+            "mean_loss": vals[0] if n == 1 else 1.0,
+            "sample_var": 0.0,
+            "n": n,
+            "min_zero_loss_eb_n": min_zero_loss_eb_n(delta_eff, alpha),
+        }
+    mean_l = sum(vals) / n
+    var_l = sum((v - mean_l) ** 2 for v in vals) / (n - 1)
+    ucb = empirical_bernstein_ucb(mean_l, var_l, n, alpha=alpha)
+    return {
+        "certified": bool(ucb <= delta_eff),
+        "ucb": ucb,
+        "delta_eff": delta_eff,
+        "mean_loss": mean_l,
+        "sample_var": var_l,
+        "n": n,
+        "min_zero_loss_eb_n": min_zero_loss_eb_n(delta_eff, alpha),
+    }
+
+
+def certify_bins_holm_bonferroni(
+    bins: Sequence[Any],
+    *,
+    delta_0: float = 0.05,
+    kappa: float = 1.0,
+    alpha: float = 0.05,
+    max_bins: int = 5,
+) -> list[dict[str, Any]]:
+    """Simultaneous multi-bin certification applying Bonferroni/Holm alpha / B_bins (B <= 5)."""
+    bin_list = list(bins)
+    if not bin_list:
+        return []
+    if len(bin_list) > max_bins:
+        raise ValueError(f"simultaneous bin certification supports at most {max_bins} bins")
+    alpha_adj = _check_open_unit("alpha", alpha) / len(bin_list)
+    results: list[dict[str, Any]] = []
+    for b in bin_list:
+        ev = evaluate_bin_risk(
+            _bin_field(b, "n"),
+            _bin_field(b, "errors"),
+            delta_0=delta_0,
+            kappa=kappa,
+            alpha=alpha_adj,
+        )
+        results.append({
+            "bin_id": _bin_field(b, "bin_id"),
+            "alpha_adjusted": alpha_adj,
+            **ev,
+        })
+    return results
+
+
 def _bin_field(bin_: Any, key: str) -> Any:
     if isinstance(bin_, Mapping):
         return bin_.get(key)
@@ -582,11 +701,15 @@ __all__ = [
     "TIER_KAPPA",
     "TIER_PROSE",
     "TIER_TECHNICAL",
+    "certify_bins_holm_bonferroni",
     "classify_claim_criticality",
+    "empirical_bernstein_ucb",
     "evaluate_bin_risk",
     "evaluate_claim",
     "evaluate_claims_batch",
+    "evaluate_continuous_bin_risk",
     "min_zero_error_n",
+    "min_zero_loss_eb_n",
     "select_bin_for_prob",
     "span_exists",
 ]

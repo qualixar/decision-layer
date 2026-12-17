@@ -32,6 +32,7 @@ from typing import Callable
 from urllib.parse import parse_qs
 
 from . import SetupSession
+from .decision_console import DecisionConsole
 from .host_inventory import inventory_hosts
 from .local_attestor import attest_local_config
 from .setup_controller import SetupChoice, SetupController, SetupError
@@ -182,13 +183,20 @@ class SetupServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], controller: SetupController,
                  *, host_inventory: Callable[[], list[dict[str, object]]] = inventory_hosts,
-                 claude_policy: Callable[[], dict[str, object] | None] = claude_policy_notice):
+                 claude_policy: Callable[[], dict[str, object] | None] = claude_policy_notice,
+                 state_base: Path | None = None,
+                 catalog_path: Path | None = None):
         if address[0] != "127.0.0.1":
             raise ValueError("SETUP_LOOPBACK_ONLY")
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
         self.state_lock = threading.Lock()
         super().__init__(address, _SetupHandler)
         self.controller = controller
+        self.console = DecisionConsole(
+            state_base=state_base,
+            credential_store=getattr(controller, "credential_store", None),
+            catalog_path=catalog_path,
+        )
         self.host_inventory = host_inventory
         self.claude_policy = claude_policy
         self.setup_session = SetupSession.create(port=self.server_port)
@@ -209,6 +217,11 @@ class SetupServer(ThreadingHTTPServer):
     def launch_url(self) -> str:
         """The private link for the browser opener. Never print it to a pipe or return it over MCP."""
         return f"http://127.0.0.1:{self.server_port}{self.launch_path}"
+
+    def console_launch_url(self, route: str = "/v2/policy") -> str:
+        """One-time launch link opening directly into a Decision Console v2 route."""
+        clean = route if route.startswith("/v2") else "/v2/policy"
+        return f"http://127.0.0.1:{self.server_port}{clean}?t={self._launch_token}"
 
     def redeem_launch_token(self, supplied: str) -> bool:
         """True exactly once, for the exact token; every replay is refused."""
@@ -318,9 +331,59 @@ class _SetupHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _is_v2_route(self, path: str) -> bool:
+        route = path.split("?", 1)[0]
+        return route == "/v2" or route.startswith("/v2/")
+
+    def _v2_form(self) -> dict[str, list[str]] | None:
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+        if (not self._host_ok() or self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}"
+                or len(fetch_sites) > 1 or (fetch_sites and fetch_sites[0] != "same-origin")):
+            self._error(403, "CROSS_ORIGIN_REJECTED")
+            return None
+        if self.headers.get("Transfer-Encoding") or self.headers.get("Content-Type") != "application/x-www-form-urlencoded":
+            self._error(415, "SETUP_FORM_REQUIRED")
+            return None
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self._error(411, "SETUP_LENGTH_REQUIRED")
+            return None
+        if length < 1 or length > 65_536:
+            self._error(413, "SETUP_BODY_TOO_LARGE")
+            return None
+        self.connection.settimeout(3)
+        try:
+            raw = self.rfile.read(length)
+            parsed = self.server.console.parse_form(raw)
+        except Exception:
+            self._error(400, "SETUP_FORM_INVALID")
+            return None
+        csrf = (parsed.get("csrf") or [""])[0]
+        if not self._session_cookie_ok() or not csrf.isascii() or not self.server.setup_session.matches(
+                session=self.server.setup_session.session, csrf=csrf):
+            self._error(403, "SESSION_INVALID")
+            return None
+        return parsed
+
     def do_GET(self) -> None:
         if not self._host_ok():
             self._error(403, "CROSS_ORIGIN_REJECTED")
+            return
+        if self._is_v2_route(self.path):
+            if not self.server.setup_session.matches(
+                session=self.server.setup_session.session, csrf=self.server.setup_session.csrf
+            ):
+                self._error(410, "SETUP_SESSION_EXPIRED")
+                return
+            set_cookie = False
+            if not self._session_cookie_ok():
+                if not self._redeem_launch_link():
+                    self._error(403, "SETUP_LINK_REQUIRED")
+                    return
+                set_cookie = True
+            status, body = self.server.console.handle_get(self.path, self.server.setup_session.csrf)
+            self._send(status, body, cookie=set_cookie)
             return
         if self.path == "/status":
             if not self._session_cookie_ok():
@@ -414,7 +477,8 @@ class _SetupHandler(BaseHTTPRequestHandler):
             for host in hosts if isinstance(host, dict)
         )
         content = (
-            "<p class='hint'>Step 1 of 2 · Choose how Jev will answer decisions in this workspace.</p>"
+            "<p class='hint'>Step 1 of 2 · Choose how Jev will answer decisions in this workspace. "
+            "<a href='/v2/policy'>Open Decision Layer v2 Console</a></p>"
             + ("<p><a href='/status'>View current workspace settings</a></p>" if self.server.controller.policy_exists() else "") +
             f"<p><strong>{_HARNESS_SCOPE}</strong> You do not approve again per harness.</p>"
             + self._claude_policy_notice() +
@@ -538,6 +602,17 @@ class _SetupHandler(BaseHTTPRequestHandler):
             raise SetupError("SETUP_SCOPE_INVALID") from error
 
     def do_POST(self) -> None:
+        if self._is_v2_route(self.path):
+            v2_form = self._v2_form()
+            if v2_form is None:
+                return
+            with self.server.state_lock:
+                if self._limited():
+                    status, body = self.server.console.handle_post(
+                        self.path, v2_form, self.server.setup_session.csrf
+                    )
+                    self._send(status, body)
+            return
         if self.path not in ("/preview", "/apply"):
             self._error(404, "ROUTE_NOT_FOUND")
             return

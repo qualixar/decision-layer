@@ -33,7 +33,7 @@ class CredentialStore(Protocol):
     def available(self) -> bool: ...
 
 
-_PROVIDERS = frozenset(("typesafe", "openrouter"))
+_PROVIDERS = frozenset(("typesafe", "openrouter", "gemini-decision-2", "approval-hmac", "attestation-hmac"))
 _MIN_CREDENTIAL = 8
 _MAX_CREDENTIAL = 4096
 

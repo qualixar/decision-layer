@@ -121,6 +121,9 @@ def build_receipt_v2(
         "matched_rule_id": verdict.get("matched_rule_id"),
         "calibration_status": verdict.get("calibration_status", "SPECIFICATION_NOT_MODEL_EVALUATED"),
         "capped_by_calibration": bool(verdict.get("capped_by_calibration", False)),
+        "governing_prob": verdict.get("governing_prob"),
+        "sentinel_failed": bool(verdict.get("sentinel_failed", False)),
+        "recalibrated": bool(verdict.get("recalibrated", False)),
         "reasons": list(verdict.get("reasons", [])),
         "usage": dict(usage or {}),
         "elapsed_ms": elapsed_ms,
@@ -133,8 +136,9 @@ def build_receipt_v2(
 class CalibrationLedger:
     """Private SQLite WAL store for hash-chained v2 receipts, outcomes, and cell status."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, credential_store: Any | None = None) -> None:
         self.path = Path(db_path).expanduser().absolute()
+        self._credential_store = credential_store
         private_dir(self.path.parent)
         trusted_path(self.path)
         self._init_schema()
@@ -202,6 +206,22 @@ class CalibrationLedger:
                     output_hash TEXT NOT NULL,
                     recorded_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS recalibration_models (
+                    cell_id TEXT PRIMARY KEY,
+                    model_json BLOB NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS canary_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cell_id TEXT NOT NULL,
+                    run_at REAL NOT NULL,
+                    tier TEXT NOT NULL,
+                    drifted INTEGER NOT NULL,
+                    linf REAL NOT NULL,
+                    mean_abs_diff REAL NOT NULL,
+                    t_stat REAL NOT NULL,
+                    report_json BLOB NOT NULL
+                );
                 """
             )
 
@@ -209,7 +229,19 @@ class CalibrationLedger:
         return self.path.with_name(self.path.name + ".attest.key")
 
     def _local_attestation_key(self) -> bytes:
-        """Load or create the private fallback attestation key beside the DB (mode 0600)."""
+        """Load or create the private attestation key (Keychain if injected, else 0600 local file)."""
+        if self._credential_store is not None:
+            try:
+                val = self._credential_store.get("attestation-hmac")
+                if isinstance(val, str) and len(val) >= 32:
+                    return bytes.fromhex(val) if len(val) == 64 else val.encode("utf-8")
+            except Exception:
+                fresh = secrets.token_bytes(_ATTESTATION_KEY_BYTES)
+                try:
+                    self._credential_store.put("attestation-hmac", fresh.hex())
+                    return fresh
+                except Exception:
+                    pass
         key_path = self._key_path()
         if key_path.is_symlink():
             raise AutoError("OUTCOME_ATTESTATION_INVALID")
@@ -365,6 +397,170 @@ class CalibrationLedger:
                 return {"valid": False, "count": len(rows), "broken_at_seq": seq, "reason": "BODY_HASH_MISMATCH"}
             expected_prev = stored_hash
         return {"valid": True, "count": len(rows), "head_hash": expected_prev}
+
+    def list_cells(self) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT cell_id, recipe_id, version, shape_sha256, provider, model, language, "
+                "status, updated_at, suspend_reason FROM cells ORDER BY updated_at DESC"
+            ).fetchall()
+        return [
+            {
+                "cell_id": r[0],
+                "recipe_id": r[1],
+                "version": r[2],
+                "shape_sha256": r[3],
+                "provider": r[4],
+                "model": r[5],
+                "language": r[6],
+                "status": r[7],
+                "updated_at": r[8],
+                "suspend_reason": r[9],
+            }
+            for r in rows
+        ]
+
+    def list_recent_receipts(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT seq, receipt_sha256, cell_id, recipe_id, recorded_at, body "
+                "FROM receipts ORDER BY seq DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for seq, rsha, cid, rid, rec_at, raw_body in rows:
+            body = decode(raw_body)
+            out.append({
+                "seq": seq,
+                "receipt_sha256": rsha,
+                "cell_id": cid,
+                "recipe_id": rid,
+                "recorded_at": rec_at,
+                "action": body.get("action"),
+                "status": body.get("status"),
+                "calibration_status": body.get("calibration_status"),
+                "governing_prob": body.get("governing_prob"),
+                "sentinel_failed": bool(body.get("sentinel_failed", False)),
+                "recalibrated": bool(body.get("recalibrated", False)),
+            })
+        return out
+
+    def get_cell_outcomes_with_receipts(self, cell_id: str) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT o.receipt_sha256, o.correct, o.label_source, o.recorded_at, r.body "
+                "FROM outcomes o JOIN receipts r ON o.receipt_sha256 = r.receipt_sha256 "
+                "WHERE o.cell_id = ? ORDER BY o.id ASC",
+                (cell_id,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for rsha, correct, source, rec_at, raw_body in rows:
+            body = decode(raw_body)
+            gp = body.get("governing_prob")
+            out.append({
+                "receipt_sha256": rsha,
+                "correct": bool(correct),
+                "label_source": source,
+                "recorded_at": rec_at,
+                "governing_prob": float(gp) if isinstance(gp, (int, float)) and not isinstance(gp, bool) else 1.0,
+                "sentinel_failed": bool(body.get("sentinel_failed", False)),
+            })
+        return out
+
+    def get_cell_sentinel_failure_rate(self, cell_id: str) -> tuple[float, int, int]:
+        """Compute `(failure_rate, failed_count, total_receipts)` directly from stored receipts."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT body FROM receipts WHERE cell_id = ?",
+                (cell_id,),
+            ).fetchall()
+        total = len(rows)
+        if total == 0:
+            return 0.0, 0, 0
+        failed = 0
+        for (raw_body,) in rows:
+            body = decode(raw_body)
+            reasons = body.get("reasons") or ()
+            if bool(body.get("sentinel_failed")) or any(
+                isinstance(r, str) and "SENTINEL" in r.upper() for r in reasons
+            ):
+                failed += 1
+        return failed / total, failed, total
+
+    def save_recalibration_model(self, cell_id: str, model: Mapping[str, Any], *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "INSERT INTO recalibration_models(cell_id, model_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(cell_id) DO UPDATE SET model_json = excluded.model_json, updated_at = excluded.updated_at",
+                    (cell_id, canonical(dict(model)), ts),
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+
+    def load_recalibration_model(self, cell_id: str) -> dict[str, Any] | None:
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT model_json FROM recalibration_models WHERE cell_id = ?",
+                (cell_id,),
+            ).fetchone()
+        return decode(row[0]) if row else None
+
+    def record_canary_run(self, cell_id: str, report: Mapping[str, Any], *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "INSERT INTO canary_history(cell_id, run_at, tier, drifted, linf, mean_abs_diff, t_stat, report_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        cell_id,
+                        ts,
+                        str(report.get("severity", report.get("tier", "OK"))),
+                        1 if report.get("drifted") else 0,
+                        float(report.get("linf", 0.0)),
+                        float(report.get("mean_abs_shift", report.get("mean_abs_diff", 0.0))),
+                        float(report.get("t_stat", 0.0)),
+                        canonical(dict(report)),
+                    ),
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+
+    def list_canary_history(self, cell_id: str | None = None, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self._conn() as c:
+            if cell_id is not None:
+                rows = c.execute(
+                    "SELECT id, cell_id, run_at, tier, drifted, linf, mean_abs_diff, t_stat "
+                    "FROM canary_history WHERE cell_id = ? ORDER BY run_at DESC LIMIT ?",
+                    (cell_id, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT id, cell_id, run_at, tier, drifted, linf, mean_abs_diff, t_stat "
+                    "FROM canary_history ORDER BY run_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+        return [
+            {
+                "id": r[0],
+                "cell_id": r[1],
+                "run_at": r[2],
+                "tier": r[3],
+                "drifted": bool(r[4]),
+                "linf": r[5],
+                "mean_abs_diff": r[6],
+                "t_stat": r[7],
+            }
+            for r in rows
+        ]
 
     def get_cell_status(self, cell_id: str) -> str:
         with self._conn() as c:

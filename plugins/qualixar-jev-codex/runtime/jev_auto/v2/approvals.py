@@ -1,0 +1,623 @@
+"""Human-in-the-loop approval store and HMAC grant protocol for Decision Layer v2.
+
+Agents can create pending requests (egress ask, MUST_ASK arguments, SHORTLIST
+candidate selection, cap overrides) but ONLY a human action through the local
+loopback Decision Console can mint the HMAC grant bound to the exact request
+digest. No tool argument can self-grant approval.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import html
+import os
+import secrets
+import sqlite3
+import stat
+import time
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ..common import AutoError, canonical, decode, digest, home_root, private_dir, trusted_path
+
+DEFAULT_APPROVALS_DB = "approvals.sqlite3"
+DEFAULT_APPROVAL_TTL_SECONDS = 600.0
+_HMAC_KEY_BYTES = 32
+
+APPROVAL_KINDS = frozenset({
+    "egress_ask",
+    "provider_folder",
+    "must_ask",
+    "shortlist",
+    "cap_override",
+})
+DECISION_KINDS = frozenset({
+    "allow_once",
+    "always_folder_provider",
+    "deny",
+    "must_ask_args",
+    "shortlist_pick",
+})
+
+# Host capability matrix for in-host rendering vs loopback Decision Console fallback.
+HOST_RENDER_MATRIX: dict[str, dict[str, Any]] = {
+    "claude-code": {
+        "elicitation": True,
+        "mcp_apps_ui": False,
+        "fallback": "approval_url",
+    },
+    "antigravity": {
+        "elicitation": True,
+        "mcp_apps_ui": True,
+        "fallback": "approval_url",
+    },
+    "codex": {
+        "elicitation": False,
+        "mcp_apps_ui": False,
+        "fallback": "approval_url",
+    },
+    "vscode": {
+        "elicitation": True,
+        "mcp_apps_ui": True,
+        "fallback": "approval_url",
+    },
+}
+
+
+def resolve_approvals_db_path(base: Path | str | None = None) -> Path:
+    root = Path(base).expanduser() if base is not None else home_root()
+    return root / DEFAULT_APPROVALS_DB
+
+
+def compute_request_digest(
+    *,
+    kind: str,
+    recipe_id: str | None = None,
+    shape_sha256: str | None = None,
+    data_classification: str | None = None,
+    provider: str | None = None,
+    media_files: Sequence[Mapping[str, Any]] = (),
+    reserved_nano_usd: int = 0,
+    workspace_path: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> str:
+    """Canonical SHA-256 binding an approval grant to the exact request parameters."""
+    norm_media = sorted(
+        (
+            {
+                "path": str(item.get("path", "")),
+                "size_bytes": int(item.get("size_bytes", 0)),
+            }
+            for item in media_files
+            if isinstance(item, Mapping)
+        ),
+        key=lambda x: (x["path"], x["size_bytes"]),
+    )
+    payload = {
+        "kind": str(kind),
+        "recipe_id": recipe_id or "",
+        "shape_sha256": shape_sha256 or "",
+        "data_classification": data_classification or "",
+        "provider": provider or "",
+        "media_files": norm_media,
+        "reserved_nano_usd": int(reserved_nano_usd),
+        "workspace_path": str(workspace_path or ""),
+        "extra": dict(extra or {}),
+    }
+    return digest(payload)
+
+
+def _grant_mac(
+    key: bytes,
+    approval_id: str,
+    request_digest: str,
+    decision_kind: str,
+    payload_hash: str,
+) -> str:
+    msg = f"{approval_id}:{request_digest}:{decision_kind}:{payload_hash}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def _load_keychain_secret(service_provider: str, credential_store: Any | None = None) -> bytes | None:
+    store = credential_store
+    if store is None:
+        if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
+            return None
+        try:
+            from src.adl.api.credential_store import credential_store_for_platform
+            store = credential_store_for_platform(interactive=False)
+        except Exception:
+            return None
+    try:
+        available = getattr(store, "available", None)
+        if callable(available) and not available():
+            return None
+        val = store.get(service_provider)
+        if isinstance(val, str) and len(val) >= 32:
+            return bytes.fromhex(val) if len(val) == 64 else val.encode("utf-8")
+    except Exception:
+        return None
+    return None
+
+
+def _save_keychain_secret(service_provider: str, raw_key: bytes, credential_store: Any | None = None) -> bool:
+    store = credential_store
+    if store is None:
+        if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
+            return False
+        try:
+            from src.adl.api.credential_store import credential_store_for_platform
+            store = credential_store_for_platform(interactive=False)
+        except Exception:
+            return False
+    try:
+        available = getattr(store, "available", None)
+        if callable(available) and not available():
+            return False
+        store.put(service_provider, raw_key.hex())
+        return True
+    except Exception:
+        return False
+
+
+def supports_elicitation(client_capabilities: Mapping[str, Any] | None) -> bool:
+    """Return True when the MCP client advertised elicitation support."""
+    if not isinstance(client_capabilities, Mapping):
+        return False
+    return isinstance(client_capabilities.get("elicitation"), Mapping)
+
+
+def build_elicitation_request(approval: Mapping[str, Any]) -> dict[str, Any]:
+    """Build an MCP 2025-06-18 `elicitation/create` payload for MUST_ASK, SHORTLIST, or egress."""
+    kind = str(approval.get("kind", "egress_ask"))
+    summary = approval.get("summary") if isinstance(approval.get("summary"), Mapping) else {}
+    approval_id = str(approval.get("approval_id", ""))
+    if kind == "must_ask":
+        missing = list(summary.get("missing_args") or ())
+        props = {
+            str(arg): {"type": "string", "title": str(arg), "minLength": 1}
+            for arg in missing
+            if isinstance(arg, str) and arg
+        }
+        return {
+            "method": "elicitation/create",
+            "params": {
+                "message": (
+                    f"Supply missing required arguments for {summary.get('selected_id', 'tool')} "
+                    f"(approval {approval_id}). Submit via the local Decision Console."
+                ),
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": props,
+                    "required": list(props.keys()),
+                },
+            },
+        }
+    if kind == "shortlist":
+        cands = list(summary.get("candidates") or ())
+        enum_vals = [str(c.get("id") if isinstance(c, Mapping) else c) for c in cands if c]
+        return {
+            "method": "elicitation/create",
+            "params": {
+                "message": f"Choose one shortlisted option (approval {approval_id}).",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "selected_id": {
+                            "type": "string",
+                            "enum": enum_vals or ["cancel"],
+                        }
+                    },
+                    "required": ["selected_id"],
+                },
+            },
+        }
+    return {
+        "method": "elicitation/create",
+        "params": {
+            "message": (
+                f"Approve {summary.get('provider', 'cloud provider')} for "
+                f"{summary.get('recipe_id', 'decision')} ({summary.get('reason', kind)})?"
+            ),
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "decision": {
+                        "type": "string",
+                        "enum": ["allow_once", "always_folder_provider", "deny"],
+                    }
+                },
+                "required": ["decision"],
+            },
+        },
+    }
+
+
+def render_ui_approval_widget(approval: Mapping[str, Any], *, console_url: str) -> str:
+    """Self-contained HTML widget for MCP Apps `ui://qualixar-decision/approval/<id>`.
+
+    Always submits human choice to the loopback Decision Console; never through the model.
+    """
+    aid = html.escape(str(approval.get("approval_id", "")), quote=True)
+    kind = html.escape(str(approval.get("kind", "")), quote=True)
+    summary = approval.get("summary") if isinstance(approval.get("summary"), Mapping) else {}
+    recipe = html.escape(str(summary.get("recipe_id") or summary.get("selected_id") or "decision"), quote=True)
+    provider = html.escape(str(summary.get("provider") or "local"), quote=True)
+    reason = html.escape(str(summary.get("reason") or kind), quote=True)
+    link = html.escape(console_url, quote=True)
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<title>Qualixar Approval Request</title>"
+        "<style>body{background:#0e1220;color:#eef2ff;font:14px/1.5 system-ui;padding:16px}"
+        ".card{background:#1a2234;border:1px solid #354260;border-radius:12px;padding:16px;max-width:560px}"
+        "a.btn{display:inline-block;background:#f59e0b;color:#111827;padding:8px 14px;border-radius:8px;"
+        "font-weight:700;text-decoration:none;margin-top:8px}</style></head><body><div class='card'>"
+        f"<h2>Human Approval Required</h2><p><strong>ID:</strong> <code>{aid}</code></p>"
+        f"<p><strong>Kind:</strong> {kind} · <strong>Target:</strong> <code>{recipe}</code> · "
+        f"<strong>Provider:</strong> <code>{provider}</code></p>"
+        f"<p><strong>Reason:</strong> {reason}</p>"
+        f"<p>Approvals are granted only in the local Decision Console and never through chat.</p>"
+        f"<a class='btn' href='{link}' target='_blank' rel='noreferrer'>Open Local Decision Console</a>"
+        "</div></body></html>"
+    )
+
+
+class ApprovalStore:
+    """Private 0600 SQLite WAL store for pending approvals and HMAC-signed human grants."""
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        secret_key: bytes | None = None,
+        credential_store: Any | None = None,
+    ) -> None:
+        self.path = Path(db_path).expanduser().absolute()
+        self._explicit_key = secret_key
+        self._credential_store = credential_store
+        private_dir(self.path.parent)
+        trusted_path(self.path)
+        self._init_schema()
+
+    @contextlib.contextmanager
+    def _conn(self):
+        trusted_path(self.path)
+        old = os.umask(0o077)
+        try:
+            conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        finally:
+            os.umask(old)
+        if os.name != "nt" and self.path.exists():
+            self.path.chmod(0o600)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            yield conn
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._conn() as c:
+            c.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS pending_approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    request_digest TEXT NOT NULL,
+                    summary_json BLOB NOT NULL,
+                    workspace_path TEXT,
+                    provider TEXT,
+                    recipe_id TEXT,
+                    created_at REAL NOT NULL,
+                    expires_at REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    decision_kind TEXT,
+                    decision_payload BLOB,
+                    grant_hmac TEXT,
+                    decided_at REAL,
+                    consumed_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS folder_provider_grants (
+                    folder_path TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    allow_media INTEGER NOT NULL DEFAULT 0,
+                    granted_at REAL NOT NULL,
+                    PRIMARY KEY (folder_path, provider)
+                );
+                """
+            )
+
+    def _key_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".hmac.key")
+
+    def _hmac_key(self) -> bytes:
+        if self._explicit_key is not None:
+            return self._explicit_key
+        # Use Keychain only when an explicit credential_store was injected; otherwise
+        # keep the per-DB 0600 key deterministic across tests and multi-process brokers.
+        if self._credential_store is not None:
+            kc = _load_keychain_secret("approval-hmac", self._credential_store)
+            if kc is not None:
+                return kc
+            fresh = secrets.token_bytes(_HMAC_KEY_BYTES)
+            if _save_keychain_secret("approval-hmac", fresh, self._credential_store):
+                return fresh
+        key_path = self._key_path()
+        if key_path.is_symlink():
+            raise AutoError("APPROVAL_INVALID")
+        if not key_path.exists():
+            old = os.umask(0o077)
+            try:
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                fd = None
+            finally:
+                os.umask(old)
+            if fd is not None:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(secrets.token_bytes(_HMAC_KEY_BYTES))
+        info = key_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise AutoError("APPROVAL_INVALID")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            key_path.chmod(0o600)
+        key = key_path.read_bytes()
+        if len(key) < _HMAC_KEY_BYTES:
+            raise AutoError("APPROVAL_INVALID")
+        return key
+
+    def create_pending(
+        self,
+        *,
+        kind: str,
+        request_digest: str,
+        summary: Mapping[str, Any],
+        workspace_path: str | None = None,
+        provider: str | None = None,
+        recipe_id: str | None = None,
+        ttl_seconds: float = DEFAULT_APPROVAL_TTL_SECONDS,
+        console_base_url: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if kind not in APPROVAL_KINDS:
+            raise AutoError("APPROVAL_KIND_INVALID")
+        ts = time.time() if now is None else float(now)
+        expires_at = ts + max(30.0, float(ttl_seconds))
+        approval_id = secrets.token_hex(8)
+        summary_dict = dict(summary)
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                c.execute(
+                    "INSERT INTO pending_approvals("
+                    "approval_id, kind, request_digest, summary_json, workspace_path, provider, recipe_id, "
+                    "created_at, expires_at, status"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+                    (
+                        approval_id,
+                        kind,
+                        request_digest,
+                        canonical(summary_dict),
+                        str(workspace_path) if workspace_path else None,
+                        str(provider) if provider else None,
+                        str(recipe_id) if recipe_id else None,
+                        ts,
+                        expires_at,
+                    ),
+                )
+                c.execute("COMMIT")
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+        base_url = (console_base_url or os.environ.get("DECISION_CONSOLE_URL") or "http://127.0.0.1:0").rstrip("/")
+        return {
+            "approval_id": approval_id,
+            "kind": kind,
+            "request_digest": request_digest,
+            "summary": summary_dict,
+            "workspace_path": workspace_path,
+            "provider": provider,
+            "recipe_id": recipe_id,
+            "created_at": ts,
+            "expires_at": expires_at,
+            "status": "pending",
+            "approval_url": f"{base_url}/v2/approvals/{approval_id}",
+            "ui_resource": f"ui://qualixar-decision/approval/{approval_id}",
+        }
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        if not isinstance(approval_id, str) or not approval_id:
+            return None
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT approval_id, kind, request_digest, summary_json, workspace_path, provider, "
+                "recipe_id, created_at, expires_at, status, decision_kind, decision_payload, "
+                "grant_hmac, decided_at, consumed_at "
+                "FROM pending_approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return self._row_to_dict(row)
+
+    def list_pending(self, *, include_decided: bool = False, now: float | None = None) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        with self._conn() as c:
+            if include_decided:
+                rows = c.execute(
+                    "SELECT approval_id, kind, request_digest, summary_json, workspace_path, provider, "
+                    "recipe_id, created_at, expires_at, status, decision_kind, decision_payload, "
+                    "grant_hmac, decided_at, consumed_at "
+                    "FROM pending_approvals ORDER BY created_at DESC LIMIT 100"
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT approval_id, kind, request_digest, summary_json, workspace_path, provider, "
+                    "recipe_id, created_at, expires_at, status, decision_kind, decision_payload, "
+                    "grant_hmac, decided_at, consumed_at "
+                    "FROM pending_approvals WHERE status = 'pending' AND expires_at > ? "
+                    "ORDER BY created_at DESC LIMIT 100",
+                    (ts,),
+                ).fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "approval_id": row[0],
+            "kind": row[1],
+            "request_digest": row[2],
+            "summary": decode(row[3]) if row[3] else {},
+            "workspace_path": row[4],
+            "provider": row[5],
+            "recipe_id": row[6],
+            "created_at": row[7],
+            "expires_at": row[8],
+            "status": row[9],
+            "decision_kind": row[10],
+            "decision_payload": decode(row[11]) if row[11] else {},
+            "grant_hmac": row[12],
+            "decided_at": row[13],
+            "consumed_at": row[14],
+        }
+
+    def grant_approval(
+        self,
+        approval_id: str,
+        decision_kind: str,
+        *,
+        payload: Mapping[str, Any] | None = None,
+        allow_media: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Record a human decision from the local loopback Decision Console and mint HMAC grant."""
+        if decision_kind not in DECISION_KINDS:
+            raise AutoError("APPROVAL_DECISION_INVALID")
+        ts = time.time() if now is None else float(now)
+        payload_dict = dict(payload or {})
+        payload_bytes = canonical(payload_dict)
+        payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+        key = self._hmac_key()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                row = c.execute(
+                    "SELECT request_digest, workspace_path, provider, status, expires_at, summary_json "
+                    "FROM pending_approvals WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if not row:
+                    raise AutoError("APPROVAL_NOT_FOUND")
+                req_digest, ws_path, provider, status, expires_at, summary_blob = row
+                if status != "pending":
+                    raise AutoError("APPROVAL_ALREADY_DECIDED")
+                if ts >= float(expires_at):
+                    c.execute("UPDATE pending_approvals SET status = 'expired' WHERE approval_id = ?", (approval_id,))
+                    c.execute("COMMIT")
+                    raise AutoError("APPROVAL_EXPIRED")
+                if decision_kind == "deny":
+                    c.execute(
+                        "UPDATE pending_approvals SET status = 'denied', decision_kind = ?, "
+                        "decision_payload = ?, decided_at = ? WHERE approval_id = ?",
+                        (decision_kind, payload_bytes, ts, approval_id),
+                    )
+                    c.execute("COMMIT")
+                    return {"approval_id": approval_id, "status": "denied", "decision_kind": "deny"}
+                mac = _grant_mac(key, approval_id, req_digest, decision_kind, payload_hash)
+                c.execute(
+                    "UPDATE pending_approvals SET status = 'approved', decision_kind = ?, "
+                    "decision_payload = ?, grant_hmac = ?, decided_at = ? WHERE approval_id = ?",
+                    (decision_kind, payload_bytes, mac, ts, approval_id),
+                )
+                if decision_kind == "always_folder_provider" and ws_path and provider:
+                    summary_obj = decode(summary_blob) if summary_blob else {}
+                    media_flag = 1 if (allow_media or bool(summary_obj.get("media_present"))) else 0
+                    c.execute(
+                        "INSERT INTO folder_provider_grants(folder_path, provider, allow_media, granted_at) "
+                        "VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(folder_path, provider) DO UPDATE SET "
+                        "allow_media = MAX(allow_media, excluded.allow_media), granted_at = excluded.granted_at",
+                        (str(ws_path), str(provider), media_flag, ts),
+                    )
+                c.execute("COMMIT")
+                return {
+                    "approval_id": approval_id,
+                    "status": "approved",
+                    "decision_kind": decision_kind,
+                    "payload": payload_dict,
+                }
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+
+    def verify_and_consume(
+        self,
+        approval_id: str,
+        expected_digest: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify HMAC signature + digest match + single-use consumption; raise APPROVAL_INVALID otherwise."""
+        if not isinstance(approval_id, str) or not approval_id or not isinstance(expected_digest, str):
+            raise AutoError("APPROVAL_INVALID")
+        ts = time.time() if now is None else float(now)
+        key = self._hmac_key()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                row = c.execute(
+                    "SELECT kind, request_digest, status, expires_at, decision_kind, decision_payload, grant_hmac "
+                    "FROM pending_approvals WHERE approval_id = ?",
+                    (approval_id,),
+                ).fetchone()
+                if not row:
+                    raise AutoError("APPROVAL_INVALID")
+                kind, req_digest, status, expires_at, decision_kind, payload_blob, stored_mac = row
+                if status != "approved" or not stored_mac or not decision_kind:
+                    raise AutoError("APPROVAL_INVALID")
+                if ts >= float(expires_at):
+                    raise AutoError("APPROVAL_INVALID")
+                if not hmac.compare_digest(str(req_digest), str(expected_digest)):
+                    raise AutoError("APPROVAL_INVALID")
+                payload_bytes = bytes(payload_blob) if payload_blob is not None else b"{}"
+                payload_hash = hashlib.sha256(payload_bytes).hexdigest()
+                expected_mac = _grant_mac(key, approval_id, req_digest, str(decision_kind), payload_hash)
+                if not hmac.compare_digest(str(stored_mac), expected_mac):
+                    raise AutoError("APPROVAL_INVALID")
+                c.execute(
+                    "UPDATE pending_approvals SET status = 'consumed', consumed_at = ? WHERE approval_id = ?",
+                    (ts, approval_id),
+                )
+                c.execute("COMMIT")
+                return {
+                    "approval_id": approval_id,
+                    "kind": kind,
+                    "decision_kind": decision_kind,
+                    "payload": decode(payload_bytes) if payload_bytes else {},
+                }
+            except Exception:
+                c.execute("ROLLBACK")
+                raise
+
+    def has_folder_provider_grant(
+        self,
+        workspace_path: str | Path | None,
+        provider: str,
+        *,
+        require_media: bool = False,
+    ) -> bool:
+        if not workspace_path or not provider:
+            return False
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT allow_media FROM folder_provider_grants WHERE folder_path = ? AND provider = ?",
+                (str(workspace_path), str(provider)),
+            ).fetchone()
+        if not row:
+            return False
+        if require_media:
+            return bool(row[0])
+        return True

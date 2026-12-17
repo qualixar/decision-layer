@@ -48,9 +48,15 @@ from .settings import enrollment_state
 
 MAX_INPUT_BYTES = 65_536
 MAX_PATH_CHARS = 1_024
-_EVENTS = ("SessionStart", "UserPromptSubmit", "SubagentStart")
+_EVENTS = ("SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse", "Stop")
 _FULL_GUIDANCE_EVENTS = ("SessionStart", "SubagentStart")
+_V2_TOOLS = (
+    "`decide_route` (Stage 0 SkillSight + Stage 1 Frozen 16Q routing), "
+    "`decide_run` (built-in or overlay v2 decision recipe), "
+    "`decide_record` (attested ground-truth outcome recording)"
+)
 _TYPED_TOOLS = (
+    "`decide_route`, `decide_run`, `decide_record`, "
     "`jev_route` (pick one task, tool or skill from a closed list), "
     "`jev_typed_decide` (any bounded typed question), "
     "`jev_verify` (does an extraction match its source), "
@@ -162,6 +168,20 @@ def handle(
     name = event.get("hook_event_name")
     if name not in _EVENTS:
         _log(f"UNHANDLED-EVENT {name!r} keys={sorted(event)}")
+        return ""
+
+    if name in ("PostToolUse", "Stop"):
+        # Tier-0 deterministic LoopWatch cue on PostToolUse/Stop (strictly advisory, zero network).
+        if not any(k in event for k in ("tool_name", "toolName", "exit_code", "error", "stderr", "event_type")):
+            return ""
+        try:
+            from .v2.agy_hook_v2 import handle_loop_event
+            res = handle_loop_event(event)
+            lw = res.get("loop_watch") if isinstance(res, dict) else None
+            if isinstance(lw, dict) and lw.get("triggered") and isinstance(lw.get("cue"), str):
+                return lw["cue"]
+        except Exception as exc:  # noqa: BLE001
+            _log(f"LOOP-WATCH-FAILED {type(exc).__name__}: {exc}")
         return ""
 
     raw_path = _workspace_path(event)

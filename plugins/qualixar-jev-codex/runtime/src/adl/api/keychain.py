@@ -130,6 +130,9 @@ class MacKeychain:
     _SERVICES = {
         "typesafe": "ai.qualixar.adl.typesafe",
         "openrouter": "ai.qualixar.adl.openrouter",
+        "gemini-decision-2": "ai.qualixar.adl.gemini-decision-2",
+        "approval-hmac": "ai.qualixar.adl.approval-hmac",
+        "attestation-hmac": "ai.qualixar.adl.attestation-hmac",
     }
 
     def __init__(self, *, backend: Any | None = None, keychain_path: Path | None = None):

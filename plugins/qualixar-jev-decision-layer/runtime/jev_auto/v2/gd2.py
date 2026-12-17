@@ -87,20 +87,86 @@ _SECRETS_READ_LIMIT = 1_048_576
 _RESPONSE_READ_LIMIT = 1_000_000
 
 
-def resolve_gd2_api_key(
+def _read_gd2_from_credential_store(credential_store: Any | None = None) -> tuple[str, str] | None:
+    """Attempt non-interactive Keychain / OS credential store lookup for gemini-decision-2."""
+    store = credential_store
+    if store is None:
+        if os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN") == "1":
+            return None
+        try:
+            from src.adl.api.credential_store import credential_store_for_platform
+            store = credential_store_for_platform(interactive=False)
+        except Exception:
+            return None
+    try:
+        available = getattr(store, "available", None)
+        if callable(available) and not available():
+            return None
+        value = store.get(GD2_MODEL)
+    except Exception:
+        return None
+    if isinstance(value, str) and value.strip():
+        source_label = "keychain" if getattr(store, "_SERVICES", None) is not None else "os_store"
+        return value.strip(), source_label
+    return None
+
+
+def resolve_gd2_api_key_with_source(
     env: Mapping[str, str] | None = None,
     secrets_file: Path | None = None,
-) -> str:
-    """Return the first configured key. Never include the key in an error."""
+    *,
+    credential_store: Any | None = None,
+    use_keychain: bool = True,
+) -> tuple[str, str]:
+    """Return `(key, source)` using order: OS Keychain -> env -> optional secrets_file."""
+    if credential_store is not None or (use_keychain and env is None):
+        found_kc = _read_gd2_from_credential_store(credential_store)
+        if found_kc is not None:
+            return found_kc
     source = os.environ if env is None else env
     found = _key_from_mapping(source)
     if found:
-        return found
+        return found, "env"
     if secrets_file is not None:
         found = _key_from_secrets_file(Path(secrets_file))
         if found:
-            return found
+            return found, "secrets_file"
     raise _gd2_error("GD2_API_KEY_MISSING", http_sent=False)
+
+
+def inspect_gd2_key_source(
+    *,
+    env: Mapping[str, str] | None = None,
+    credential_store: Any | None = None,
+    use_keychain: bool = True,
+) -> str:
+    """Return 'keychain', 'os_store', 'env', or 'missing' without returning the secret."""
+    try:
+        _, source = resolve_gd2_api_key_with_source(
+            env=env,
+            credential_store=credential_store,
+            use_keychain=use_keychain,
+        )
+        return source
+    except AutoError:
+        return "missing"
+
+
+def resolve_gd2_api_key(
+    env: Mapping[str, str] | None = None,
+    secrets_file: Path | None = None,
+    *,
+    credential_store: Any | None = None,
+    use_keychain: bool = True,
+) -> str:
+    """Return the first configured key (Keychain -> env -> secrets_file). Never include the key in an error."""
+    key, _ = resolve_gd2_api_key_with_source(
+        env=env,
+        secrets_file=secrets_file,
+        credential_store=credential_store,
+        use_keychain=use_keychain,
+    )
+    return key
 
 
 def validate_gd2_response(raw: Any, questions: Mapping[str, Any]) -> dict[str, Any]:
@@ -131,10 +197,12 @@ class GD2Client:
         timeout_seconds: float = 15.0,
         api_key: str | None = None,
         transport: Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]] | None = None,
+        credential_store: Any | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self._api_key = api_key
         self._transport = transport
+        self._credential_store = credential_store
 
     def build_payload(
         self,
@@ -162,7 +230,11 @@ class GD2Client:
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         try:
-            key = self._api_key if isinstance(self._api_key, str) and self._api_key else resolve_gd2_api_key()
+            key = (
+                self._api_key
+                if isinstance(self._api_key, str) and self._api_key
+                else resolve_gd2_api_key(credential_store=self._credential_store)
+            )
             payload = self.build_payload(state, questions, media_parts=media_parts)
             require_clean(payload, (key,), allow_context=allow_context)
             body = canonical(payload)

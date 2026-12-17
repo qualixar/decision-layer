@@ -19,10 +19,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..common import AutoError, canonical, digest
+from .approvals import ApprovalStore, compute_request_digest, resolve_approvals_db_path
+from .calibration import recalibrate_noul_answers
 from .compose import compose_decision
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .media import run_provenance_gate
+from .providers_v2 import LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
 from .receipt import GENESIS_HASH, CalibrationLedger, build_receipt_v2, make_cell_id
 from .schema import compile_frozen_pack, enforce_envelope
 from .user_policy import check_media_egress, resolve_effective_policy
@@ -34,10 +37,20 @@ def select_provider(
     policy: Mapping[str, Any],
     data_classification: str,
     pack_tokens: int,
+    *,
+    media_present: bool = False,
+    base: Path | None = None,
+    laya_socket_path: Path | None = None,
 ) -> str:
-    """Post-egress provider selector hook (extended by local provider routing)."""
-    _ = (policy, data_classification, pack_tokens)
-    return GD2_MODEL
+    """Post-egress provider selector routing restricted decisions to local Laya when available."""
+    return _select_provider_v2(
+        policy,
+        data_classification,
+        pack_tokens,
+        media_present=media_present,
+        base=base,
+        laya_socket_path=laya_socket_path,
+    )
 
 
 def _has_media_metadata(meta: Mapping[str, Any]) -> bool:
@@ -77,6 +90,10 @@ def run_v2_recipe(
     untrusted_content: Any = None,
     trusted_state_only: Any = None,
     language: str = "en",
+    approval_id: str | None = None,
+    approval_store: ApprovalStore | None = None,
+    console_base_url: str | None = None,
+    laya_socket_path: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one adl.recipe.v2 decision end-to-end inside the broker."""
     # 1. Policy resolution
@@ -96,11 +113,54 @@ def run_v2_recipe(
     )
     if not egress["allowed"]:
         if egress.get("action") == "ask":
-            approval_id = secrets.token_hex(12)
+            store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
+            req_digest = compute_request_digest(
+                kind="egress_ask" if has_media else "provider_folder",
+                recipe_id=str(recipe.get("id", "")),
+                data_classification=data_classification,
+                provider=provider,
+                workspace_path=str(workspace_path) if workspace_path else None,
+                extra={"media_present": has_media},
+            )
+            approved_via_human = False
+            if approval_id is not None:
+                store.verify_and_consume(approval_id, req_digest)
+                approved_via_human = True
+            elif store.has_folder_provider_grant(workspace_path, provider, require_media=has_media):
+                approved_via_human = True
+            if not approved_via_human:
+                pending = store.create_pending(
+                    kind="egress_ask" if has_media else "provider_folder",
+                    request_digest=req_digest,
+                    summary={
+                        "recipe_id": str(recipe.get("id", "")),
+                        "provider": provider,
+                        "data_classification": data_classification,
+                        "media_present": has_media,
+                        "reason": egress["reason"],
+                    },
+                    workspace_path=str(workspace_path) if workspace_path else None,
+                    provider=provider,
+                    recipe_id=str(recipe.get("id", "")),
+                    console_base_url=console_base_url,
+                )
+                return {
+                    "status": "ASK_HUMAN",
+                    "approval_id": pending["approval_id"],
+                    "approval_url": pending["approval_url"],
+                    "ui_resource": pending["ui_resource"],
+                    "action": "abstain",
+                    "raw_action": "abstain",
+                    "reasons": [egress["reason"]],
+                    "provider": provider,
+                    "model_requested": provider,
+                    "model_served": None,
+                    "receipt_sha256": None,
+                    "execution_authorized": False,
+                }
+        else:
             return {
-                "status": "ASK_HUMAN",
-                "approval_id": approval_id,
-                "approval_url": f"http://127.0.0.1:0/v2/approvals/{approval_id}",
+                "status": "ABSTAIN_EGRESS_BLOCKED",
                 "action": "abstain",
                 "raw_action": "abstain",
                 "reasons": [egress["reason"]],
@@ -110,17 +170,6 @@ def run_v2_recipe(
                 "receipt_sha256": None,
                 "execution_authorized": False,
             }
-        return {
-            "status": "ABSTAIN_EGRESS_BLOCKED",
-            "action": "abstain",
-            "raw_action": "abstain",
-            "reasons": [egress["reason"]],
-            "provider": provider,
-            "model_requested": provider,
-            "model_served": None,
-            "receipt_sha256": None,
-            "execution_authorized": False,
-        }
 
     # Require untrusted_content when recipe declares untrusted_inputs
     if recipe.get("untrusted_inputs") and untrusted_content is None:
@@ -191,7 +240,10 @@ def run_v2_recipe(
         reservation_id = res["reservation_id"]
 
     # 5. Single-attempt provider evaluation (ZERO retries on malformed answers)
-    client = gd2_client or GD2Client()
+    if provider == LAYA_PROVIDER:
+        client: Any = LayaV2Adapter(socket_path=laya_socket_path, base=base)
+    else:
+        client = gd2_client or GD2Client()
     allow_context = data_classification != "public"
     try:
         raw_res = client.evaluate(
@@ -201,6 +253,28 @@ def run_v2_recipe(
             allow_context=allow_context,
         )
     except AutoError as err:
+        if provider == LAYA_PROVIDER and str(err) in ("ABSTAIN_LOCAL_CAPACITY", "LOCAL_CAPACITY_EXCEEDED"):
+            return {
+                "schema_version": "adl.recipe.v2",
+                "recipe_id": compiled["recipe_id"],
+                "version": compiled["version"],
+                "shape_sha256": compiled["shape_sha256"],
+                "cell_id": cell_id,
+                "status": "ABSTAIN_LOCAL_CAPACITY",
+                "action": "abstain",
+                "raw_action": "abstain",
+                "matched_rule_id": None,
+                "calibration_status": cal_status,
+                "capped_by_calibration": False,
+                "reasons": [str(err)],
+                "provider": LAYA_PROVIDER,
+                "model_requested": LAYA_PROVIDER,
+                "model_served": None,
+                "usage": {},
+                "elapsed_ms": None,
+                "receipt_sha256": None,
+                "execution_authorized": False,
+            }
         if spend_ledger is not None:
             m = _HTTP_STATUS_RE.match(str(err))
             if m:
@@ -221,11 +295,34 @@ def run_v2_recipe(
         )
 
     # 6. Broker-side pre-compaction composition (full answers, never truncated!)
+    answers_for_compose = raw_res["answers"]
+    recalibrated = False
+    if calibration_ledger is not None:
+        recal_model = calibration_ledger.load_recalibration_model(cell_id)
+        if recal_model is not None:
+            answers_for_compose = recalibrate_noul_answers(answers_for_compose, recal_model)
+            recalibrated = True
+
     verdict = compose_decision(
         compiled,
-        raw_res["answers"],
+        answers_for_compose,
         facts=facts,
         calibration_status=cal_status,
+    )
+    verdict["recalibrated"] = recalibrated
+    rel_probs = verdict.get("release_question_probs") or {}
+    if isinstance(rel_probs, Mapping) and rel_probs:
+        verdict["governing_prob"] = min(float(v) for v in rel_probs.values())
+    else:
+        noul_vals = [
+            float(a["noul"])
+            for qid, a in answers_for_compose.items()
+            if not qid.startswith("_sentinel_") and isinstance(a, Mapping) and isinstance(a.get("noul"), (int, float))
+        ]
+        verdict["governing_prob"] = max(noul_vals) if noul_vals else None
+    verdict["sentinel_failed"] = any(
+        isinstance(r, str) and "SENTINEL" in r.upper()
+        for r in (verdict.get("reasons") or ())
     )
     if env_check["warnings"]:
         verdict["reasons"] = list(verdict["reasons"]) + list(env_check["warnings"])

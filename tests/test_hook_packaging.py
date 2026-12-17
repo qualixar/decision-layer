@@ -17,7 +17,7 @@ class HookPackagingTests(unittest.TestCase):
         self.assertEqual(manifest["hooks"], "./hooks/claude-hooks.json")
         self.assertFalse((PORTABLE / "hooks/hooks.json").exists())
         hooks = json.loads((PORTABLE / manifest["hooks"]).read_text())["hooks"]
-        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "SubagentStart"})
+        self.assertEqual(set(hooks), {"SessionStart", "UserPromptSubmit", "SubagentStart", "PostToolUse", "Stop"})
         self.assertNotIn("PreToolUse", hooks)
         self.assertNotIn("calibrated", manifest["description"].lower())
 

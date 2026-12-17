@@ -82,3 +82,10 @@ class MLXProcess:
             self._worker = None
             self.proc = None
             self.last_telemetry = None
+
+
+def shared_laya_uds_client(base: Path | None = None, *, timeout: float = 30.0) -> Any:
+    """Return a v2 shared warm Laya-MLX UDS client bound to the canonical socket path."""
+    from .v2.laya_worker import LayaUDSClient, default_laya_socket_path
+
+    return LayaUDSClient(default_laya_socket_path(base), timeout=timeout)

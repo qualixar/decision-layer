@@ -60,6 +60,7 @@ DEFAULT_IDLE_TIMEOUT_SECONDS = 600.0
 FRAME_READ_SECONDS = 10.0
 STOP_JOIN_SECONDS = 10.0
 SOCKET_NAME = "laya-v2.sock"
+SHARED_LAYA_SOCKET_RELPATH = f"laya-uds/{SOCKET_NAME}"
 
 _MAX_MANIFEST_BYTES = 100_000
 _MAX_CONFIG_BYTES = 32_000
@@ -109,6 +110,11 @@ def default_socket_path(base: Path | None = None) -> Path:
 
     temp_root = Path("/private/tmp" if sys.platform == "darwin" else "/tmp")
     return _checked_length(_private_socket_folder(temp_root, os.getuid()) / SOCKET_NAME)
+
+
+def default_laya_socket_path(base: Path | None = None) -> Path:
+    """Canonical shared Laya UDS path (`<state_root>/laya-uds/laya-v2.sock`)."""
+    return default_socket_path(base)
 
 
 def _verify_socket(path: Path) -> os.stat_result:
@@ -972,6 +978,39 @@ class LayaUDSClient:
                 if str(error) == "IPC_EOF":
                     raise AutoError("LAYA_WORKER_UNAVAILABLE") from None
                 raise
+
+
+def _resolve_local_mlx_config(config_path: Path | None = None, base: Path | None = None) -> dict[str, Any]:
+    candidates: list[Path] = []
+    if config_path is not None:
+        candidates.append(Path(config_path))
+    else:
+        root = Path(base) if base is not None else home_root()
+        candidates.append(root / "mlx-installation.json")
+        candidates.append(Path.home() / ".local" / "state" / "qualixar-jev-auto" / "mlx-installation.json")
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            cfg = read_private(cand, _MAX_CONFIG_BYTES)
+            if isinstance(cfg, dict):
+                return cfg
+    raise AutoError("MLX_CONFIG_NOT_FOUND")
+
+
+def serve_laya_uds(
+    *,
+    socket_path: Path | None = None,
+    config_path: Path | None = None,
+    idle_timeout_seconds: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
+    base: Path | None = None,
+) -> None:
+    """Start the shared warm Laya-MLX UDS service with 10-minute idle eviction."""
+    config = _resolve_local_mlx_config(config_path=config_path, base=base)
+    sock = Path(socket_path) if socket_path is not None else default_socket_path(base)
+    server = LayaUDSServer(sock, config=config, idle_timeout_seconds=idle_timeout_seconds)
+    for number in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(number, lambda *_: server.request_stop())
+    server.serve_forever()
 
 
 def main(argv: list[str] | None = None) -> int:

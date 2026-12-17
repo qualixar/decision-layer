@@ -4,10 +4,8 @@ argument-hint: '[workspace path, defaults to the current directory]'
 allowed-tools: Bash(pwd)
 ---
 
-Report the Qualixar Jev Decision Layer status for this workspace.
+Report Qualixar Decision Layer status using `qdecide status` and `qdecide doctor` (or `jev_auto_status` under `legacy` profile).
 
 Arguments: `$ARGUMENTS`
 
-Call `jev_auto_status` on the `qualixar-jev` MCP server with the workspace path (`$ARGUMENTS` or the current directory) and report exactly what it returns: enrolment state, provider route, and the counters it actually measured.
-
-**Report measured numbers only.** Do not estimate, extrapolate or infer token or cost savings — the layer deliberately does not promise them without measurement. If a counter is absent, say it was not measured rather than guessing a value.
+Report exact measured outputs: policy scope, GD2 Keychain/env key source, monthly spend ledger totals and latches, SHA-256 receipt chain status, shared Laya UDS availability, and discovered overlay packs. Never guess unmeasured savings.

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from ..common import AutoError, canonical, digest
+from .approvals import ApprovalStore, compute_request_digest, resolve_approvals_db_path
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .math_kernel import clip_prob, clopper_pearson_lcb
@@ -790,6 +791,9 @@ def decide_route(
     policy_override: Mapping[str, Any] | None = None,
     check_code: str | None = None,
     allow_stage0_short_circuit: bool = True,
+    approval_id: str | None = None,
+    approval_store: ApprovalStore | None = None,
+    console_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Unified Stage 0 SkillSight + Stage 1 Frozen 16Q routing entry point.
 
@@ -925,32 +929,64 @@ def decide_route(
 
     if not egress["allowed"]:
         if egress.get("action") == "ask":
-            approval_id = secrets.token_hex(12)
+            store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
+            req_digest = compute_request_digest(
+                kind="provider_folder",
+                recipe_id=ROUTER_RECIPE_ID,
+                shape_sha256=FROZEN_16Q_SHAPE_SHA256,
+                data_classification=data_classification,
+                provider=provider,
+                workspace_path=str(workspace_path) if workspace_path else None,
+                extra={"need_sha256": digest(need)},
+            )
+            approved_via_human = False
+            if approval_id is not None:
+                store.verify_and_consume(approval_id, req_digest)
+                approved_via_human = True
+            elif store.has_folder_provider_grant(workspace_path, provider, require_media=False):
+                approved_via_human = True
+            if not approved_via_human:
+                pending = store.create_pending(
+                    kind="provider_folder",
+                    request_digest=req_digest,
+                    summary={
+                        "recipe_id": ROUTER_RECIPE_ID,
+                        "provider": provider,
+                        "data_classification": data_classification,
+                        "reason": egress["reason"],
+                    },
+                    workspace_path=str(workspace_path) if workspace_path else None,
+                    provider=provider,
+                    recipe_id=ROUTER_RECIPE_ID,
+                    console_base_url=console_base_url,
+                )
+                return {
+                    "mode": "ABSTAIN",
+                    "status": "ASK_HUMAN",
+                    "approval_id": pending["approval_id"],
+                    "approval_url": pending["approval_url"],
+                    "ui_resource": pending["ui_resource"],
+                    "selected_id": None,
+                    "candidates": [],
+                    "companions": [],
+                    "missing_args": [],
+                    "stage": "approval_required",
+                    "reasons": [egress["reason"]],
+                    "receipt_sha256": None,
+                    "execution_authorized": False,
+                }
+        else:
             return {
                 "mode": "ABSTAIN",
-                "status": "ASK_HUMAN",
-                "approval_id": approval_id,
-                "approval_url": f"http://127.0.0.1:0/v2/approvals/{approval_id}",
                 "selected_id": None,
                 "candidates": [],
                 "companions": [],
                 "missing_args": [],
-                "stage": "approval_required",
+                "stage": "egress_blocked",
                 "reasons": [egress["reason"]],
                 "receipt_sha256": None,
                 "execution_authorized": False,
             }
-        return {
-            "mode": "ABSTAIN",
-            "selected_id": None,
-            "candidates": [],
-            "companions": [],
-            "missing_args": [],
-            "stage": "egress_blocked",
-            "reasons": [egress["reason"]],
-            "receipt_sha256": None,
-            "execution_authorized": False,
-        }
 
     # Compile Stage 1 Frozen 16Q packet
     packet = compile_frozen_16q_packet(
