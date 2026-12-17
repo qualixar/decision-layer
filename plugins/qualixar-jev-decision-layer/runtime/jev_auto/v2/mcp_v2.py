@@ -152,14 +152,14 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "need": {"type": "string", "minLength": 1, "maxLength": 4000},
-                    "candidates": {"type": "array", "minItems": 1, "maxItems": 250, "items": cand},
+                    "candidates": {"type": "array", "minItems": 0, "maxItems": 250, "items": cand},
                     "workspace_path": wp,
                     "provided_args": {"type": "object"},
                     "context_summary": {"type": "string", "maxLength": 1200},
                     "data_classification": dc,
                     "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
                 },
-                "required": ["need", "candidates"],
+                "required": ["need"],
                 "additionalProperties": False,
             },
         },
@@ -506,6 +506,15 @@ def dispatch_v2(
     if name == "decide_route":
         req_approval_id = clean.get("approval_id")
         provided_args = dict(clean.get("provided_args") or {})
+        raw_cands = list(clean.get("candidates") or ())
+        candidate_source = "caller"
+        if not raw_cands:
+            from .skill_discovery import discover_skill_candidates
+
+            raw_cands, candidate_source = discover_skill_candidates(clean["need"], limit=25)
+            if not raw_cands:
+                raise AutoError("ROUTE_NO_CANDIDATES")
+        clean = {**clean, "candidates": raw_cands}
         route_data_class, route_clamped = effective_classification(eff_policy, clean.get("data_classification"))
         route_bound_extra = build_route_approval_extra(
             clean["need"],
@@ -698,6 +707,9 @@ def dispatch_v2(
         out_r = _compact_route_result(res)
         if route_clamped:
             out_r["classification_clamped"] = True
+        if candidate_source != "caller":
+            out_r["candidate_source"] = candidate_source
+            out_r["discovered_candidates_count"] = len(clean["candidates"])
         return out_r
 
     # name == "decide_run"
@@ -1117,6 +1129,21 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
     client_roots_capable = False
     launch_cwd = Path.cwd().resolve()
     cached_roots: list[Path] = [launch_cwd]
+    # When user-global policy (`scope=user`, `enabled=true`) is active and the MCP host
+    # does not advertise `roots/list` (e.g. global plugin launch from Antigravity/Codex),
+    # allow workspaces under `$HOME` (still bounded by policy `deny_paths` / `allow_paths`).
+    try:
+        _init_binding = resolve_effective_policy(None, base=base)
+        if (
+            _init_binding.get("scope") == "user"
+            and isinstance(_init_binding.get("policy"), Mapping)
+            and _init_binding["policy"].get("enabled") is True
+        ):
+            _home_resolved = Path.home().resolve()
+            if _home_resolved not in cached_roots:
+                cached_roots.append(_home_resolved)
+    except Exception:
+        pass
     integrity = verify_runtime_manifest()
     runtime_tampered = not bool(integrity.get("ok", True))
     reader = _FramedStdioReader(sys.stdin.buffer)

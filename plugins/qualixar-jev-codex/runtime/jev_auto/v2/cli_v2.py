@@ -385,9 +385,9 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--workspace", type=str, default=None)
     run_p.add_argument("--base", type=Path, default=None)
 
-    route_p = sub.add_parser("route", help="Route a need across candidate tools/skills.")
+    route_p = sub.add_parser("route", help="Route a need across candidate tools/skills (auto-discovers local skills if --candidates is omitted).")
     route_p.add_argument("--need", required=True, type=str)
-    route_p.add_argument("--candidates", required=True, type=str, help="JSON string or path to JSON candidate list.")
+    route_p.add_argument("--candidates", required=False, default=None, type=str, help="Optional JSON string or path to JSON candidate list; omit to auto-discover local skills.")
     route_p.add_argument("--classification", choices=DATA_CLASSIFICATIONS, default=None)
     route_p.add_argument("--workspace", type=str, default=None)
     route_p.add_argument("--base", type=Path, default=None)
@@ -651,12 +651,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if ns.cmd == "route":
-            cand_path = Path(ns.candidates)
-            if cand_path.is_file():
-                cands = json.loads(cand_path.read_text(encoding="utf-8"))
-            else:
-                cands = json.loads(ns.candidates)
-            args = {"need": ns.need, "candidates": cands}
+            args = {"need": ns.need}
+            if ns.candidates is not None:
+                cand_path = Path(ns.candidates)
+                if cand_path.is_file():
+                    cands = json.loads(cand_path.read_text(encoding="utf-8"))
+                else:
+                    cands = json.loads(ns.candidates)
+                args["candidates"] = cands
             if ns.classification:
                 args["data_classification"] = ns.classification
             if ns.workspace:

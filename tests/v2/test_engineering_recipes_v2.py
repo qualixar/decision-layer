@@ -145,7 +145,7 @@ def _assert_not_authorized(test: unittest.TestCase, verdict: dict) -> None:
 class EngineeringCatalogTests(unittest.TestCase):
     def test_sources_catalog_contract_and_check(self):
         sources = _sources()
-        expected_ids = tuple(sorted(list(ENGINEERING_IDS) + ["engineering.policy-sweep"]))
+        expected_ids = tuple(sorted(list(ENGINEERING_IDS) + ["engineering.policy-sweep", "engineering.request-intake-router"]))
         self.assertEqual(tuple(sorted(sources)), expected_ids)
         catalog = _read_json(CATALOG)
         self.assertEqual(catalog["schema_version"], "adl.catalog.v2")

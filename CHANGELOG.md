@@ -2,6 +2,16 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-17
+
+### Added
+- **Front-door request intake router (`engineering.request-intake-router`)**: brings built-in starter recipes to 16 (13 single-shot + 3 sweeps) so incoming tasks are classified cleanly across deployment, coding, research, video/media, analytics, publishing, and memory workflows before choosing tools or gates.
+- **Automatic local skill discovery on `decide_route`**: omitting `candidates` on `decide_route` (or `qdecide route --need ...`) now discovers up to 25 top-matching local skills from an installed skill finder or standard skill directories and feeds them directly into Stage 0 SkillSight + Stage 1 Frozen 16Q.
+- **Global v2 hook parity across all four harnesses**: Antigravity, Claude Code, Codex, and Hermes hooks now honor global `scope=user` policy across every folder and emit fast zero-network front-door workflow hints.
+
+### Fixed
+- Allow `$HOME` workspaces under `scope=user` global policy when an MCP host launches without advertising `roots/list` (still enforcing `deny_paths`, `allow_paths`, and explicit `allowed_roots` confinement).
+
 ## [2.0.0] - 2026-12-17
 
 Jev Decision Layer is now **Qualixar Decision Layer**. It works with Gemini Decision 2, Local Laya, and TypeSafe Jev. Existing approvals, Keychain items and local state are read in place, so nothing needs to be re-approved.
@@ -14,7 +24,8 @@ Jev Decision Layer is now **Qualixar Decision Layer**. It works with Gemini Deci
 - **A shared warm Laya worker** on a private Unix domain socket (`laya-uds/laya-v2.sock`, `0700` folder, `0600` socket, `getpeereid` user check) shared with SuperLocalMemory, with load-time model hashing, a per-call file-identity check, a 128 MB MLX cache cap, ten-minute idle eviction, and an optional LaunchAgent. A `restricted` request that does not fit returns `ABSTAIN_LOCAL_CAPACITY`.
 - **A lean MCP surface.** `launch-jev` and `qdecide mcp` serve three tools by default: `decide_route`, `decide_run` (supporting local files, `media_uri`, and `approval_id`) and `decide_record`.
 - **A `qdecide` command** with `doctor`, `catalog`, `overlays`, `status`, `policy`, `selftest`, `route`, `run`, `record`, `calibrate --dry-run`, `canary run`, `laya serve|stop|status`, and `ui`. Deliberately omits CLI `approve` and `promote` commands so consent and certification stay UI-only. `jev` remains as an alias.
-- **15 generic starter recipes** in `recipes_v2/`: five for engineering (`uncertainty-and-loop-breaker`, `claim-evidence-check`, `diff-blast-and-test-selector`, `ship-readiness-gate`, `policy-sweep`), four for media (`reel-qa`, `longform-qa`, `temporal-defect-sweep`, `thumbnail-ab-selector`), four for analytics (`retention-cliff-diagnoser`, `packaging-and-topic-scorer`, `comment-demand-miner`, `next-action-router`), one for docs (`claim-sweep`), and one for memory sufficiency (`slm.answer-sufficiency`). All ship as `SPECIFICATION_NOT_MODEL_EVALUATED`.
+- **16 generic starter recipes** in `recipes_v2/`: six for engineering (`request-intake-router`, `uncertainty-and-loop-breaker`, `claim-evidence-check`, `diff-blast-and-test-selector`, `ship-readiness-gate`, `policy-sweep`), four for media (`reel-qa`, `longform-qa`, `temporal-defect-sweep`, `thumbnail-ab-selector`), four for analytics (`retention-cliff-diagnoser`, `packaging-and-topic-scorer`, `comment-demand-miner`, `next-action-router`), one for docs (`claim-sweep`), and one for memory sufficiency (`slm.answer-sufficiency`). All ship as `SPECIFICATION_NOT_MODEL_EVALUATED`.
+- **Automatic local skill discovery & v2 global hooks**: `decide_route` can auto-discover local skills (from an installed skill finder or standard skill directories) when `candidates` is omitted, and Antigravity, Claude Code, Codex, and Hermes hooks honor global `scope=user` policy with zero-network front-door workflow hints.
 - **Media, PDF, and analytics pre/post gates** wired through `pack_glue.py`: dual-rate native video split (8 fps for the first three seconds, 1 fps for the rest), 3x upscaled OCR screen over every frame the model sees (catching directive text down to 5 px), FFmpeg audio DSP facts, polarity-twin audio judging, declarative local measurement producers (`ffmpeg_color_fraction`, `ffmpeg_ssim_to_reference`, `image_dimensions`), PDF document parts (defaulting `processing` off, optional `page_options` `page_image`/`page_text` and `page_range`), streaming resumable Files API upload over 100 MB with automatic post-call DELETE cleanup, organic traffic filtering, analytics sample floors, Empirical Bayes shrinkage, Watch-Time Share power gate, and Sybil-resistant comment scoring.
 - **A user-level policy** (`scope: "user"`) that ships off, `restricted`, and separate cloud text vs. `media_egress` (`ask` default) gates, with a `$3.00/mo` default cap, allowed/denied paths, and a default secret-file deny floor.
 - **User overlay packs.** Validated `adl.recipe.v2` JSON files (`0600` inside `0700`, owner-checked) in `~/.config/qualixar-decision-layer/packs/` add your own recipes without shadowing a built-in one; malformed sibling files are quarantined without blocking valid packs. See [User overlay packs](docs/USER_OVERLAYS.md).

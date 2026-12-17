@@ -7,8 +7,8 @@ description: Set up or upgrade Qualixar Jev Decision Layer in a workspace, or us
 
 This independent Qualixar integration adds calibrated, advisory decision control alongside your coding model. By default the MCP server exposes three lean tools:
 
-- **`decide_route`** — Stage 0 SkillSight + Stage 1 Frozen 16Q routing across candidate tools or skills (`DISPATCH`, `MUST_ASK`, `SHORTLIST`, or `ABSTAIN`).
-- **`decide_run`** — Run one built-in or user-overlay `adl.recipe.v2` decision recipe with egress gating, Kleene K3 rules, nano-dollar spend ledger, and SHA-256 receipts.
+- **`decide_route`** — Stage 0 SkillSight + Stage 1 Frozen 16Q routing across candidate tools or skills (`DISPATCH`, `MUST_ASK`, `SHORTLIST`, or `ABSTAIN`). Omit `candidates` to auto-discover top matching local skills from your installed skill library.
+- **`decide_run`** — Run one built-in (16 starter recipes, including front-door `engineering.request-intake-router`) or user-overlay `adl.recipe.v2` decision recipe with egress gating, Kleene K3 rules, nano-dollar spend ledger, and SHA-256 receipts.
 - **`decide_record`** — Record an attested ground-truth outcome (`human_ui` from the Decision Console or broker-observed `deterministic_test`).
 
 Legacy `jev_*` tools remain available only when `DECISION_LAYER_MCP_PROFILE=legacy` is explicitly enabled.

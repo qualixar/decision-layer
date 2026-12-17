@@ -20,7 +20,7 @@ def test_selftest_passes_offline_zero_network():
     res = run_selftest()
     assert res["ok"] is True
     assert res["offline"] is True
-    assert res["builtin_v2_recipes_verified"] == 15
+    assert res["builtin_v2_recipes_verified"] == 16
     assert res["clopper_pearson_checks"] == 5
     assert res["skillsight_smoke"] == "passed"
 
@@ -29,7 +29,7 @@ def test_doctor_and_policy_set_roundtrip(tmp_path, capsys):
     # Initially user policy is absent & disabled
     doc0 = run_doctor(base=tmp_path, overlay_dir=tmp_path / "empty_overlays")
     assert doc0["ok"] is True
-    assert doc0["catalog"]["builtin_recipes"] == 15
+    assert doc0["catalog"]["builtin_recipes"] == 16
     assert doc0["user_policy"]["present"] is False
     assert doc0["overlays"]["count"] == 0
     assert doc0["legacy_grants"]["count"] == 0
@@ -105,7 +105,7 @@ def test_catalog_and_overlays_cli_commands(tmp_path, capsys):
     rc = main(["catalog", "--overlay-dir", str(ov_dir)])
     assert rc == 0
     cat_out = json.loads(capsys.readouterr().out)
-    assert cat_out["builtin_count"] == 15
+    assert cat_out["builtin_count"] == 16
     assert cat_out["overlay_count"] == 1
 
     rc2 = main(["overlays", "--overlay-dir", str(ov_dir)])
@@ -132,4 +132,4 @@ def test_qdecide_shell_launcher_runs_selftest():
     assert proc.returncode == 0, proc.stderr
     parsed = json.loads(proc.stdout)
     assert parsed["ok"] is True
-    assert parsed["builtin_v2_recipes_verified"] == 15
+    assert parsed["builtin_v2_recipes_verified"] == 16

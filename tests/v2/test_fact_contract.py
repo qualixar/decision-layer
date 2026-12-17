@@ -51,9 +51,9 @@ def _iter_builtin_v2_recipes() -> list[tuple[Path, dict]]:
 
 
 class BuiltinFactContractTests(unittest.TestCase):
-    def test_all_15_builtin_v2_recipes_validate_and_declare_all_facts(self):
+    def test_all_16_builtin_v2_recipes_validate_and_declare_all_facts(self):
         recipes = _iter_builtin_v2_recipes()
-        self.assertEqual(len(recipes), 15, f"Expected 15 built-in v2 recipes, found {len(recipes)}")
+        self.assertEqual(len(recipes), 16, f"Expected 16 built-in v2 recipes, found {len(recipes)}")
         for path, recipe in recipes:
             with self.subTest(recipe=recipe.get("id", path.name)):
                 validate_v2_recipe(recipe)

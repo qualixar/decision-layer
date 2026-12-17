@@ -22,7 +22,7 @@ from .user_policy import resolve_effective_policy
 
 STATE_FILENAME = ".qdecide_hook_state.json"
 LOOP_STATE_FILENAME = ".qdecide_loop_state.json"
-MAX_MESSAGE_CHARS = 450
+MAX_MESSAGE_CHARS = 650
 _MAX_SEEN_KEYS = 256
 _MAX_STATE_BYTES = 65_536
 
@@ -107,7 +107,20 @@ def _save_seen_keys(state_dir: Path, state_file: Path, seen: list[str]) -> None:
                 pass
 
 
-def _format_advisory_message(binding: Mapping[str, Any], policy: Mapping[str, Any]) -> str:
+def _extract_prompt_text(event: Mapping[str, Any]) -> str:
+    for field in ("lastUserInput", "userPrompt", "prompt"):
+        text = event.get(field)
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    return ""
+
+
+def _format_advisory_message(
+    binding: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    *,
+    prompt_text: str = "",
+) -> str:
     scope_label = "user" if binding.get("scope") == "user" else "workspace"
     if scope_label == "user":
         classification = str(policy.get("default_data_classification", "restricted"))
@@ -129,8 +142,24 @@ def _format_advisory_message(binding: Mapping[str, Any], policy: Mapping[str, An
         provider = str(policy.get("provider", "local"))
         posture = f"classification={classification}, provider={provider}"
 
+    hint_suffix = ""
+    if prompt_text:
+        try:
+            from .skill_discovery import detect_front_door_intent
+
+            intent = detect_front_door_intent(
+                prompt_text, overlay_dir=policy.get("overlay_packs_dir")
+            )
+            if intent is not None:
+                hint_suffix = (
+                    f" Front-door lane={intent['lane']}: consider decide_run(recipe='{intent['recipe']}') "
+                    f"or decide_route(need=...) (auto-discovers local skills)."
+                )
+        except Exception:
+            hint_suffix = ""
+
     message = (
-        f"Qualixar Decision Layer active (scope={scope_label}, {posture}). "
+        f"Qualixar Decision Layer active (scope={scope_label}, {posture}).{hint_suffix} "
         "Outputs and decisions are strictly advisory and never replace native permissions or completion checks."
     )
     if len(message) > MAX_MESSAGE_CHARS:
@@ -179,7 +208,7 @@ def handle_pre_invocation(
         if dedup_key in seen:
             return {}
 
-    message = _format_advisory_message(binding, policy)
+    message = _format_advisory_message(binding, policy, prompt_text=_extract_prompt_text(event))
     if not message:
         return {}
 

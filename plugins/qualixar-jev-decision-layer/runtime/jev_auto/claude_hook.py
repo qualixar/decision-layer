@@ -215,6 +215,49 @@ def _consume_pending_cue(event: dict[str, Any]) -> str:
         return ""
 
 
+def _v2_user_guidance(event_name: str, binding: dict[str, Any], event: dict[str, Any]) -> str:
+    policy = binding.get("policy")
+    if not isinstance(policy, dict) or policy.get("enabled") is not True:
+        return ""
+    classification = str(policy.get("default_data_classification", "restricted"))
+    egress = str(policy.get("media_egress", "ask"))
+    providers = policy.get("cloud_providers_enabled", [])
+    prov_text = ",".join(str(p) for p in providers[:4]) if isinstance(providers, list) and providers else "local-only"
+    prompt_text = ""
+    for field in ("prompt", "user_prompt", "userPrompt", "lastUserInput"):
+        val = event.get(field)
+        if isinstance(val, str) and val.strip():
+            prompt_text = val.strip()
+            break
+    hint = ""
+    if prompt_text:
+        try:
+            from .v2.skill_discovery import detect_front_door_intent
+
+            intent = detect_front_door_intent(prompt_text, overlay_dir=policy.get("overlay_packs_dir"))
+            if intent is not None:
+                hint = (
+                    f" Front-door lane={intent['lane']}: consider `decide_run(recipe={json.dumps(intent['recipe'])})` "
+                    "or `decide_route(need=...)` (auto-discovers local skills)."
+                )
+        except Exception:
+            hint = ""
+
+    if event_name not in _FULL_GUIDANCE_EVENTS:
+        return (
+            f"Qualixar Decision Layer v2 active globally (scope=user, classification={classification}, "
+            f"media_egress={egress}, providers={prov_text}). Use `decide_route` (auto-discovers local skills), "
+            f"`decide_run`, or `decide_record`.{hint} {_ADVISORY}"
+        )
+    return (
+        f"Qualixar Decision Layer v2 active globally (scope=user, classification={classification}, "
+        f"media_egress={egress}, providers={prov_text}). "
+        f"When a bounded choice or workflow gate comes up, use {_V2_TOOLS}. "
+        "`decide_route` auto-discovers local skills when `candidates` is omitted, and `engineering.request-intake-router` "
+        f"(or installed private front-door overlay) classifies incoming requests.{hint} {_ADVISORY}"
+    )
+
+
 def handle(
     event: Any,
     *,
@@ -270,6 +313,25 @@ def handle(
             return pending_cue
         _log(f"NO-CWD-FIELD event={name} keys={sorted(event)}")
         return ""
+
+    # Prefer v2 user-global policy when active (unless caller injected a custom v1 state_loader).
+    if state_loader is None:
+        try:
+            from .v2.user_policy import resolve_effective_policy
+
+            v2_binding = resolve_effective_policy(raw_path)
+            if (
+                isinstance(v2_binding, dict)
+                and v2_binding.get("scope") == "user"
+                and isinstance(v2_binding.get("policy"), dict)
+                and v2_binding["policy"].get("enabled") is True
+            ):
+                body = _v2_user_guidance(name, v2_binding, event)
+                if pending_cue and body:
+                    return f"{pending_cue}\n{body}"
+                return pending_cue or body
+        except Exception as exc:  # noqa: BLE001
+            _log(f"V2-POLICY-CHECK-FAILED {type(exc).__name__}: {exc}")
 
     try:
         here = workspace(raw_path)

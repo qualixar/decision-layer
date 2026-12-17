@@ -48,6 +48,26 @@ def handle(
         path = workspace(event.get("cwd"))
         policy = policy_loader(path)
         if policy.get("prepare_context") is not True:
+            # Fall back to concise v2 user-global advisory context when enabled.
+            if policy_loader is load_policy:
+                from .v2.skill_discovery import detect_front_door_intent
+                from .v2.user_policy import resolve_effective_policy
+
+                v2_b = resolve_effective_policy(str(path))
+                v2_p = v2_b.get("policy") if isinstance(v2_b, dict) else None
+                if v2_b.get("scope") == "user" and isinstance(v2_p, dict) and v2_p.get("enabled") is True:
+                    intent = detect_front_door_intent(goal, overlay_dir=v2_p.get("overlay_packs_dir"))
+                    hint = (
+                        f" Front-door lane={intent['lane']}: consider decide_run(recipe='{intent['recipe']}')"
+                        " or decide_route(need=...)."
+                        if intent
+                        else " Use decide_route(need=...) (auto-discovers local skills) or decide_run."
+                    )
+                    ctx = (
+                        "Qualixar Decision Layer v2 active (scope=user, advisory only)."
+                        f"{hint}"
+                    )
+                    return {"context": ctx} if len(ctx) <= 1600 else {}
             return {}
         # Broker and Engine state follow the governing root: a covered child
         # shares the root broker instead of starting/addressing child state.

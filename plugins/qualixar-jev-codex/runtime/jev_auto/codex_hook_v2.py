@@ -127,22 +127,54 @@ def handle(event: Any, base: Path | None = None, caller: Any = None, starter: An
             }
         return v1_res
 
-    if name == "UserPromptSubmit":
-        pending = _consume_pending_cue(event)
-        if pending:
-            if isinstance(v1_res, dict):
-                hso = v1_res.get("hookSpecificOutput")
-                if isinstance(hso, dict) and isinstance(hso.get("additionalContext"), str):
-                    return {
-                        "hookSpecificOutput": {
-                            "hookEventName": "UserPromptSubmit",
-                            "additionalContext": f"{pending}\n{hso['additionalContext']}",
-                        }
-                    }
+    if name in ("SessionStart", "UserPromptSubmit"):
+        pending = _consume_pending_cue(event) if name == "UserPromptSubmit" else ""
+        v2_note = ""
+        try:
+            from .v2.user_policy import resolve_effective_policy
+
+            raw_cwd = event.get("cwd") if isinstance(event.get("cwd"), str) else None
+            binding = resolve_effective_policy(raw_cwd, base=base)
+            pol = binding.get("policy") if isinstance(binding, dict) else None
+            if binding.get("scope") == "user" and isinstance(pol, dict) and pol.get("enabled") is True:
+                cls = str(pol.get("default_data_classification", "restricted"))
+                egress = str(pol.get("media_egress", "ask"))
+                provs = pol.get("cloud_providers_enabled", [])
+                prov_text = ",".join(str(p) for p in provs[:4]) if isinstance(provs, list) and provs else "local-only"
+                hint = ""
+                prompt_text = ""
+                for field in ("prompt", "user_prompt", "userPrompt", "lastUserInput"):
+                    val = event.get(field)
+                    if isinstance(val, str) and val.strip():
+                        prompt_text = val.strip()
+                        break
+                if prompt_text:
+                    from .v2.skill_discovery import detect_front_door_intent
+
+                    intent = detect_front_door_intent(prompt_text, overlay_dir=pol.get("overlay_packs_dir"))
+                    if intent is not None:
+                        hint = (
+                            f" Front-door lane={intent['lane']}: consider decide_run(recipe={json.dumps(intent['recipe'])}) "
+                            "or decide_route(need=...) (auto-discovers local skills)."
+                        )
+                v2_note = (
+                    f"Qualixar Decision Layer v2 active globally (scope=user, classification={cls}, "
+                    f"media_egress={egress}, providers={prov_text}). Use decide_route, decide_run, decide_record.{hint} "
+                    "Strictly advisory; never replaces native permissions or completion checks."
+                )
+        except Exception:
+            v2_note = ""
+
+        parts = [p for p in (pending, v2_note) if p]
+        if isinstance(v1_res, dict):
+            hso = v1_res.get("hookSpecificOutput")
+            if isinstance(hso, dict) and isinstance(hso.get("additionalContext"), str) and hso["additionalContext"].strip():
+                parts.append(hso["additionalContext"].strip())
+        if parts:
             return {
                 "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": pending,
+                    "hookEventName": name,
+                    "additionalContext": "\n".join(parts),
                 }
             }
 
