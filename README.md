@@ -31,7 +31,7 @@ It is an open-source (MIT) plugin and local MCP server, and it is part of the AI
 
 [![Version 2.0.0](https://img.shields.io/badge/version-2.0.0-3B82F6?style=flat-square)](https://github.com/qualixar/decision-layer/releases/tag/v2.0.0)
 
-**Current release: 2.0.0** — a lean three-tool MCP surface, 11 new generic v2 starter recipes, all 55 v1 recipes and 165 synthetic offline fixtures, and five host adapters. The release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
+**Current release: 2.0.0** — a lean three-tool MCP surface, 12 new generic v2 starter recipes, all 55 v1 recipes and 165 synthetic offline fixtures, a loopback Decision Console UI, and five host adapters. The release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
 
 Built by **Varun Pratap Bhardwaj** under **Qualixar**. This is an independent open-source integration, not an official TypeSafe, OpenAI, Anthropic, Google, Microsoft, or Laya product.
 
@@ -43,31 +43,32 @@ Version 2.0.0 renames the project from Jev Decision Layer to **Qualixar Decision
 |---|---|
 | **Name and address** | Qualixar Decision Layer, at `qualixar/decision-layer`. The old `qualixar/jev-decision-layer` address redirects permanently |
 | **Command line** | `qdecide` is the new command. `jev` stays as an alias, so scripts and muscle memory keep working |
-| **MCP tools** | Three tools by default: `decide_route`, `decide_run` and `decide_record`. The 20 `jev_*` tools remain behind an opt-in `legacy` profile |
-| **v2 runtime** | A pure Python standard-library runtime for the new `adl.recipe.v2` recipe format, with Kleene three-valued composition, frozen question shapes, a spend ledger and hash-chained receipts |
-| **Routing** | A local shortlist, then a frozen 16-question router that returns `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN` |
-| **Starter recipes** | 11 generic v2 recipes for engineering, media and analytics work, next to all 55 v1 recipes and 165 fixtures |
-| **Policy** | A user-level policy that ships off, local-only and ask-first, and that you configure yourself |
-| **Your own recipes** | Drop validated JSON recipes into a per-user folder. See [User overlay packs](docs/USER_OVERLAYS.md) |
+| **MCP tools** | Three tools by default (`launch-jev` and `qdecide mcp`): `decide_route`, `decide_run` and `decide_record`. The 20 `jev_*` tools remain available alongside them (23 tools total) behind the opt-in `legacy` profile |
+| **Decision Console UI** | Loopback web console (`qdecide ui`, `/v2/*` routes) for policy, macOS Keychain keys, single-use HMAC approvals, calibration, spend ledger, overlays, legacy retirement and hash-chained receipts. Approvals and cell promotions happen only in the UI, never via CLI flags |
+| **v2 runtime** | A pure Python standard-library runtime for the `adl.recipe.v2` recipe format, with Kleene three-valued composition, `score_tail_ge` score thresholds, frozen question shapes, modality-aware spend ledger, and hash-chained receipts |
+| **Routing** | A local SkillSight shortlist, then a frozen 16-question router that returns `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN` (capped by calibration status) |
+| **Starter recipes** | 12 generic v2 recipes for engineering, media, analytics and memory sufficiency, next to all 55 v1 recipes and 165 fixtures |
+| **Policy** | A user-level policy that ships off, local-only and ask-first, with separate text and media egress controls configured through the Decision Console |
+| **Your own recipes** | Drop validated JSON recipes into a per-user folder; bad siblings are quarantined without blocking valid packs. See [User overlay packs](docs/USER_OVERLAYS.md) |
 | **State** | Existing local state, Keychain items and workspace approvals are read in place. Nothing is migrated or re-approved |
 
 The [changelog](CHANGELOG.md) has the full list. The host sections further down were written for the 1.x tool names; they still apply, and the [lean MCP surface](#lean-mcp-surface-and-the-legacy-profile) section says how to switch profiles.
 
 ## Safe by default, configured by you
 
-Version 2 adds a user-level policy (`scope: "user"`) that applies to every folder you have not set up separately. It ships switched off and as strict as it can be:
+Version 2 adds a user-level policy (`scope: "user"`) that applies to every folder you have not set up separately. Configure it in the loopback Decision Console (`qdecide ui`, `/v2/policy`); you do not edit policy JSON files by hand. It ships switched off and as strict as it can be:
 
 | Setting | Shipped default | What you can change |
 |---|---|---|
 | `enabled` | `false` | Turn the layer on for your user account |
 | `default_data_classification` | `restricted`, so decisions stay on your Mac | Mark ordinary material `internal-minimized` or `public` so it may use a cloud provider |
-| `media_egress` | `ask`, which stops a cloud call and asks you first | `deny` refuses every cloud call; `allow_paid_cloud` allows the providers you enabled below |
-| `cloud_providers_enabled` | none | Opt in to `gemini-decision-2`, `typesafe`, `openrouter` or `laya-mlx` |
-| `monthly_cap_usd` and `soft_cap_ratio` | $5.00 and 0.80 | Set your own spend cap and the point where optional work stops |
+| `cloud_providers_enabled` | none (controls cloud text egress) | Opt in to `gemini-decision-2` (or `laya-mlx` locally) for non-restricted text calls |
+| `media_egress` | `ask`, separate from text egress so image, audio, video and PDF uploads pause for a single-use HMAC approval in `/v2/approvals` (or MCP elicitation) | `deny` refuses every cloud media upload; `allow_paid_cloud` allows enabled providers for non-restricted media |
+| `monthly_cap_usd` and `soft_cap_ratio` | $3.00 and 0.80 | Set your own monthly spend cap and soft-cap threshold |
 | `deny_globs` | A default secret floor: `.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`, `.aws/*`, `.ssh/*` and similar | Add patterns, and set `deny_paths` and `allow_paths` for your own folders |
-| `overlay_packs_dir` | `~/.config/qualixar-decision-layer/packs` | Point at another folder |
+| `overlay_packs_dir` | `~/.config/qualixar-decision-layer/packs` | Point at another private `0700` folder |
 
-A folder with its own approval keeps it. A revoked or refused folder stays off for everything inside it and never falls back to your user-level policy. Cloud use is something you opt into one setting at a time. The data classification and egress checks run before any provider is chosen, so a `restricted` request is refused for every cloud provider (`ABSTAIN_RESTRICTED_CLOUD_BLOCKED`) and only Local Laya can decide it. [Security and data handling](docs/SECURITY.md) has the full list.
+A folder with its own approval keeps it. A v1 workspace grant for TypeSafe or OpenRouter never quietly authorizes Gemini Decision 2; calling a v2 tool there returns `PROVIDER_NOT_APPROVED_FOR_FOLDER` and asks for explicit approval in `/v2/approvals`. A revoked or refused folder stays off for everything inside it and never falls back to your user-level policy. Data classification and egress checks run before any provider is chosen, so a `restricted` request is refused for every cloud provider (`ABSTAIN_RESTRICTED_CLOUD_BLOCKED`) and routes only to Local Laya. [Security and data handling](docs/SECURITY.md) has the full list.
 
 ## Real-time routing and the confusion guard
 
@@ -77,49 +78,52 @@ An agent that picks the wrong tool, or loops on the same failing step, wastes mo
 2. **Stage 1, frozen router.** `decide_route` sends a fixed-shape packet of 16 questions (18 with two sentinels) to the decision model: a scope check, the candidates in forward and reversed order, up to 12 pointwise readiness checks and an injection canary. It returns one of `DISPATCH`, `MUST_ASK`, `SHORTLIST` or `ABSTAIN`. Abstaining is a normal answer.
 3. **Tier 0, loop watch.** Deterministic TRACEPROBE predicates read the structure of a session, not its prose: three identical failures in a row, the same file rewritten back and forth, repeated searches that open nothing new, a publish step without a fresh receipt, an edit across eight or more files, and 80 percent context use. The first break adds a short advisory cue, the second asks for a different strategy, and the third pauses and asks you. None of it calls a model.
 
-When you choose Local Laya, a single warm worker serves every client of your user account over a private Unix domain socket. The socket sits in a `0700` folder with `0600` permissions, and the worker checks the peer's user ID with `getpeereid`. It hashes the model files when they load and checks their file identity on every call. MLX cache use is capped at 128 MB and the model unloads after ten idle minutes. A `restricted` request that does not fit the local model returns `ABSTAIN_LOCAL_CAPACITY`. It is never sent to a cloud provider instead.
+When you choose Local Laya, a single warm worker serves every client of your user account (including SuperLocalMemory) over a shared private Unix domain socket (`laya-uds/laya-v2.sock`). The socket sits in a `0700` folder with `0600` permissions, and the worker checks the peer's user ID with `getpeereid`. Manage it with `qdecide laya serve`, `status`, `stop`, or install the optional LaunchAgent from the Decision Console. It hashes the model files when they load and checks their file identity on every call. MLX cache use is capped at 128 MB and the model unloads after ten idle minutes. A `restricted` request that does not fit the local model (media, or text over 512 tokens) returns `ABSTAIN_LOCAL_CAPACITY`. It is never sent to a cloud provider instead.
 
 ## Lean MCP surface and the legacy profile
 
-The default MCP server (`qdecide mcp`) exposes exactly three tools, so it costs an agent very little of its tool budget:
+The default MCP server (`launch-jev` and `qdecide mcp`) exposes exactly three tools, so it costs an agent very little of its tool budget:
 
 | Tool | What it does |
 |---|---|
-| `decide_route` | Stage 0 shortlist plus the Stage 1 router for a task, tool, skill or worker choice |
-| `decide_run` | Runs one built-in or overlay `adl.recipe.v2` decision and returns the verdict with a receipt |
-| `decide_record` | Records a real outcome, from a person or a deterministic test, against an earlier receipt |
+| `decide_route` | Stage 0 SkillSight shortlist plus Stage 1 router for a task, tool, skill or worker choice; returns `ASK_HUMAN` with an `approval_id` when policy asks first |
+| `decide_run` | Runs one built-in or overlay `adl.recipe.v2` decision (supporting local media files, `media_uri`, and single-use `approval_id`) and returns the verdict, gates that ran, and a receipt |
+| `decide_record` | Records a real outcome, from a person or a deterministic test (verified against HMAC attestation when required), against an earlier receipt |
 
-Catalog browsing, status, policy and self-tests live in the command line, not in the tool list: `qdecide doctor`, `catalog`, `overlays`, `status`, `policy`, `selftest`, `route`, `run` and `record`. `jev` is the same program under its old name.
+The server also exposes MCP `resources/list` and `resources/read` for `ui://qualixar-decision/approval/<id>` approval widgets on hosts that support MCP Apps, with `approval_url` loopback links as a universal fallback.
 
-The 20 `jev_*` tools from 1.x are still available through 2.x as an opt-in `legacy` profile: start the server with `qdecide mcp --profile legacy`, or set `DECISION_LAYER_MCP_PROFILE=legacy`. The host sections below use those tool names, and so do the slash commands in Claude Code.
+Catalog browsing, diagnostics, calibration previews, canaries, Laya control and the browser UI live in the command line, not in the tool list: `qdecide doctor`, `catalog`, `overlays`, `status`, `policy`, `selftest`, `route`, `run`, `record`, `calibrate --dry-run`, `canary run`, `laya serve|stop|status`, and `ui`. There is deliberately no CLI `approve` or `promote` command; approvals and cell promotions happen only in the Decision Console UI. `jev` remains available for 1.x workflows.
+
+The 20 `jev_*` tools from 1.x stay available through 2.x alongside the three v2 tools (23 tools total) as an opt-in `legacy` profile: start the server with `qdecide mcp --profile legacy`, or set `DECISION_LAYER_MCP_PROFILE=legacy` for `launch-jev`.
 
 ## Starter recipes
 
-Eleven generic recipes ship in `recipes_v2/`. They are specifications for bounded decisions, not trained models, and each one starts as `SPECIFICATION_NOT_MODEL_EVALUATED`.
+Twelve generic recipes ship in `recipes_v2/`. They are specifications for bounded decisions, not trained models, and each one starts as `SPECIFICATION_NOT_MODEL_EVALUATED`.
 
 | Pack | Recipe | What it decides |
 |---|---|---|
 | `engineering` | `uncertainty-and-loop-breaker` | Whether an agent that keeps failing should change strategy, localize in parallel, ask you, or roll back |
-| `engineering` | `claim-evidence-check` | Whether a claim is supported by a quoted span, with an exact Clopper-Pearson upper bound on the error rate |
-| `engineering` | `diff-blast-and-test-selector` | How wide a change reaches and which tests it needs |
+| `engineering` | `claim-evidence-check` | Whether a claim is supported by a quoted span, with a deterministic `span_exists` pre-veto and Clopper-Pearson / Empirical Bernstein error bounds |
+| `engineering` | `diff-blast-and-test-selector` | How wide a change reaches and which tests it needs, using `score_tail_ge` tail thresholds |
 | `engineering` | `ship-readiness-gate` | Whether the evidence is complete enough to put in front of a person for a go |
-| `media` | `reel-qa` | Reel quality: the first three seconds at 8 fps and the body at 1 fps, a screen for text under 6 px that may be hidden instructions, and audio checks asked as opposite-polarity pairs |
-| `media` | `longform-qa` | The same checks for a long video |
+| `media` | `reel-qa` | Reel quality: the first three seconds at 8 fps and the body at 1 fps, OCR screen for directive text under 6 px, FFmpeg audio DSP facts, and opposite-polarity audio checks |
+| `media` | `longform-qa` | Long-form video checks with chapter sampling, OCR screening, and polarity twins |
 | `media` | `thumbnail-ab-selector` | Which thumbnail to ship, judged at 4K (3840x2160) and at a 160x90 mobile size, with order-swapped pairwise comparison and slot 1 as the default |
-| `analytics` | `retention-cliff-diagnoser` | What probably caused a drop in audience retention |
+| `analytics` | `retention-cliff-diagnoser` | What probably caused a drop in audience retention, with organic traffic filtering and analytics sample floors |
 | `analytics` | `packaging-and-topic-scorer` | Whether a title and thumbnail pair is worth a split test, with a Watch-Time Share power gate and Empirical Bayes shrinkage for small samples |
 | `analytics` | `comment-demand-miner` | What viewers ask for, counting one vote per author and requiring at least three distinct authors |
 | `analytics` | `next-action-router` | Which fix or follow-up to make next |
+| `slm` | `answer-sufficiency` | Whether retrieved memory passages contain enough evidence to answer a query without guessing |
 
-Release rules in a v2 recipe fire only for a calibration cell that has reached `CERTIFIED`. Until you certify one from your own labeled outcomes, a v2 decision can restrain, ask or abstain, and it never releases. Receipts, as in 1.x, carry `"execution_authorized": false`.
+Release rules in a v2 recipe (and `DISPATCH` in `decide_route`) fire only for a calibration cell that has reached `CERTIFIED`. Until you certify a cell in `/v2/calibration` from your own labeled outcomes (using the deterministic 70/30 tune/cert split, Learn-Then-Test threshold selection, and pooled isotonic recalibration), a v2 decision can restrain, shortlist, ask or abstain, and it never releases. A weekly `N=30` drift canary (`qdecide canary run`) monitors certified cells and suspends them on statistically significant shifts (`|d̄| >= 0.015`) or any polarity flip. Receipts, as in 1.x, carry `"execution_authorized": false`.
 
 ## How v2 keeps a decision honest
 
-- **Kleene three-valued composition.** Each condition is true, false or unknown. Restrain rules are ordered before release rules when a recipe is compiled, and they fire on true or unknown. Release rules fire on true alone. A doubtful answer can only make the result more cautious.
-- **Frozen shape.** A recipe compiles into a packet whose layout is hashed (`shape_sha256`), with padded slots, reversed-order twin questions, an `zz_sink` option for "none of these", and two dynamic `CHECK CODE` sentinels that catch a model answering without reading.
-- **Spend ledger.** A SQLite write-ahead-log ledger counts integer nano-dollars. Every paid call reserves its cost first, by modality, and settles the real usage afterwards. A monthly cap breach is committed before you see the failure.
-- **Receipts.** Each decision appends a SHA-256 hash-chained receipt. Outcomes recorded with `decide_record` must come from a person or a deterministic test. A model cannot label its own answer.
-- **Counterfactual provenance.** When untrusted content touches a high-impact action, the layer asks again without that content. If the action changes, the answer becomes `abstain`.
+- **Kleene three-valued composition.** Each condition is true, false or unknown. Restrain rules are ordered before release rules when a recipe is compiled, and they fire on true or unknown. Release rules fire on true alone. Score thresholds use tail mass (`score_tail_ge`) rather than expected values, so a bimodal split cannot masquerade as a passing average.
+- **Frozen shape.** A recipe compiles into a packet whose layout is hashed (`shape_sha256`), with padded slots, reversed-order twin questions, an `zz_sink` option for "none of these", and two dynamic `CHECK CODE` sentinels that catch a model answering without reading. Offline multi-item packs can evaluate up to 100 questions (plus 2 sentinels) in a single HTTP request without claiming a provider batch job API.
+- **Spend ledger.** A SQLite write-ahead-log ledger counts integer nano-dollars. Every paid call reserves its cost first, by modality (text, image, audio, video, PDF), and settles real usage afterwards. If HTTP never leaves the machine (`http_sent=False`), the reservation refunds cleanly (`refunded_pre_send`). An `UNDER_RESERVATION` latch trips if real usage exceeds reserved tokens and clears only in `/v2/ledger`, alongside per-modality reservation honesty telemetry (`T_reserve / T_billed`).
+- **Receipts and calibration.** Each decision appends a SHA-256 hash-chained receipt (inspectable and verifiable in `/v2/receipts`). Outcomes recorded with `decide_record` must come from a person or a deterministic test (`label_source` is required; self-labeling is refused).
+- **Counterfactual provenance.** When untrusted content touches a high-impact action, the runner composes the trusted-only counterfactual call (separately ledgered) and checks both action equality and a `0.20` probability-shift ceiling. Any flip or excess shift quarantines the decision to `verify` / `ask_user` with `PROVENANCE_FLIP_QUARANTINE`.
 
 ## Who it is for
 
@@ -182,7 +186,7 @@ claude plugin marketplace add qualixar/decision-layer
 claude plugin install qualixar-jev-decision-layer@qualixar
 ```
 
-This adds seven commands (`/jev-setup`, `/jev-status`, `/jev-route`, `/jev-recipes`, `/jev-review`, `/jev-selftest`, `/jev-vscode`), three skills, the session hooks and the `qualixar-jev` MCP server.
+This adds nine commands (`/decide-setup`, `/decide-approvals`, `/jev-setup`, `/jev-status`, `/jev-route`, `/jev-recipes`, `/jev-review`, `/jev-selftest`, `/jev-vscode`), three skills, the session and loop-watch hooks, and the `qualixar-jev` MCP server.
 
 **Upgrade.** `install` does not upgrade a plugin that is already installed: it reports that the plugin is already installed and changes nothing. Use `update`:
 
@@ -426,7 +430,7 @@ The shared runtime lives in `plugins/qualixar-jev-decision-layer/`. A host adapt
 | Codex | `jev_auto/hooks.py`, `hooks/codex-hooks.json`, `scripts/launch-codex-hook` | Hooks start through a launcher that finds Python 3.11 or later. Registers a `PostToolUse` hook on `Bash` and `mcp__filesystem__read_file` output. It acts only in folders that route text reduction to local Laya, and only on successful output |
 | Antigravity | `jev_auto/agy_hook.py`, root `hooks.json` | Deliberately does **not** register PreToolUse: that contract requires a permission `decision` and can widen host trust |
 | Hermes | `jev_auto/hermes_hook.py`, `jev_auto/hermes_tool.py` | Separate hook and tool entry points |
-| Claude Code | `jev_auto/claude_hook.py`, `hooks/claude-hooks.json` | Uses `${CLAUDE_PLUGIN_ROOT}`, not `${PLUGIN_ROOT}`. Registers `SessionStart`, `UserPromptSubmit` and `SubagentStart` only; `PreToolUse` is not registered, so no hook can grant or deny a tool call |
+| Claude Code | `jev_auto/claude_hook.py`, `hooks/claude-hooks.json` | Uses `${CLAUDE_PLUGIN_ROOT}`, not `${PLUGIN_ROOT}`. Registers `SessionStart`, `UserPromptSubmit`, `SubagentStart`, plus advisory `PostToolUse` and `Stop` loop-watch hooks; `PreToolUse` is not registered, so no hook can grant or deny a tool call |
 | VS Code | `jev_auto/vscode_adapter.py` | No hook surface at all, so the adapter registers the same launcher as a workspace MCP server in `.vscode/mcp.json` |
 
 Three of those hosts also take MCP registration, and they disagree about its shape in ways that fail silently: VS Code keys servers under `servers`, Antigravity and the Claude desktop config under `mcpServers`, and only VS Code expects a `type` field. `jev_auto/host_mcp.py` holds those shapes in one table with a test per row. Linux registration is experimental and unverified; Windows runtime support is disabled in this release.
