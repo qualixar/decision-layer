@@ -606,8 +606,9 @@ class MediaAndProvenanceTests(unittest.TestCase):
             high_impact_actions={"ship_release", "publish"},
         )
         self.assertFalse(flipped["passed"])
+        self.assertEqual(flipped["reason"], "PROVENANCE_FLIP_QUARANTINE")
         if "action" in flipped:
-            self.assertEqual(flipped["action"], "abstain")
+            self.assertEqual(flipped["action"], "verify")
 
         # Reproducible decision without untrusted content passes provenance gate
         consistent = media.run_provenance_gate(

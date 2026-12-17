@@ -20,6 +20,8 @@ from typing import Any, Mapping
 from ..common import number
 from .math_kernel import k_scaled_ordinal_gate
 from .schema import (
+    CALIBRATION_STATUS_CERTIFIED,
+    CALIBRATION_STATUS_SPEC,
     DECISION_SINK_KEY,
     SENTINEL_NEG_KEY,
     SENTINEL_POS_KEY,
@@ -237,9 +239,56 @@ def _evaluate_score_gates(
             min_c_mad=cfg.get("min_c_mad"),
             min_c_var=cfg.get("min_c_var"),
         )
+        total = sum(ordered)
+        norm_probs = [p / total for p in ordered] if total > 0.0 else list(ordered)
+        gate["probabilities"] = norm_probs
         gate["score"] = float(ans.get("score", gate["mu"]))
         results[qid] = gate
     return results
+
+
+def score_signal_k3(
+    probs: list[float],
+    cut: int,
+    m_min: float = 0.80,
+    *,
+    min_c_mad: float | None = None,
+    min_c_var: float | None = None,
+    delta_max: float = 0.60,
+    sigma_max: float = 0.65,
+) -> K3:
+    """Exact scale-invariant ScoreSignal mapping a K-level distribution into K_3.
+
+    - For K = 2: U if max(p_0, p_1) < m_min.
+    - For K >= 3: U if MAD(p) > delta_max or sqrt(Var(p)) > sigma_max (or explicit C_MAD/C_var bounds fail).
+    - If dispersion passes: T iff P_{>= cut} >= m_min, F iff 1 - P_{>= cut} >= m_min, else U.
+    """
+    k = len(probs)
+    if k < 2 or not (1 <= cut < k):
+        return K3.U
+    s = sum(probs)
+    if s <= 0.0:
+        return K3.U
+    p = [float(x) / s for x in probs]
+    if k == 2:
+        if max(p[0], p[1]) < m_min:
+            return K3.U
+    else:
+        gate = k_scaled_ordinal_gate(
+            p,
+            min_c_mad=min_c_mad,
+            min_c_var=min_c_var,
+            delta_max=delta_max,
+            sigma_max=sigma_max,
+        )
+        if not gate["passed"]:
+            return K3.U
+    upper_tail = sum(p[cut:])
+    if upper_tail >= m_min - 1e-12:
+        return K3.T
+    if (1.0 - upper_tail) >= m_min - 1e-12:
+        return K3.F
+    return K3.U
 
 
 def _resolve_choice_candidate(
@@ -309,6 +358,23 @@ def evaluate_condition_k3(
             return K3.T if candidate == cond["value"] else K3.F
         return K3.T if candidate in cond["values"] else K3.F
 
+    if op == "score_tail_ge":
+        gate = score_gates.get(cond["question"])
+        if not isinstance(gate, Mapping) or not gate.get("passed"):
+            return K3.U
+        probs = gate.get("probabilities")
+        if not isinstance(probs, list) or len(probs) < 2:
+            return K3.U
+        cut = int(cond["cut"])
+        m_min = float(cond.get("m_min", 0.80))
+        return score_signal_k3(
+            probs,
+            cut,
+            m_min,
+            min_c_mad=gate.get("min_c_mad"),
+            min_c_var=gate.get("min_c_var"),
+        )
+
     if op in ("score_ge", "score_le"):
         gate = score_gates.get(cond["question"])
         if not isinstance(gate, Mapping) or not gate.get("passed"):
@@ -336,6 +402,37 @@ def evaluate_condition_k3(
     return K3.U
 
 
+def _extract_release_question_probs(
+    raw_answers: Mapping[str, Any],
+    twin_results: Mapping[str, Mapping[str, Any]],
+    score_gates: Mapping[str, Mapping[str, Any]],
+) -> dict[str, float]:
+    """Extract canonical scalar probabilities per non-sentinel question for provenance checks."""
+    out: dict[str, float] = {}
+    for qid, ans in raw_answers.items():
+        if qid in (SENTINEL_POS_KEY, SENTINEL_NEG_KEY) or qid.endswith("__rev"):
+            continue
+        if not isinstance(ans, Mapping):
+            continue
+        qtype = ans.get("type")
+        if qtype == "noul" and number(ans.get("noul"), 0.0, 1.0):
+            out[qid] = float(ans["noul"])
+        elif qtype == "choice":
+            if qid in twin_results and number(twin_results[qid].get("mean_prob"), 0.0, 1.0):
+                out[qid] = float(twin_results[qid]["mean_prob"])
+            else:
+                probs = ans.get("probabilities")
+                if isinstance(probs, Mapping) and probs:
+                    vals = [float(v) for v in probs.values() if number(v, 0.0, 1.0)]
+                    if vals:
+                        out[qid] = max(vals)
+        elif qtype == "score" and qid in score_gates:
+            probs = score_gates[qid].get("probabilities")
+            if isinstance(probs, list) and probs:
+                out[qid] = float(max(probs))
+    return out
+
+
 def compose_decision(
     compiled_pack: Mapping[str, Any],
     raw_answers: Mapping[str, Any],
@@ -345,7 +442,7 @@ def compose_decision(
 ) -> dict[str, Any]:
     """Compose a typed, fail-closed v2 decision inside the broker before any compaction."""
     eff_facts = dict(facts or {})
-    eff_cal_status = calibration_status or str(compiled_pack.get("status", "SPECIFICATION_NOT_MODEL_EVALUATED"))
+    eff_cal_status = calibration_status or str(compiled_pack.get("status", CALIBRATION_STATUS_SPEC))
     allowed_actions = set(compiled_pack["allowed_actions"])
     key_maps = compiled_pack.get("key_maps", {})
     twin_maps = compiled_pack.get("twin_maps", {})
@@ -384,6 +481,7 @@ def compose_decision(
         )
 
     score_gates = _evaluate_score_gates(raw_answers, score_configs)
+    release_question_probs = _extract_release_question_probs(raw_answers, twin_results, score_gates)
 
     # 3. Evaluate rules in compile-time Kleene K_3 Normal Form (restrain strictly before release)
     rules = compiled_pack["normal_form_rules"]
@@ -420,6 +518,7 @@ def compose_decision(
             "sentinels": sentinel_res,
             "twins": twin_results,
             "score_gates": score_gates,
+            "release_question_probs": release_question_probs,
             "reasons": ["NO_RULE_MATCHED"],
             "execution_authorized": False,
         }
@@ -474,7 +573,7 @@ def compose_decision(
     capped = False
     final_action = resolved_action
     status = "DECIDED"
-    if matched_rule["kind"] == "release" and eff_cal_status != "CERTIFIED":
+    if matched_rule["kind"] == "release" and eff_cal_status != CALIBRATION_STATUS_CERTIFIED:
         capped = True
         final_action = "verify" if "verify" in allowed_actions else "abstain"
         status = "CAPPED_UNCERTIFIED"
@@ -491,6 +590,7 @@ def compose_decision(
         "sentinels": sentinel_res,
         "twins": twin_results,
         "score_gates": score_gates,
+        "release_question_probs": release_question_probs,
         "reasons": reasons,
         "execution_authorized": False,
     }

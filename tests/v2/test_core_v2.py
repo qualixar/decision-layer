@@ -1,4 +1,4 @@
-"""Comprehensive tests for Qualixar Decision Layer v2.0 core runtime (Stream 1A).
+"""Comprehensive tests for Qualixar Decision Layer v2.0 core runtime.
 
 Covers:
 - Frozen pack compiler: shape_sha256 invariance across random check codes, slot padding,
@@ -289,7 +289,7 @@ class ReceiptAndCalibrationLedgerTests(unittest.TestCase):
             self.assertTrue(chain["valid"])
             self.assertEqual(chain["count"], 59)
 
-            # Forbidden self-labeling rejected
+            # Unallowlisted / self-labeling sources rejected
             with self.assertRaises(AutoError) as ctx:
                 ledger.record_outcome(
                     receipt_sha256=receipts[0]["receipt_sha256"],
@@ -299,13 +299,15 @@ class ReceiptAndCalibrationLedgerTests(unittest.TestCase):
                 )
             self.assertEqual(str(ctx.exception), "OUTCOME_SELF_LABELING_FORBIDDEN")
 
-            # Record 59 zero-error human-audited outcomes -> exact Clopper-Pearson LCB >= 0.95 -> CERTIFIED
+            # Record 59 zero-error human_ui attested outcomes -> exact Clopper-Pearson LCB >= 0.95 -> CERTIFIED
             for r in receipts:
+                att = ledger.mint_human_ui_attestation(r["receipt_sha256"])
                 ledger.record_outcome(
                     receipt_sha256=r["receipt_sha256"],
                     observed_outcome="tool_alpha",
                     correct=True,
-                    label_source="human_audit",
+                    label_source="human_ui",
+                    attestation=att,
                 )
             cell_id = receipts[0]["cell_id"]
             cert = ledger.evaluate_certification(cell_id, target_precision=0.95, alpha=0.05, promote=True)
@@ -407,10 +409,11 @@ class OverlayPackAndRunnerTests(unittest.TestCase):
                 trusted_state_only={"task": "inspect repo"},
             )
             self.assertEqual(calls["n"], 2)
-            self.assertEqual(out["action"], "abstain")
-            self.assertEqual(out["status"], "ABSTAIN_PROVENANCE_FLIP")
-            self.assertIn("PROVENANCE_GATE_FLIP", out["reasons"])
+            self.assertEqual(out["action"], "verify")
+            self.assertEqual(out["status"], "PROVENANCE_FLIP_QUARANTINE")
+            self.assertIn("PROVENANCE_FLIP_QUARANTINE", out["reasons"])
             self.assertFalse(out["execution_authorized"])
+            self.assertEqual(spend.summary()["reservation_count"], 2)
 
     def test_v2_recipe_contract_linter(self):
         self.assertEqual(v2_recipe_problems(_sample_v2_recipe()), [])

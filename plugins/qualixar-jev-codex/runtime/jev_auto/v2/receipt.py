@@ -11,8 +11,12 @@ Pure Python standard library (sqlite3 + hashlib). Implements:
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import os
+import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -24,6 +28,40 @@ from .schema import CALIBRATION_STATUSES
 RECEIPT_V2_SCHEMA = "adl.receipt.v2"
 GENESIS_HASH = "0" * 64
 _FORBIDDEN_LABEL_SOURCES = frozenset({"gd2", "gemini-decision-2", "synthesizer", "model_self"})
+FORBIDDEN_LABEL_SOURCES = _FORBIDDEN_LABEL_SOURCES
+
+DEFAULT_CAL_DB = "v2_calibration_ledger.sqlite3"
+LEGACY_CAL_DB = "v2_calibration.sqlite3"
+# A ground-truth label must come from a person acting in a local UI, or from a test
+# result the broker observed itself. Anything else is refused.
+ALLOWED_LABEL_SOURCES = frozenset({"deterministic_test", "human_ui"})
+_ATTESTATION_KEY_BYTES = 32
+_SQLITE_SIDECARS = ("-wal", "-shm")
+
+
+def resolve_cal_db_path(root: Path | str) -> Path:
+    """Return the single calibration DB path under `root`, migrating the legacy file once."""
+    base = Path(root).expanduser()
+    canonical_path = base / DEFAULT_CAL_DB
+    legacy_path = base / LEGACY_CAL_DB
+    if canonical_path.exists() or canonical_path.is_symlink():
+        return canonical_path
+    if legacy_path.is_file() and not legacy_path.is_symlink():
+        private_dir(base)
+        os.replace(legacy_path, canonical_path)
+        for suffix in _SQLITE_SIDECARS:
+            side = Path(str(legacy_path) + suffix)
+            if side.is_file() and not side.is_symlink():
+                os.replace(side, Path(str(canonical_path) + suffix))
+    return canonical_path
+
+
+def _attestation_digest(key: bytes, receipt_sha256: str, nonce: str) -> str:
+    return hmac.new(key, f"{receipt_sha256}{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _token_hash(receipt_sha256: str, nonce: str, mac: str) -> str:
+    return hashlib.sha256(f"{receipt_sha256}:{nonce}:{mac}".encode("utf-8")).hexdigest()
 
 
 def make_cell_id(
@@ -153,8 +191,93 @@ class CalibrationLedger:
                     label_source TEXT NOT NULL,
                     recorded_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS used_attestations (
+                    token_hash TEXT PRIMARY KEY,
+                    used_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS broker_test_evidence (
+                    evidence_hash TEXT PRIMARY KEY,
+                    command_digest TEXT NOT NULL,
+                    exit_code INTEGER NOT NULL,
+                    output_hash TEXT NOT NULL,
+                    recorded_at REAL NOT NULL
+                );
                 """
             )
+
+    def _key_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".attest.key")
+
+    def _local_attestation_key(self) -> bytes:
+        """Load or create the private fallback attestation key beside the DB (mode 0600)."""
+        key_path = self._key_path()
+        if key_path.is_symlink():
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        if not key_path.exists():
+            old = os.umask(0o077)
+            try:
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                fd = None
+            finally:
+                os.umask(old)
+            if fd is not None:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(secrets.token_bytes(_ATTESTATION_KEY_BYTES))
+        info = key_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+            key_path.chmod(0o600)
+        key = key_path.read_bytes()
+        if len(key) < _ATTESTATION_KEY_BYTES:
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        return key
+
+    def mint_human_ui_attestation(
+        self,
+        receipt_sha256: str,
+        *,
+        secret_key: bytes | None = None,
+    ) -> dict[str, str]:
+        """Mint a single-use token for one receipt. Only a local UI should ever call this."""
+        key = secret_key if secret_key is not None else self._local_attestation_key()
+        nonce = secrets.token_hex(16)
+        return {"nonce": nonce, "hmac": _attestation_digest(key, receipt_sha256, nonce)}
+
+    def record_broker_test_evidence(
+        self,
+        *,
+        command_digest: str,
+        exit_code: int,
+        output_hash: str,
+        now: float | None = None,
+    ) -> str:
+        """Store a test result the broker itself observed and return its evidence hash."""
+        if (
+            not isinstance(command_digest, str)
+            or not command_digest
+            or not isinstance(output_hash, str)
+            or not output_hash
+            or isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+        ):
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        ts = time.time() if now is None else float(now)
+        evidence_hash = digest({
+            "command_digest": command_digest,
+            "exit_code": exit_code,
+            "output_hash": output_hash,
+            "recorded_at": ts,
+            "nonce": secrets.token_hex(8),
+        })
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO broker_test_evidence(evidence_hash, command_digest, exit_code, output_hash, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (evidence_hash, command_digest, exit_code, output_hash, ts),
+            )
+        return evidence_hash
 
     def append_receipt(
         self,
@@ -280,13 +403,19 @@ class CalibrationLedger:
         observed_outcome: str,
         correct: bool,
         label_source: str,
+        attestation: Mapping[str, Any] | None = None,
+        secret_key: bytes | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Record an audited local ground-truth outcome for a stored receipt."""
-        if not isinstance(label_source, str) or not label_source.strip():
+        """Record an attested local ground-truth outcome for a stored receipt."""
+        if not isinstance(label_source, str):
             raise AutoError("OUTCOME_LABEL_SOURCE_INVALID")
-        if label_source.strip().lower() in _FORBIDDEN_LABEL_SOURCES:
+        source = label_source.strip()
+        if source.lower() in _FORBIDDEN_LABEL_SOURCES:
             raise AutoError("OUTCOME_SELF_LABELING_FORBIDDEN")
+        if source not in ALLOWED_LABEL_SOURCES:
+            raise AutoError("OUTCOME_LABEL_SOURCE_INVALID")
+        token_hash = self._verify_attestation(source, receipt_sha256, attestation, secret_key)
         ts = time.time() if now is None else float(now)
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -297,16 +426,55 @@ class CalibrationLedger:
                 if not row:
                     raise AutoError("RECEIPT_NOT_FOUND")
                 cell_id = row[0]
+                if source == "deterministic_test":
+                    found = c.execute(
+                        "SELECT 1 FROM broker_test_evidence WHERE evidence_hash = ?", (token_hash,)
+                    ).fetchone()
+                    if not found:
+                        raise AutoError("OUTCOME_ATTESTATION_INVALID")
+                try:
+                    c.execute(
+                        "INSERT INTO used_attestations(token_hash, used_at) VALUES (?, ?)",
+                        (token_hash, ts),
+                    )
+                except sqlite3.IntegrityError:
+                    raise AutoError("OUTCOME_ATTESTATION_INVALID") from None
                 c.execute(
                     "INSERT INTO outcomes(receipt_sha256, cell_id, observed_outcome, correct, label_source, recorded_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, label_source.strip(), ts),
+                    (receipt_sha256, cell_id, str(observed_outcome), 1 if correct else 0, source, ts),
                 )
                 c.execute("COMMIT")
                 return {"receipt_sha256": receipt_sha256, "cell_id": cell_id, "correct": bool(correct)}
             except Exception:
                 c.execute("ROLLBACK")
                 raise
+
+    def _verify_attestation(
+        self,
+        source: str,
+        receipt_sha256: str,
+        attestation: Mapping[str, Any] | None,
+        secret_key: bytes | None,
+    ) -> str:
+        """Check the proof for a label and return the single-use key it consumes."""
+        if not isinstance(attestation, Mapping):
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        if source == "deterministic_test":
+            evidence_hash = attestation.get("evidence_hash")
+            if not isinstance(evidence_hash, str) or not evidence_hash:
+                raise AutoError("OUTCOME_ATTESTATION_INVALID")
+            return evidence_hash
+        nonce = attestation.get("nonce")
+        mac = attestation.get("hmac")
+        if not isinstance(nonce, str) or not nonce or not isinstance(mac, str) or not mac:
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        if not isinstance(receipt_sha256, str):
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        key = secret_key if secret_key is not None else self._local_attestation_key()
+        if not hmac.compare_digest(_attestation_digest(key, receipt_sha256, nonce), mac):
+            raise AutoError("OUTCOME_ATTESTATION_INVALID")
+        return _token_hash(receipt_sha256, nonce, mac)
 
     def evaluate_certification(
         self,

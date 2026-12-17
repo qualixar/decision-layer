@@ -30,16 +30,20 @@ from jev_auto.v2 import agy_hook_v2  # noqa: E402
 from jev_auto.v2.agy_hook_v2 import STATE_FILENAME, handle_pre_invocation  # noqa: E402
 from jev_auto.v2.user_policy import (  # noqa: E402
     DATA_CLASSIFICATIONS,
+    DEFAULT_MONTHLY_CAP_USD,
     DEFAULT_OVERLAY_DIR_NAME,
     DEFAULT_SECRET_GLOBS,
     MEDIA_EGRESS_MODES,
     USER_POLICY_SCHEMA_VERSION,
+    V2_SUPPORTED_PROVIDERS,
+    check_cloud_egress,
     check_media_egress,
     default_user_policy,
     load_user_policy,
     resolve_effective_policy,
     save_user_policy,
     user_policy_path,
+    v1_grant_to_v2_policy,
     validate_user_policy,
 )
 
@@ -55,7 +59,8 @@ class UserPolicyTests(unittest.TestCase):
         self.assertEqual(p1["default_data_classification"], "restricted")
         self.assertEqual(p1["media_egress"], "ask")
         self.assertEqual(p1["cloud_providers_enabled"], [])
-        self.assertEqual(p1["monthly_cap_usd"], 5.0)
+        self.assertEqual(p1["monthly_cap_usd"], 3.0)
+        self.assertEqual(p1["monthly_cap_usd"], DEFAULT_MONTHLY_CAP_USD)
         self.assertEqual(p1["soft_cap_ratio"], 0.80)
         self.assertEqual(p1["deny_globs"], list(DEFAULT_SECRET_GLOBS))
         self.assertIn(".env", p1["deny_globs"])
@@ -210,6 +215,12 @@ class UserPolicyTests(unittest.TestCase):
             res_ws = resolve_effective_policy(ws_enrolled, base=state_base)
             self.assertEqual(res_ws["scope"], "exact")
             self.assertEqual(res_ws["policy"]["provider"], "typesafe")
+            # A v1 grant is adapted explicitly: it never enables GD2 or media egress.
+            self.assertIs(res_ws["policy"]["_v1_grant_adapted"], True)
+            self.assertEqual(res_ws["policy"]["cloud_providers_enabled"], ["typesafe"])
+            self.assertEqual(res_ws["policy"]["media_egress"], "deny")
+            self.assertEqual(res_ws["policy"]["schema_version"], 2)
+            self.assertEqual(res_ws["raw_v1_policy"]["schema_version"], 1)
 
             # 5. Explicitly revoked workspace NEVER falls back to enabled user-global policy
             rev_pol = make_policy(ws_revoked, "typesafe", days=30)
@@ -305,7 +316,11 @@ class UserPolicyTests(unittest.TestCase):
             )
 
         # Local laya-mlx is allowed across all valid classifications, even when media_egress="deny"
-        strict_deny = {**default_user_policy(), "media_egress": "deny"}
+        strict_deny = {
+            **default_user_policy(),
+            "media_egress": "deny",
+            "cloud_providers_enabled": ["gemini-decision-2"],
+        }
         for classification in DATA_CLASSIFICATIONS:
             verdict = check_media_egress(
                 strict_deny,
@@ -328,7 +343,11 @@ class UserPolicyTests(unittest.TestCase):
         )
 
         # Mode = ask
-        ask_pol = {**default_user_policy(), "media_egress": "ask"}
+        ask_pol = {
+            **default_user_policy(),
+            "media_egress": "ask",
+            "cloud_providers_enabled": ["gemini-decision-2"],
+        }
         self.assertEqual(
             check_media_egress(
                 ask_pol,
@@ -362,7 +381,104 @@ class UserPolicyTests(unittest.TestCase):
                 data_classification="public",
                 provider="openrouter",
             ),
-            {"allowed": False, "action": "deny", "reason": "PROVIDER_NOT_ENABLED"},
+            {"allowed": False, "action": "deny", "reason": "PROVIDER_ADAPTER_UNAVAILABLE"},
+        )
+
+    def test_text_only_cloud_egress_is_independent_of_media_egress(self) -> None:
+        self.assertEqual(V2_SUPPORTED_PROVIDERS, ("gemini-decision-2", "laya-mlx"))
+        ask_gd2 = {
+            **default_user_policy(),
+            "media_egress": "ask",
+            "cloud_providers_enabled": ["gemini-decision-2"],
+        }
+        text_only = check_media_egress(
+            ask_gd2,
+            data_classification="internal-minimized",
+            provider="gemini-decision-2",
+            media_present=False,
+        )
+        self.assertEqual(
+            text_only,
+            {"allowed": True, "action": "allow", "reason": "CLOUD_EGRESS_ALLOWED"},
+        )
+        self.assertEqual(
+            check_cloud_egress(
+                ask_gd2, data_classification="internal-minimized", provider="gemini-decision-2"
+            ),
+            text_only,
+        )
+        with_media = check_media_egress(
+            ask_gd2,
+            data_classification="internal-minimized",
+            provider="gemini-decision-2",
+            media_present=True,
+        )
+        self.assertEqual(with_media["action"], "ask")
+        self.assertEqual(with_media["reason"], "MEDIA_EGRESS_APPROVAL_REQUIRED")
+
+        # Restricted and invalid classifications stop before any provider logic.
+        self.assertEqual(
+            check_cloud_egress(ask_gd2, data_classification="restricted", provider="gemini-decision-2")["reason"],
+            "ABSTAIN_RESTRICTED_CLOUD_BLOCKED",
+        )
+        self.assertEqual(
+            check_cloud_egress(ask_gd2, data_classification="secret", provider="gemini-decision-2")["reason"],
+            "ABSTAIN_INVALID_DATA_CLASSIFICATION",
+        )
+        # Enabled provider without a v2 adapter is refused; a disabled one is refused.
+        self.assertEqual(
+            check_cloud_egress(
+                {**ask_gd2, "cloud_providers_enabled": ["typesafe"]},
+                data_classification="public",
+                provider="typesafe",
+            )["reason"],
+            "PROVIDER_ADAPTER_UNAVAILABLE",
+        )
+        self.assertEqual(
+            check_cloud_egress(
+                {**ask_gd2, "cloud_providers_enabled": []},
+                data_classification="public",
+                provider="gemini-decision-2",
+            )["reason"],
+            "PROVIDER_NOT_ENABLED",
+        )
+
+    def test_v1_grant_never_silently_enables_gemini_decision_2(self) -> None:
+        raw_grant = {"schema_version": 1, "provider": "typesafe", "mode": "maximum", "enabled": True}
+        adapted = v1_grant_to_v2_policy(raw_grant)
+        self.assertIs(adapted["_v1_grant_adapted"], True)
+        self.assertEqual(adapted["_v1_provider"], "typesafe")
+        self.assertEqual(adapted["cloud_providers_enabled"], ["typesafe"])
+        self.assertEqual(adapted["media_egress"], "deny")
+        self.assertEqual(adapted["monthly_cap_usd"], 3.0)
+        self.assertEqual(adapted["soft_cap_ratio"], 0.80)
+        self.assertEqual(adapted["default_data_classification"], "restricted")
+        expected = {
+            "allowed": False,
+            "action": "ask",
+            "reason": "PROVIDER_NOT_APPROVED_FOR_FOLDER",
+        }
+        for policy in (adapted, raw_grant, {"provider": "typesafe", "mode": "maximum", "enabled": True}):
+            for media_present in (False, True):
+                self.assertEqual(
+                    check_media_egress(
+                        policy,
+                        data_classification="internal-minimized",
+                        provider="gemini-decision-2",
+                        media_present=media_present,
+                    ),
+                    expected,
+                )
+            self.assertEqual(
+                check_cloud_egress(
+                    policy, data_classification="public", provider="gemini-decision-2"
+                ),
+                expected,
+            )
+        # The local provider stays allowed for restricted data even on a v1 grant.
+        self.assertEqual(
+            check_cloud_egress(raw_grant, data_classification="restricted", provider="laya-mlx")["reason"],
+            "LOCAL_ONLY",
         )
 
     def test_v1_descendant_root_allowed_invariant_unchanged(self) -> None:

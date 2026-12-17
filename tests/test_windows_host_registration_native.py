@@ -56,8 +56,7 @@ class GeneratedMcpEntryHandshakeTests(unittest.TestCase):
         replies = [json.loads(line) for line in process.stdout.splitlines() if line.strip()]
         self.assertEqual([reply["id"] for reply in replies], [1, 2])
         names = {tool["name"] for tool in replies[1]["result"]["tools"]}
-        self.assertIn("jev_setup", names)
-        self.assertIn("jev_recipe_selftest", names)
+        self.assertEqual(names, {"decide_route", "decide_run", "decide_record"})
 
 
 @unittest.skipUnless(os.name == "nt", "requires Windows host registration paths")
@@ -101,8 +100,7 @@ class WindowsHostRegistrationNativeTests(unittest.TestCase):
         replies = [json.loads(line) for line in stdout.splitlines() if line.strip()]
         self.assertEqual([reply["id"] for reply in replies], [1, 2])
         names = {tool["name"] for tool in replies[1]["result"]["tools"]}
-        self.assertIn("jev_setup", names)
-        self.assertIn("jev_recipe_selftest", names)
+        self.assertEqual(names, {"decide_route", "decide_run", "decide_record"})
 
     def test_fake_profile_plans_are_manual_and_registration_never_writes(self):
         from jev_auto import host_mcp

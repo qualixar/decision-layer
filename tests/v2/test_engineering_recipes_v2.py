@@ -441,5 +441,95 @@ class ShipReadinessCompositionTests(unittest.TestCase):
         self.assertEqual(verdict["action"], "abstain")
 
 
+class ScoreSignalAndEnvelopeTests(unittest.TestCase):
+    def test_score_signal_table_across_k_3_4_5_6(self):
+        from jev_auto.v2.compose import K3, score_signal_k3
+
+        # Audit example: {L2: 0.55, L3: 0.45} at K=4, cut=3, m_min=0.80 -> U (upper tail 0.45 < 0.80)
+        self.assertIs(score_signal_k3([0.0, 0.0, 0.55, 0.45], cut=3, m_min=0.80), K3.U)
+        # Same distribution at cut=2 -> upper tail 1.00 >= 0.80 -> T (adjacent 50/50 passes dispersion!)
+        self.assertIs(score_signal_k3([0.0, 0.0, 0.55, 0.45], cut=2, m_min=0.80), K3.T)
+
+        # Table 1.1 across K in {3, 4, 5, 6}
+        cases = [
+            # K=3
+            ([0.0, 0.05, 0.95], 2, 0.80, K3.T),
+            ([0.90, 0.10, 0.0], 2, 0.80, K3.F),
+            ([0.50, 0.0, 0.50], 1, 0.80, K3.U),  # polarized fails dispersion
+            # K=4
+            ([0.0, 0.0, 0.10, 0.90], 3, 0.80, K3.T),
+            ([0.05, 0.85, 0.10, 0.0], 2, 0.80, K3.F),
+            ([0.85, 0.0, 0.0, 0.15], 2, 0.80, K3.U),  # extreme tail fails dispersion
+            ([0.25, 0.25, 0.25, 0.25], 2, 0.80, K3.U),  # uniform fails dispersion
+            # K=5
+            ([0.0, 0.0, 0.50, 0.50, 0.0], 2, 0.80, K3.T),  # adjacent 50/50 passes K-scaled dispersion
+            ([0.0, 0.0, 0.50, 0.50, 0.0], 3, 0.80, K3.U),  # split across cut -> U
+            ([0.0, 0.50, 0.0, 0.50, 0.0], 2, 0.80, K3.U),  # skip-1 fails dispersion
+            # K=6
+            ([0.0, 0.0, 0.0, 0.05, 0.85, 0.10], 4, 0.80, K3.T),
+            ([0.85, 0.0, 0.0, 0.0, 0.0, 0.15], 3, 0.80, K3.U),
+        ]
+        for probs, cut, m_min, expected in cases:
+            with self.subTest(k=len(probs), probs=probs, cut=cut):
+                self.assertIs(score_signal_k3(probs, cut=cut, m_min=m_min), expected)
+
+    def test_score_k2_prohibited_by_schema_lint_and_score_tail_ge_compiles(self):
+        from jev_auto.common import AutoError
+        from jev_auto.v2.schema import (
+            HARD_MAX_TOKENS_INTERACTIVE,
+            enforce_envelope,
+            validate_v2_recipe,
+        )
+
+        self.assertEqual(HARD_MAX_TOKENS_INTERACTIVE, 32_768)
+
+        k2_recipe = {
+            "schema_version": "adl.recipe.v2",
+            "id": "test.k2-score",
+            "version": "1.0.0",
+            "title": "K2 prohibited test",
+            "allowed_actions": ["pass", "abstain"],
+            "questions": {
+                "q_bad": {"type": "score", "instructions": "rate", "criteria": ["low", "high"]},
+            },
+            "rules": [
+                {"id": "r1", "kind": "release", "when": {"op": "score_tail_ge", "question": "q_bad", "cut": 1, "m_min": 0.8}, "action": "pass"},
+            ],
+        }
+        with self.assertRaises(AutoError) as ctx:
+            validate_v2_recipe(k2_recipe)
+        self.assertEqual(str(ctx.exception), "V2_SCORE_K2_PROHIBITED")
+
+        tail_recipe = {
+            "schema_version": "adl.recipe.v2",
+            "id": "test.score-tail",
+            "version": "1.0.0",
+            "title": "Score tail test",
+            "allowed_actions": ["pass", "verify", "abstain"],
+            "questions": {
+                "q_qual": {"type": "score", "instructions": "rate", "criteria": ["L0", "L1", "L2", "L3"]},
+            },
+            "rules": [
+                {"id": "rel", "kind": "release", "when": {"op": "score_tail_ge", "question": "q_qual", "cut": 3, "m_min": 0.80}, "action": "pass"},
+            ],
+        }
+        compiled = compile_frozen_pack(tail_recipe, check_code=CHECK_CODE)
+        # {L2: 0.55, L3: 0.45} -> U -> release does not fire
+        ans_u = {"q_qual": _score({"0": 0.0, "1": 0.0, "2": 0.55, "3": 0.45}, 2.45), **_sentinels()}
+        v_u = compose_decision(compiled, ans_u, calibration_status="CERTIFIED")
+        self.assertEqual(v_u["action"], "abstain")
+        # {L2: 0.10, L3: 0.90} -> T -> release fires
+        ans_t = {"q_qual": _score({"0": 0.0, "1": 0.0, "2": 0.10, "3": 0.90}, 2.90), **_sentinels()}
+        v_t = compose_decision(compiled, ans_t, calibration_status="CERTIFIED")
+        self.assertEqual(v_t["action"], "pass")
+
+        # Envelope enforcement: 33K interactive raises; 20K emits WARN_PACK_ENVELOPE
+        with self.assertRaises(AutoError) as ctx2:
+            enforce_envelope(compiled, est_tokens_with_media=33_000, interactive=True)
+        self.assertEqual(str(ctx2.exception), "V2_ENVELOPE_TOKENS_EXCEEDED")
+        warn_env = enforce_envelope(compiled, est_tokens_with_media=20_000, interactive=True)
+        self.assertIn("WARN_PACK_ENVELOPE", warn_env["warnings"])
+
+
 if __name__ == "__main__":
     unittest.main()

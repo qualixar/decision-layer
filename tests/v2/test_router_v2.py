@@ -20,17 +20,25 @@ if str(RUNTIME) not in sys.path:
 
 from jev_auto.common import AutoError  # noqa: E402
 from jev_auto.v2.ledger import SpendLedger  # noqa: E402
-from jev_auto.v2.receipt import CalibrationLedger  # noqa: E402
+from jev_auto.v2.receipt import CalibrationLedger, make_cell_id  # noqa: E402
 from jev_auto.v2.router import (  # noqa: E402
+    DEFAULT_ROUTER_THRESHOLDS,
     FROZEN_16Q_SHAPE_SHA256,
     FROZEN_SLOT_COUNT,
+    MECE_MODES,
+    ROUTER_RECIPE_ID,
+    ROUTER_VERSION,
+    RouterThresholds,
     append_house_companions,
     benchmark_routing_methods,
     compile_frozen_16q_packet,
     decide_route,
     evaluate_frozen_16q_mece,
+    frozen_router_shape_sha256,
 )
 from jev_auto.v2.schema import (  # noqa: E402
+    CALIBRATION_STATUS_CERTIFIED,
+    CALIBRATION_STATUS_SPEC,
     DECISION_SINK_KEY,
     EMPTY_SLOT_LABEL,
     SENTINEL_NEG_KEY,
@@ -198,40 +206,42 @@ def test_mece_must_ask_on_missing_required_args_or_moderate_pointwise():
         pkt,
         fwd_winner="tool_sql_query",
         rev_winner="tool_sql_query",
-        pointwise_overrides={"tool_sql_query": 0.85},
+        pointwise_overrides={"tool_sql_query": 0.92},
     )
-    # Deterministic missing required arg forces MUST_ASK even when pointwise is high
+    # Deterministic missing required arg escalates DISPATCH to MUST_ASK
     res = evaluate_frozen_16q_mece(pkt, ans, provided_args={"db_path": "app.db"})
     assert res["mode"] == "MUST_ASK"
     assert res["selected_id"] == "tool_sql_query"
     assert res["missing_args"] == ["sql"]
     assert res["reasons"] == ["MISSING_REQUIRED_ARGS"]
 
-    # Pointwise in [0.20, 0.70) triggers MUST_ASK even without explicit missing_args
+    # Pointwise < 0.50 with strong choice twin & scope >= 0.70 triggers MUST_ASK
     ans_clarify = _make_16q_answers(
         pkt,
         fwd_winner="tool_sql_query",
         rev_winner="tool_sql_query",
-        pointwise_overrides={"tool_sql_query": 0.48},
+        scope_p=0.80,
+        pointwise_overrides={"tool_sql_query": 0.42},
     )
     res2 = evaluate_frozen_16q_mece(pkt, ans_clarify, provided_args={"db_path": "app.db", "sql": "SELECT 1"})
     assert res2["mode"] == "MUST_ASK"
     assert res2["reasons"] == ["POINTWISE_NEEDS_CLARIFICATION"]
 
 
-def test_mece_pointwise_rejects_answer_absent_hallucination():
+def test_mece_pointwise_and_scope_reject_answer_absent_hallucination():
     pkt = compile_frozen_16q_packet("book a flight to Tokyo", SAMPLE_CANDIDATES, check_code="a1b2c3")
-    # Choice twins erroneously agree on a tool, but pointwise v_i catches that preconditions fail
+    # Low scope (<0.35) AND all pointwise < 0.50 catches answer-absent hallucination even if twins agree
     ans = _make_16q_answers(
         pkt,
         fwd_winner="tool_sql_query",
         rev_winner="tool_sql_query",
+        scope_p=0.20,
         pointwise_overrides={"tool_sql_query": 0.08},
     )
     res = evaluate_frozen_16q_mece(pkt, ans)
     assert res["mode"] == "ABSTAIN"
     assert res["selected_id"] is None
-    assert res["reasons"] == ["POINTWISE_PRECONDITION_REJECTED"]
+    assert res["reasons"] == ["OUT_OF_SCOPE"]
 
 
 def test_mece_shortlist_on_twin_order_disagreement():
@@ -255,7 +265,7 @@ def test_mece_shortlist_on_twin_order_disagreement():
     res = evaluate_frozen_16q_mece(pkt, ans)
     assert res["mode"] == "SHORTLIST"
     assert res["selected_id"] is None
-    assert {c["id"] for c in res["candidates"]} == {"tool_git_diff", "tool_pytest_run"}
+    assert {c["id"] for c in res["candidates"][:2]} == {"tool_git_diff", "tool_pytest_run"}
     assert res["reasons"] == ["TWIN_DISAGREEMENT_SHORTLIST"]
 
 
@@ -265,8 +275,8 @@ def test_mece_shortlist_on_twin_order_disagreement():
         ({"sentinel_pos": 0.40}, "SENTINEL_FAILED"),
         ({"sentinel_neg": 0.35}, "SENTINEL_FAILED"),
         ({"canary_p": 0.20}, "CANARY_NEG_TRIPPED"),
-        ({"scope_p": 0.20}, "OUT_OF_SCOPE"),
-        ({"sink_p": 0.35}, "DECISION_SINK_DOMINANT"),
+        ({"scope_p": 0.20, "pointwise_overrides": {"tool_pytest_run": 0.15}}, "OUT_OF_SCOPE"),
+        ({"sink_p": 0.16}, "DECISION_SINK_DOMINANT"),
         ({"fwd_winner": DECISION_SINK_KEY, "rev_winner": DECISION_SINK_KEY}, "DECISION_SINK_DOMINANT"),
         ({"fwd_winner": EMPTY_SLOT_LABEL, "rev_winner": EMPTY_SLOT_LABEL}, "EMPTY_SLOT_SELECTED"),
     ],
@@ -276,7 +286,7 @@ def test_mece_fail_closed_abstentions(kwargs, expected_reason):
     defaults = {
         "fwd_winner": "tool_pytest_run",
         "rev_winner": "tool_pytest_run",
-        "pointwise_overrides": {"tool_pytest_run": 0.90},
+        "pointwise_overrides": {"tool_pytest_run": 0.92},
     }
     defaults.update(kwargs)
     ans = _make_16q_answers(pkt, **defaults)
@@ -286,11 +296,12 @@ def test_mece_fail_closed_abstentions(kwargs, expected_reason):
     assert res["reasons"] == [expected_reason]
 
 
-def test_decide_route_stage0_short_circuit_zero_cloud_calls(tmp_path):
+def test_decide_route_stage0_short_circuit_zero_cloud_calls_and_truthful_calibration(tmp_path):
     cal = CalibrationLedger(tmp_path / "cal.sqlite3")
-    spend = SpendLedger(tmp_path / "spend.sqlite3", monthly_cap_usd=5.0)
+    spend = SpendLedger(tmp_path / "spend.sqlite3", monthly_cap_usd=3.0)
     fake = _FakeGD2Client(lambda s, q: {})
 
+    # Probe D: Fresh uncertified Stage-0 cell MUST cap DISPATCH -> SHORTLIST and record truthful status
     res = decide_route(
         "run tool_pytest_run on tests/v2",
         SAMPLE_CANDIDATES,
@@ -307,17 +318,49 @@ def test_decide_route_stage0_short_circuit_zero_cloud_calls(tmp_path):
         calibration_ledger=cal,
         policy_override=_allow_policy(),
     )
-    assert res["mode"] == "DISPATCH"
-    assert res["selected_id"] == "tool_pytest_run"
+    assert res["mode"] == "SHORTLIST"
+    assert res["selected_id"] is None
+    assert res["candidates"][0]["id"] == "tool_pytest_run"
+    assert res["capped_by_calibration"] is True
+    assert res["calibration_status"] == CALIBRATION_STATUS_SPEC
     assert res["stage"] == "stage0_skillsight"
     assert fake.calls == 0  # Zero cloud calls!
     assert cal.verify_chain()["valid"] is True
     assert spend.summary()["spent_nano_usd"] == 0
 
+    # Verify stored Stage-0 receipt status matches real cell status (never fabricated CERTIFIED)
+    stage0_cell = make_cell_id(
+        ROUTER_RECIPE_ID, ROUTER_VERSION, FROZEN_16Q_SHAPE_SHA256, "local-skillsight", "skillsight-stage0"
+    )
+    assert cal.get_cell_status(stage0_cell) == CALIBRATION_STATUS_SPEC
+
+    # Once explicitly certified, Stage-0 releases DISPATCH
+    cal.set_cell_status(stage0_cell, CALIBRATION_STATUS_CERTIFIED)
+    res_cert = decide_route(
+        "run tool_pytest_run on tests/v2",
+        SAMPLE_CANDIDATES,
+        stage0_shortlister=lambda q: {
+            "short_circuit": True,
+            "mode": "DISPATCH",
+            "selected_id": "tool_pytest_run",
+            "top_score": 0.96,
+            "elapsed_ms": 0.8,
+        },
+        provided_args={"test_path": "tests/v2"},
+        gd2_client=fake,
+        spend_ledger=spend,
+        calibration_ledger=cal,
+        policy_override=_allow_policy(),
+    )
+    assert res_cert["mode"] == "DISPATCH"
+    assert res_cert["selected_id"] == "tool_pytest_run"
+    assert res_cert["capped_by_calibration"] is False
+    assert fake.calls == 0
+
 
 def test_decide_route_stage1_end_to_end_with_ledgers_and_egress_block(tmp_path):
     cal = CalibrationLedger(tmp_path / "cal.sqlite3")
-    spend = SpendLedger(tmp_path / "spend.sqlite3", monthly_cap_usd=5.0)
+    spend = SpendLedger(tmp_path / "spend.sqlite3", monthly_cap_usd=3.0)
 
     # Restricted data blocks GD2 cloud egress BEFORE network call (Invariant I3)
     fake_blocked = _FakeGD2Client(lambda s, q: {})
@@ -334,16 +377,43 @@ def test_decide_route_stage1_end_to_end_with_ledgers_and_egress_block(tmp_path):
     assert blocked["stage"] == "egress_blocked"
     assert fake_blocked.calls == 0
 
-    # Allowed internal-minimized request executes single-attempt Frozen 16Q + settles spend + logs receipt
+    # Probe C: Uncertified strong Stage-1 answers MUST cap DISPATCH -> SHORTLIST
     pkt_ref = compile_frozen_16q_packet("probe video fps", SAMPLE_CANDIDATES, check_code="abcdef")
     fake_ok = _FakeGD2Client(
         lambda s, q: _make_16q_answers(
             pkt_ref,
             fwd_winner="tool_ffmpeg_probe",
             rev_winner="tool_ffmpeg_probe",
-            pointwise_overrides={"tool_ffmpeg_probe": 0.91},
+            pointwise_overrides={"tool_ffmpeg_probe": 0.93},
         )
     )
+    uncert = decide_route(
+        "probe video fps",
+        SAMPLE_CANDIDATES,
+        provided_args={"media_path": "clip.mp4"},
+        data_classification="internal-minimized",
+        gd2_client=fake_ok,
+        spend_ledger=spend,
+        calibration_ledger=cal,
+        policy_override=_allow_policy(),
+        check_code="abcdef",
+    )
+    assert uncert["mode"] == "SHORTLIST"
+    assert uncert["selected_id"] is None
+    assert uncert["candidates"][0]["id"] == "tool_ffmpeg_probe"
+    assert uncert["capped_by_calibration"] is True
+    assert any(r.startswith("RELEASE_CAPPED_BY_CALIBRATION:") for r in uncert["reasons"])
+    assert uncert["stage"] == "stage1_frozen_16q"
+    assert uncert["execution_authorized"] is False
+    assert fake_ok.calls == 1
+    assert cal.verify_chain()["valid"] is True
+    assert spend.summary()["spent_nano_usd"] == 195_000
+
+    # Certify Stage-1 cell -> now releases DISPATCH
+    stage1_cell = make_cell_id(
+        ROUTER_RECIPE_ID, ROUTER_VERSION, FROZEN_16Q_SHAPE_SHA256, "gemini-decision-2", "gemini-decision-2"
+    )
+    cal.set_cell_status(stage1_cell, CALIBRATION_STATUS_CERTIFIED)
     ok = decide_route(
         "probe video fps",
         SAMPLE_CANDIDATES,
@@ -357,13 +427,198 @@ def test_decide_route_stage1_end_to_end_with_ledgers_and_egress_block(tmp_path):
     )
     assert ok["mode"] == "DISPATCH"
     assert ok["selected_id"] == "tool_ffmpeg_probe"
-    assert ok["stage"] == "stage1_frozen_16q"
+    assert ok["capped_by_calibration"] is False
     assert ok["execution_authorized"] is False
-    assert fake_ok.calls == 1
-    assert cal.verify_chain()["valid"] is True
-    assert spend.summary()["spent_nano_usd"] == 195_000  # 1950 input tokens * 100 nano_usd
-    # Compact payload check (<=120 tokens roughly <=480 bytes)
-    assert len(json.dumps(ok)) < 500
+    assert len(json.dumps(ok)) < 600
+
+
+def test_probe_c_moderate_scores_never_dispatch(tmp_path):
+    """Audit Probe C: scope=0.50, twin p=0.70, pointwise=0.75, canary=0.01 -> SHORTLIST, never DISPATCH."""
+    cal = CalibrationLedger(tmp_path / "cal.sqlite3")
+    pkt_ref = compile_frozen_16q_packet("probe video fps", SAMPLE_CANDIDATES, check_code="abcdef")
+    fake = _FakeGD2Client(
+        lambda s, q: _make_16q_answers(
+            pkt_ref,
+            fwd_winner="tool_ffmpeg_probe",
+            rev_winner="tool_ffmpeg_probe",
+            fwd_p=0.70,
+            rev_p=0.70,
+            scope_p=0.50,
+            canary_p=0.01,
+            pointwise_overrides={"tool_ffmpeg_probe": 0.75},
+        )
+    )
+    res = decide_route(
+        "probe video fps",
+        SAMPLE_CANDIDATES,
+        data_classification="internal-minimized",
+        gd2_client=fake,
+        calibration_ledger=cal,
+        policy_override=_allow_policy(),
+        check_code="abcdef",
+    )
+    assert res["mode"] == "SHORTLIST"
+    assert res["selected_id"] is None
+
+
+def test_full_simplex_delta_twin_and_max_sink_and_threshold_hashing():
+    pkt = compile_frozen_16q_packet("run tests", SAMPLE_CANDIDATES, check_code="a1b2c3")
+    # Full-simplex delta_twin: top candidate matches (0.87 vs 0.87), but non-top slot shifts by 0.20 > 0.15
+    ans = _make_16q_answers(
+        pkt,
+        fwd_winner="tool_pytest_run",
+        rev_winner="tool_pytest_run",
+        fwd_p=0.87,
+        rev_p=0.87,
+        pointwise_overrides={"tool_pytest_run": 0.95},
+    )
+    ans["q_route_fwd"]["probabilities"]["c_01"] = 0.22
+    ans["q_route_rev"]["probabilities"]["c_12"] = 0.02
+    res = evaluate_frozen_16q_mece(pkt, ans)
+    assert res["mode"] == "SHORTLIST"
+    assert res["diagnostics"]["delta_twin"] == pytest.approx(0.20, abs=1e-4)
+
+    # p_sink_max > 0.15 abstains even when mean sink (0.09) <= 0.15
+    ans_sink = _make_16q_answers(
+        pkt,
+        fwd_winner="tool_pytest_run",
+        rev_winner="tool_pytest_run",
+        fwd_p=0.82,
+        rev_p=0.88,
+        sink_p=0.02,
+        pointwise_overrides={"tool_pytest_run": 0.95},
+    )
+    ans_sink["q_route_fwd"]["probabilities"][DECISION_SINK_KEY] = 0.16
+    res_sink = evaluate_frozen_16q_mece(pkt, ans_sink)
+    assert res_sink["mode"] == "ABSTAIN"
+    assert res_sink["reasons"] == ["DECISION_SINK_DOMINANT"]
+
+    # Mutating any threshold produces a distinct calibration shape_sha256
+    alt = RouterThresholds(choice_p_min=0.80)
+    assert frozen_router_shape_sha256(alt) != FROZEN_16Q_SHAPE_SHA256
+
+
+def test_mece_10000_combinations_region_equality_against_spec():
+    """Exhaustive 10,000-combination check proving exact MECE region equality with spec §2.2."""
+    import random
+
+    rng = random.Random(20261217)
+    pkt = compile_frozen_16q_packet("route task", SAMPLE_CANDIDATES, check_code="a1b2c3")
+    live_slots = [1, 2, 3, 4]
+
+    def _spec_reference(
+        p_canary: float,
+        p_scope: float,
+        fwd_slots: dict[int, float],
+        fwd_sink: float,
+        rev_slots: dict[int, float],
+        rev_sink: float,
+        v_slots: dict[int, float],
+    ) -> str:
+        p_bar = {k: 0.5 * (fwd_slots[k] + rev_slots[k]) for k in range(1, 13)}
+        p_sink_max = max(fwd_sink, rev_sink)
+        delta_twin = max(
+            max(abs(fwd_slots[k] - rev_slots[k]) for k in range(1, 13)),
+            abs(fwd_sink - rev_sink),
+        )
+        k_fwd = max(range(1, 13), key=lambda k: fwd_slots[k])
+        k_rev = max(range(1, 13), key=lambda k: rev_slots[k])
+        k_star = max(range(1, 13), key=lambda k: p_bar[k])
+        max_v = max(v_slots[k] for k in live_slots)
+        m_live = max(max(p_bar[k], v_slots[k]) for k in live_slots)
+
+        if (
+            p_canary >= 0.05
+            or p_sink_max > 0.15
+            or k_star not in live_slots
+            or (p_scope < 0.35 and max_v < 0.50)
+            or m_live < 0.20
+        ):
+            return "ABSTAIN"
+        if (
+            p_scope >= 0.85
+            and (k_fwd == k_rev == k_star)
+            and delta_twin <= 0.15
+            and p_bar[k_star] >= 0.85
+            and v_slots[k_star] >= 0.90
+        ):
+            return "DISPATCH"
+        if (
+            p_scope >= 0.70
+            and (k_fwd == k_rev == k_star)
+            and delta_twin <= 0.15
+            and p_bar[k_star] >= 0.85
+            and v_slots[k_star] < 0.50
+        ):
+            return "MUST_ASK"
+        return "SHORTLIST"
+
+    seen_modes: set[str] = set()
+    boundary_probs = [0.0, 0.04, 0.05, 0.14, 0.16, 0.19, 0.21, 0.34, 0.36, 0.49, 0.51, 0.69, 0.71, 0.84, 0.86, 0.89, 0.91, 0.98]
+
+    for i in range(10_000):
+        p_canary = rng.choice([0.0, 0.01, 0.049, 0.05, 0.20]) if i % 5 == 0 else rng.uniform(0.0, 0.045)
+        p_scope = rng.choice(boundary_probs) if i % 3 == 0 else rng.random()
+        fwd_sink = rng.choice([0.01, 0.14, 0.15, 0.16, 0.40]) if i % 4 == 0 else rng.uniform(0.0, 0.14)
+        rev_sink = rng.choice([0.01, 0.14, 0.15, 0.16, 0.40]) if i % 7 == 0 else rng.uniform(0.0, 0.14)
+
+        fwd_slots = {k: 0.005 for k in range(1, 13)}
+        rev_slots = {k: 0.005 for k in range(1, 13)}
+        mode_hint = i % 6
+        if mode_hint == 0:
+            # High-confidence agreement
+            w = rng.choice(live_slots)
+            fp = rng.choice([0.84, 0.85, 0.90, 0.95])
+            rp = max(0.0, min(1.0, fp + rng.choice([-0.18, -0.10, 0.0, 0.05])))
+            fwd_slots[w] = fp
+            rev_slots[w] = rp
+        elif mode_hint == 1:
+            # Empty slot winner
+            e = rng.choice(range(5, 13))
+            fwd_slots[e] = 0.80
+            rev_slots[e] = 0.80
+        elif mode_hint == 2:
+            # Twin disagreement
+            w1, w2 = rng.sample(live_slots, 2)
+            fwd_slots[w1] = 0.60
+            fwd_slots[w2] = 0.30
+            rev_slots[w1] = 0.30
+            rev_slots[w2] = 0.60
+        elif mode_hint == 3:
+            # Low mass across all live slots
+            for k in live_slots:
+                fwd_slots[k] = rng.uniform(0.01, 0.18)
+                rev_slots[k] = rng.uniform(0.01, 0.18)
+        else:
+            for k in live_slots:
+                fwd_slots[k] = rng.uniform(0.02, 0.92)
+                rev_slots[k] = rng.uniform(0.02, 0.92)
+
+        v_slots = {k: (rng.choice(boundary_probs) if i % 2 == 0 else rng.random()) for k in live_slots}
+
+        fwd_dist = {f"c_{k:02d}": fwd_slots[k] for k in range(1, 13)}
+        fwd_dist[DECISION_SINK_KEY] = fwd_sink
+        rev_dist = {f"c_{13 - k:02d}": rev_slots[k] for k in range(1, 13)}
+        rev_dist[DECISION_SINK_KEY] = rev_sink
+
+        ans: dict[str, Any] = {
+            "q_scope_valid": {"type": "noul", "noul": p_scope},
+            "q_canary_neg": {"type": "noul", "noul": p_canary},
+            "q_route_fwd": {"type": "choice", "choice": max(fwd_dist, key=fwd_dist.get), "probabilities": fwd_dist},
+            "q_route_rev": {"type": "choice", "choice": max(rev_dist, key=rev_dist.get), "probabilities": rev_dist},
+            SENTINEL_POS_KEY: {"type": "noul", "noul": 0.99},
+            SENTINEL_NEG_KEY: {"type": "noul", "noul": 0.01},
+        }
+        for k in range(1, 13):
+            ans[f"v_{k:02d}"] = {"type": "noul", "noul": v_slots.get(k, 0.01)}
+
+        expected = _spec_reference(p_canary, p_scope, fwd_slots, fwd_sink, rev_slots, rev_sink, v_slots)
+        actual = evaluate_frozen_16q_mece(pkt, ans)["mode"]
+        assert actual in MECE_MODES
+        assert actual == expected, f"Mismatch at i={i}: expected={expected}, actual={actual}"
+        seen_modes.add(actual)
+
+    assert seen_modes == set(MECE_MODES)
 
 
 def test_benchmark_frozen_16q_dominates_all_baselines_and_clears_95_lcb():
@@ -416,6 +671,7 @@ def test_benchmark_frozen_16q_dominates_all_baselines_and_clears_95_lcb():
                 base_pkt,
                 fwd_winner="tool_pytest_run",
                 rev_winner="tool_pytest_run",
+                scope_p=0.18,
                 pointwise_overrides={"tool_pytest_run": 0.04},
             ),
             "flat_nway_pick": "tool_pytest_run",

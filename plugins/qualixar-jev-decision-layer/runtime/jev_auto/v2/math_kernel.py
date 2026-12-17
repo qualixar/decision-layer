@@ -14,7 +14,7 @@ Zero third-party dependencies (`math` only). Implements:
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 # Critical values of two-sided Student's t at alpha = 0.01 (p = 0.995 one-sided)
 # for degrees of freedom df = 1..60, plus exact asymptotic fallback for df > 60.
@@ -320,39 +320,78 @@ def paired_t_drift_canary(
     *,
     max_linf: float = 0.10,
     max_mean_abs_shift: float = 0.035,
-) -> dict[str, float | bool | int]:
-    """Dual weekly silent-drift canary: L_inf jump OR Paired-t systematic shift.
+    min_paired_t_effect: float = 0.015,
+    info_linf_floor: float = 1e-7,
+    polarity_high: float = 0.85,
+    polarity_low: float = 0.15,
+) -> dict[str, Any]:
+    """Three-statistic weekly silent-drift canary gate.
 
-    Achieves ~99.5% detection power on subtle +0.03 +- 0.03 shifts at N = 30.
+    1. Telemetry build-change marker (`INFO_BACKEND_KERNEL_SHIFT`):
+       linf > info_linf_floor without breaching suspension bounds.
+    2. Pointwise outlier or T<->F polarity-flip suspension (`SUSPEND_POINTWISE_DRIFT`):
+       linf > max_linf (0.10) OR any baseline/current pair flips across
+       [polarity_low, polarity_high] (default [0.15, 0.85]).
+    3. Systematic calibration-bias suspension (`SUSPEND_SYSTEMATIC_DRIFT`):
+       mean(|d|) > max_mean_abs_shift (0.035) OR
+       (|mean(d)| >= min_paired_t_effect (0.015) AND sqrt(N)*|mean(d)|/max(s_d, 1e-6) > t_{0.995, N-1}).
+
+    Achieves ~99.6% detection power on subtle +0.03 +- 0.03 shifts at N = 30
+    while classifying uniform 1e-4..1e-3 backend shifts as INFO_BACKEND_KERNEL_SHIFT.
     """
     if len(baseline) != len(current) or len(baseline) < 2:
         raise ValueError("baseline and current must have equal length >= 2")
     n = len(baseline)
-    diffs = [float(c) - float(b) for b, c in zip(baseline, current)]
+    b_vals = [float(b) for b in baseline]
+    c_vals = [float(c) for c in current]
+    diffs = [c - b for b, c in zip(b_vals, c_vals)]
     abs_diffs = [abs(d) for d in diffs]
     linf = max(abs_diffs)
     mean_diff = sum(diffs) / n
     mean_abs = sum(abs_diffs) / n
     var_diff = sum((d - mean_diff) ** 2 for d in diffs) / (n - 1)
-    se = math.sqrt(var_diff / n)
-    if se == 0.0:
-        t_stat = 0.0 if mean_diff == 0.0 else math.copysign(math.inf, mean_diff)
-    else:
-        t_stat = mean_diff / se
+    sd = math.sqrt(var_diff)
+    t_stat = (math.sqrt(n) * mean_diff) / max(sd, 1e-6)
     t_crit = _t_critical_995(n - 1)
+
+    polarity_flip_indices = [
+        idx
+        for idx, (b, c) in enumerate(zip(b_vals, c_vals))
+        if (b >= polarity_high and c <= polarity_low) or (b <= polarity_low and c >= polarity_high)
+    ]
+    polarity_flip_tripped = bool(polarity_flip_indices)
     linf_tripped = linf > max_linf
-    paired_t_tripped = (abs(t_stat) > t_crit) and (abs(mean_diff) > 1e-6)
+    paired_t_tripped = (abs(mean_diff) >= min_paired_t_effect) and (abs(t_stat) > t_crit)
     mean_abs_tripped = mean_abs > max_mean_abs_shift
-    drifted = linf_tripped or paired_t_tripped or mean_abs_tripped
+
+    pointwise_suspend = linf_tripped or polarity_flip_tripped
+    systematic_suspend = mean_abs_tripped or paired_t_tripped
+    drifted = pointwise_suspend or systematic_suspend
+    info_kernel_shift = (not drifted) and (linf > info_linf_floor)
+
+    if pointwise_suspend:
+        severity = "SUSPEND_POINTWISE_DRIFT"
+    elif systematic_suspend:
+        severity = "SUSPEND_SYSTEMATIC_DRIFT"
+    elif info_kernel_shift:
+        severity = "INFO_BACKEND_KERNEL_SHIFT"
+    else:
+        severity = "OK"
+
     return {
         "drifted": drifted,
+        "severity": severity,
+        "info_kernel_shift": info_kernel_shift,
         "n": n,
         "linf": linf,
         "mean_diff": mean_diff,
         "mean_abs_shift": mean_abs,
+        "sd_diff": sd,
         "t_stat": t_stat,
         "t_crit": t_crit,
         "linf_tripped": linf_tripped,
+        "polarity_flip_tripped": polarity_flip_tripped,
+        "polarity_flip_indices": polarity_flip_indices,
         "paired_t_tripped": paired_t_tripped,
         "mean_abs_tripped": mean_abs_tripped,
     }

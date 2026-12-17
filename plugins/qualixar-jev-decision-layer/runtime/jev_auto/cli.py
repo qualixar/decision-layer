@@ -53,7 +53,9 @@ def _commented_config_help(host):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=f'Qualixar Jev Decision Layer {__version__}')
     sub=parser.add_subparsers(dest='command',required=True)
-    sub.add_parser('mcp')
+    sub.add_parser('mcp',help='Serve the 3-tool decision MCP surface (set DECISION_LAYER_MCP_PROFILE=legacy for 23 tools)')
+    lg=sub.add_parser('legacy',help='Escape hatch: serve the 3 decision tools plus the 20 v1 jev_* tools')
+    lg.add_argument('legacy_command',choices=['mcp'])
     en=sub.add_parser('enroll');en.add_argument('--workspace',required=True);en.add_argument('--provider',choices=['existing','typesafe','openrouter','laya-mlx'],default='existing')
     en.add_argument('--days',type=int,default=365);en.add_argument('--daily-calls',type=int,default=1000);en.add_argument('--daily-bytes',type=int,default=20_000_000)
     en.add_argument('--classification',choices=['public','internal-minimized'],default='public');en.add_argument('--browser-origin',action='append',default=[])
@@ -91,8 +93,11 @@ def main(argv=None):
         if os.name=='nt' and args.command not in ('selftest','doctor'):
             raise AutoError('WINDOWS_UNSUPPORTED_IN_1_0_8')
         if args.command=='mcp':
-            from .mcp import serve
-            serve();return 0
+            from .v2.mcp_v2 import serve_v2
+            serve_v2(profile=os.environ.get('DECISION_LAYER_MCP_PROFILE'));return 0
+        if args.command=='legacy':
+            from .v2.mcp_v2 import serve_v2
+            serve_v2(profile='legacy');return 0
         if args.command=='host-register':
             from .host_mcp import install,plan
             root=workspace(args.workspace) if args.workspace else None

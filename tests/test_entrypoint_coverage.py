@@ -714,13 +714,13 @@ class CliMcpAndArgparseTests(unittest.TestCase):
     scaffolding, shared by every subcommand."""
 
     def test_mcp_command_delegates_to_mcp_serve(self):
-        import jev_auto.mcp as mcp
+        import jev_auto.v2.mcp_v2 as mcp_v2
 
-        with patch.object(mcp, "serve") as serve_mock:
+        with patch.object(mcp_v2, "serve_v2") as serve_mock:
             rc, out, err = _run_cli(["mcp"])
         self.assertEqual(rc, 0)
         self.assertEqual((out, err), ("", ""))
-        serve_mock.assert_called_once_with()
+        serve_mock.assert_called_once()
 
     def test_mcp_command_fails_closed_on_windows_for_108(self):
         import jev_auto.mcp as mcp

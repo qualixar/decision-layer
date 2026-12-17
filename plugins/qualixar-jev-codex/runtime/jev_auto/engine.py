@@ -280,27 +280,42 @@ class Engine:
                 'required_followup':['run_changed_tests','independent_code_review'],
                 'execution_authorized':False}
     def evaluate_v2(self,req):
-        """Run an adl.recipe.v2 pack inside the broker before any payload compaction."""
+        """Run a catalog-resolved adl.recipe.v2 pack inside the broker before payload compaction."""
         from .v2.ledger import SpendLedger
-        from .v2.receipt import CalibrationLedger
+        from .v2.mcp_v2 import load_v2_catalog_and_overlays
+        from .v2.receipt import CalibrationLedger, resolve_cal_db_path
         from .v2.runner import run_v2_recipe
+        from .v2.user_policy import resolve_effective_policy
+
+        if req.get('recipe') is not None:
+            raise AutoError('RECIPE_ID_REQUIRED')
+        recipe_id=req.get('recipe_id')
+        if not isinstance(recipe_id,str) or not recipe_id.strip():
+            raise AutoError('RECIPE_ID_REQUIRED')
 
         base=self.base or home_root()
-        spend=SpendLedger(base/'v2_spend.sqlite3')
-        cal=CalibrationLedger(base/'v2_calibration.sqlite3')
+        eff_policy=dict(resolve_effective_policy(self.workspace,base=self.base)['policy'])
+        catalog=load_v2_catalog_and_overlays(overlay_dir=eff_policy.get('overlay_packs_dir'))
+        recipe=catalog.get(recipe_id.strip())
+        if recipe is None:
+            raise AutoError('RECIPE_NOT_FOUND')
+
+        spend=SpendLedger.from_policy(base,eff_policy)
+        cal=CalibrationLedger(resolve_cal_db_path(base))
         return run_v2_recipe(
-            req.get('recipe'),
+            recipe,
             req.get('state'),
             facts=req.get('facts'),
             media_parts=req.get('media_parts'),
             media_metadata=req.get('media_metadata'),
             dynamic_candidates=req.get('dynamic_candidates'),
-            data_classification=req.get('data_classification','restricted'),
+            data_classification=req.get('data_classification',eff_policy.get('default_data_classification','restricted')),
             provider=req.get('provider','gemini-decision-2'),
             workspace_path=self.workspace,
             base=self.base,
             spend_ledger=spend,
             calibration_ledger=cal,
+            policy_override=eff_policy,
             category=req.get('category','engineering_critical'),
             untrusted_content=req.get('untrusted_content'),
             trusted_state_only=req.get('trusted_state_only'),

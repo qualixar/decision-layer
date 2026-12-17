@@ -19,13 +19,20 @@ from ..common import AutoError, canonical, digest, number
 
 RECIPE_V2_SCHEMA_VERSION = "adl.recipe.v2"
 
-# D2 Verified 3D Operational Envelope
+# Verified 3D Operational Envelope (Tokens, Questions, Option-Branches)
 GREEN_MAX_TOKENS = 16_384
 GREEN_MAX_QUESTIONS = 32
 GREEN_MAX_BRANCHES = 160
-HARD_MAX_TOKENS_INTERACTIVE = 32_000
+WARN_MAX_TOKENS = 16_384
+WARN_MAX_QUESTIONS = 50
+WARN_MAX_BRANCHES = 250
+HARD_MAX_TOKENS_INTERACTIVE = 32_768
+HARD_MAX_QUESTIONS_INTERACTIVE = 64
+HARD_MAX_BRANCHES_INTERACTIVE = 400
 HARD_MAX_TOKENS_OFFLINE = 240_000
-HARD_MAX_QUESTIONS = 100
+HARD_MAX_QUESTIONS_OFFLINE = 100
+HARD_MAX_BRANCHES_OFFLINE = 600
+HARD_MAX_QUESTIONS = HARD_MAX_QUESTIONS_OFFLINE
 
 EMPTY_SLOT_LABEL = "[EMPTY SLOT]"
 DECISION_SINK_KEY = "zz_sink"
@@ -33,11 +40,16 @@ DECISION_SINK_TEXT = "Unassigned placeholder."
 SENTINEL_POS_KEY = "__sentinel_pos"
 SENTINEL_NEG_KEY = "__sentinel_neg"
 
+CALIBRATION_STATUS_SPEC = "SPECIFICATION_NOT_MODEL_EVALUATED"
+CALIBRATION_STATUS_SHADOW = "SHADOW"
+CALIBRATION_STATUS_CERTIFIED = "CERTIFIED"
+CALIBRATION_STATUS_SUSPENDED = "SUSPENDED"
+
 CALIBRATION_STATUSES = frozenset({
-    "SPECIFICATION_NOT_MODEL_EVALUATED",
-    "SHADOW",
-    "CERTIFIED",
-    "SUSPENDED",
+    CALIBRATION_STATUS_SPEC,
+    CALIBRATION_STATUS_SHADOW,
+    CALIBRATION_STATUS_CERTIFIED,
+    CALIBRATION_STATUS_SUSPENDED,
 })
 
 _RECIPE_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{1,127}\Z")
@@ -49,6 +61,7 @@ _PACK_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
 _VALID_COND_OPS = frozenset({
     "noul_ge", "noul_le",
     "choice_is", "choice_in", "choice_accepted",
+    "score_tail_ge",
     "score_ge", "score_le",
     "fact_eq", "fact_in", "fact_ge", "fact_le", "fact_truthy",
     "all", "any", "not",
@@ -58,7 +71,14 @@ _MAX_OVERLAY_FILE_BYTES = 256_000
 _MAX_OVERLAY_RECIPES = 128
 
 
-def _validate_condition(cond: Any, question_types: Mapping[str, str], depth: int = 0) -> None:
+def _validate_condition(
+    cond: Any,
+    question_types: Mapping[str, str],
+    depth: int = 0,
+    *,
+    score_levels: Mapping[str, int] | None = None,
+    require_legacy_score_flag: bool = False,
+) -> None:
     if depth > 12 or not isinstance(cond, dict) or not cond:
         raise AutoError("V2_RULE_CONDITION_INVALID")
     op = cond.get("op")
@@ -69,10 +89,22 @@ def _validate_condition(cond: Any, question_types: Mapping[str, str], depth: int
         if not isinstance(children, list) or not 1 <= len(children) <= 32:
             raise AutoError("V2_RULE_CONDITION_INVALID")
         for child in children:
-            _validate_condition(child, question_types, depth + 1)
+            _validate_condition(
+                child,
+                question_types,
+                depth + 1,
+                score_levels=score_levels,
+                require_legacy_score_flag=require_legacy_score_flag,
+            )
         return
     if op == "not":
-        _validate_condition(cond.get("condition"), question_types, depth + 1)
+        _validate_condition(
+            cond.get("condition"),
+            question_types,
+            depth + 1,
+            score_levels=score_levels,
+            require_legacy_score_flag=require_legacy_score_flag,
+        )
         return
     if op in ("noul_ge", "noul_le"):
         qid = cond.get("question")
@@ -92,10 +124,24 @@ def _validate_condition(cond: Any, question_types: Mapping[str, str], depth: int
             if not isinstance(vals, list) or not vals or not all(isinstance(v, str) for v in vals):
                 raise AutoError("V2_RULE_CONDITION_INVALID")
         return
+    if op == "score_tail_ge":
+        qid = cond.get("question")
+        if qid not in question_types or question_types[qid] != "score":
+            raise AutoError("V2_RULE_CONDITION_INVALID")
+        cut = cond.get("cut")
+        max_cut = (score_levels or {}).get(qid, 10) - 1
+        if not isinstance(cut, int) or isinstance(cut, bool) or not 1 <= cut <= max(1, max_cut):
+            raise AutoError("V2_RULE_CONDITION_INVALID")
+        m_min = cond.get("m_min", 0.80)
+        if not number(m_min, 0.5000001, 1.0):
+            raise AutoError("V2_RULE_CONDITION_INVALID")
+        return
     if op in ("score_ge", "score_le"):
         qid = cond.get("question")
         if qid not in question_types or question_types[qid] != "score":
             raise AutoError("V2_RULE_CONDITION_INVALID")
+        if require_legacy_score_flag and cond.get("legacy_expected_value") is not True:
+            raise AutoError("V2_SCORE_EXPECTED_VALUE_LEGACY_FLAG_REQUIRED")
         if not number(cond.get("threshold"), 0.0, 10.0):
             raise AutoError("V2_RULE_CONDITION_INVALID")
         return
@@ -144,7 +190,12 @@ def validate_v2_recipe(recipe: Any) -> dict[str, Any]:
     if not isinstance(questions, dict) or not 1 <= len(questions) <= HARD_MAX_QUESTIONS:
         raise AutoError("V2_QUESTIONS_INVALID")
 
+    interactive = recipe.get("interactive", True)
+    if not isinstance(interactive, bool):
+        raise AutoError("V2_RECIPE_INTERACTIVE_INVALID")
+
     question_types: dict[str, str] = {}
+    score_levels: dict[str, int] = {}
     compiled_q_count = 2  # +2 dynamic CHECK CODE sentinels
     branch_count = 2  # sentinel noul questions count as 1 each
 
@@ -185,16 +236,21 @@ def validate_v2_recipe(recipe: Any) -> dict[str, Any]:
                 branch_count += slot_count
         elif qtype == "score":
             criteria = q.get("criteria")
-            if (
-                not isinstance(criteria, list)
-                or not 2 <= len(criteria) <= 10
-                or not all(isinstance(c, str) and c.strip() for c in criteria)
-            ):
+            if not isinstance(criteria, list) or not all(isinstance(c, str) and c.strip() for c in criteria):
                 raise AutoError("V2_SCORE_CRITERIA_INVALID")
+            if len(criteria) == 2:
+                raise AutoError("V2_SCORE_K2_PROHIBITED")
+            if not 3 <= len(criteria) <= 10:
+                raise AutoError("V2_SCORE_CRITERIA_INVALID")
+            score_levels[qid] = len(criteria)
             branch_count += len(criteria)
 
-    if compiled_q_count > HARD_MAX_QUESTIONS:
+    max_q = HARD_MAX_QUESTIONS_INTERACTIVE if interactive else HARD_MAX_QUESTIONS_OFFLINE
+    max_b = HARD_MAX_BRANCHES_INTERACTIVE if interactive else HARD_MAX_BRANCHES_OFFLINE
+    if compiled_q_count > max_q:
         raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
+    if branch_count > max_b:
+        raise AutoError("V2_ENVELOPE_BRANCHES_EXCEEDED")
 
     rules = recipe.get("rules")
     if not isinstance(rules, list) or not 1 <= len(rules) <= 128:
@@ -210,7 +266,7 @@ def validate_v2_recipe(recipe: Any) -> dict[str, Any]:
         kind = rule.get("kind")
         if kind not in ("restrain", "release"):
             raise AutoError("V2_RULE_KIND_INVALID")
-        _validate_condition(rule.get("when"), question_types)
+        _validate_condition(rule.get("when"), question_types, score_levels=score_levels)
         action = rule.get("action")
         if not isinstance(action, str) or not action.strip():
             raise AutoError("V2_RULE_ACTION_INVALID")
@@ -412,8 +468,10 @@ def compile_frozen_pack(
     shape_template_questions.update(_make_sentinel_questions("<CHECK_CODE>", "<WRONG_CODE>"))
     total_branches += 2
 
+    interactive = bool(validated.get("interactive", True))
+    max_q = HARD_MAX_QUESTIONS_INTERACTIVE if interactive else HARD_MAX_QUESTIONS_OFFLINE
     num_questions = len(compiled_questions)
-    if num_questions > HARD_MAX_QUESTIONS:
+    if num_questions > max_q:
         raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
 
     normal_rules = _normal_form_rules(validated["rules"])
@@ -444,7 +502,8 @@ def compile_frozen_pack(
         "recipe_id": validated["id"],
         "version": validated["version"],
         "pack": validated.get("pack", "custom"),
-        "status": validated.get("status", "SPECIFICATION_NOT_MODEL_EVALUATED"),
+        "interactive": interactive,
+        "status": validated.get("status", CALIBRATION_STATUS_SPEC),
         "allowed_actions": list(validated["allowed_actions"]),
         "high_impact_actions": list(validated.get("high_impact_actions", [])),
         "shape_sha256": shape_sha256,
@@ -467,6 +526,65 @@ def compile_frozen_pack(
                 and approx_tokens <= GREEN_MAX_TOKENS
             ),
         },
+    }
+
+
+def enforce_envelope(
+    compiled_pack: Mapping[str, Any],
+    *,
+    est_tokens_with_media: int | None = None,
+    interactive: bool | None = None,
+) -> dict[str, Any]:
+    """Enforce the 3D operational envelope (tokens, questions, branches) before reservation/HTTP.
+
+    Raises AutoError on hard-ceiling breaches (`V2_ENVELOPE_TOKENS_EXCEEDED`,
+    `V2_ENVELOPE_QUESTIONS_EXCEEDED`, `V2_ENVELOPE_BRANCHES_EXCEEDED`).
+    Returns envelope telemetry with `WARN_PACK_ENVELOPE` in `warnings` when in the warn tier.
+    """
+    env = compiled_pack.get("envelope") or {}
+    is_interactive = (
+        bool(interactive)
+        if interactive is not None
+        else bool(compiled_pack.get("interactive", env.get("interactive", True)))
+    )
+    tokens = int(est_tokens_with_media) if est_tokens_with_media is not None else int(env.get("approx_tokens", 0))
+    questions = int(env.get("num_questions", len(compiled_pack.get("compiled_questions", {}))))
+    branches = int(env.get("num_branches", 0))
+
+    max_tokens = HARD_MAX_TOKENS_INTERACTIVE if is_interactive else HARD_MAX_TOKENS_OFFLINE
+    max_questions = HARD_MAX_QUESTIONS_INTERACTIVE if is_interactive else HARD_MAX_QUESTIONS_OFFLINE
+    max_branches = HARD_MAX_BRANCHES_INTERACTIVE if is_interactive else HARD_MAX_BRANCHES_OFFLINE
+
+    if tokens > max_tokens:
+        raise AutoError("V2_ENVELOPE_TOKENS_EXCEEDED")
+    if questions > max_questions:
+        raise AutoError("V2_ENVELOPE_QUESTIONS_EXCEEDED")
+    if branches > max_branches:
+        raise AutoError("V2_ENVELOPE_BRANCHES_EXCEEDED")
+
+    in_green = (
+        tokens <= GREEN_MAX_TOKENS
+        and questions <= GREEN_MAX_QUESTIONS
+        and branches <= GREEN_MAX_BRANCHES
+    )
+    in_warn = (
+        tokens > WARN_MAX_TOKENS
+        or questions > WARN_MAX_QUESTIONS
+        or branches > WARN_MAX_BRANCHES
+    )
+    warnings = ["WARN_PACK_ENVELOPE"] if in_warn else []
+    tier = "green" if in_green else ("warn" if in_warn else "elevated")
+    return {
+        "tier": tier,
+        "interactive": is_interactive,
+        "tokens": tokens,
+        "questions": questions,
+        "branches": branches,
+        "max_tokens": max_tokens,
+        "max_questions": max_questions,
+        "max_branches": max_branches,
+        "in_green_envelope": in_green,
+        "warnings": warnings,
     }
 
 

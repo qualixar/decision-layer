@@ -227,19 +227,38 @@ class SharedMcpBaseline(unittest.TestCase):
              "params": {"protocolVersion": "2025-06-18"}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
+        # Default v2 profile exposes the lean 3-tool surface
+        env_v2 = {k: v for k, v in os.environ.items() if k != "DECISION_LAYER_MCP_PROFILE"}
+        result_v2 = subprocess.run(
+            [str(launcher)],
+            input="".join(json.dumps(request) + "\n" for request in requests),
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            env=env_v2,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(result_v2.returncode, 0, result_v2.stderr)
+        responses_v2 = [json.loads(line) for line in result_v2.stdout.splitlines()]
+        self.assertEqual(responses_v2[0]["result"]["serverInfo"]["name"], "qualixar-decision-layer")
+        names_v2 = [tool["name"] for tool in responses_v2[1]["result"]["tools"]]
+        self.assertEqual(names_v2, ["decide_route", "decide_run", "decide_record"])
+
+        # Legacy profile exposes all v1 baseline operations alongside v2 tools
+        env_legacy = {**env_v2, "DECISION_LAYER_MCP_PROFILE": "legacy"}
         result = subprocess.run(
             [str(launcher)],
             input="".join(json.dumps(request) + "\n" for request in requests),
             capture_output=True,
             text=True,
             cwd=ROOT,
+            env=env_legacy,
             timeout=30,
             check=False,
         )
-
         self.assertEqual(result.returncode, 0, result.stderr)
         responses = [json.loads(line) for line in result.stdout.splitlines()]
-        self.assertEqual(responses[0]["result"]["serverInfo"]["name"], host_mcp.SERVER_NAME)
         names = {tool["name"] for tool in responses[1]["result"]["tools"]}
         self.assertTrue(BASELINE_TOOLS <= names, sorted(BASELINE_TOOLS - names))
 

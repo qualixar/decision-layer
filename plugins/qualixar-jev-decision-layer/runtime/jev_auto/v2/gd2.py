@@ -18,12 +18,66 @@ from pathlib import Path
 from typing import Any
 
 from ..common import AutoError, canonical, decode, number, require_clean
+from .math_kernel import ordinal_dispersion_metrics
+from .schema import HARD_MAX_TOKENS_INTERACTIVE, HARD_MAX_TOKENS_OFFLINE
 
 GD2_HOST = "generativelanguage.googleapis.com"
 GD2_PATH = "/v1beta/decisions"
 GD2_MODEL = "gemini-decision-2"
-GD2_MAX_INPUT_TOKENS_INTERACTIVE = 32_000
-GD2_MAX_INPUT_TOKENS_OFFLINE = 240_000
+GD2_MAX_INPUT_TOKENS_INTERACTIVE = HARD_MAX_TOKENS_INTERACTIVE
+GD2_MAX_INPUT_TOKENS_OFFLINE = HARD_MAX_TOKENS_OFFLINE
+
+_SAFETY_ERROR_TOKENS = frozenset({
+    "SAFETY",
+    "PROHIBITED_CONTENT",
+    "RECITATION",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "BLOCKED",
+    "CONTENT_FILTER",
+    "HARM_CATEGORY",
+})
+_CODE_CLEAN_RE = re.compile(r"[^A-Z0-9_]+")
+
+
+def _gd2_error(code: str, *, http_sent: bool) -> AutoError:
+    err = AutoError(code)
+    err.http_sent = http_sent  # type: ignore[attr-defined]
+    return err
+
+
+def _classify_http_error(status: int, raw_body: bytes) -> str:
+    """Classify HTTP error without echoing provider body text."""
+    if status != 400:
+        return f"GD2_HTTP_{status}"
+    try:
+        doc = decode(raw_body, _RESPONSE_READ_LIMIT)
+    except AutoError:
+        return "GD2_INVALID_REQUEST"
+    if not isinstance(doc, Mapping):
+        return "GD2_INVALID_REQUEST"
+    err_obj = doc.get("error") if isinstance(doc.get("error"), Mapping) else doc
+    candidates: list[str] = []
+    for field in ("code", "status", "reason"):
+        val = err_obj.get(field)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip().upper())
+    details = err_obj.get("details")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, Mapping):
+                for field in ("reason", "code", "blockReason"):
+                    val = item.get(field)
+                    if isinstance(val, str) and val.strip():
+                        candidates.append(val.strip().upper())
+    for raw_tok in candidates:
+        tok = _CODE_CLEAN_RE.sub("_", raw_tok).strip("_")
+        if not tok:
+            continue
+        if any(s in tok for s in _SAFETY_ERROR_TOKENS):
+            return f"GD2_BLOCKED_{tok}"
+    return "GD2_INVALID_REQUEST"
 
 _KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 _KEY_LINE = re.compile(
@@ -46,7 +100,7 @@ def resolve_gd2_api_key(
         found = _key_from_secrets_file(Path(secrets_file))
         if found:
             return found
-    raise AutoError("GD2_API_KEY_MISSING")
+    raise _gd2_error("GD2_API_KEY_MISSING", http_sent=False)
 
 
 def validate_gd2_response(raw: Any, questions: Mapping[str, Any]) -> dict[str, Any]:
@@ -107,22 +161,32 @@ class GD2Client:
         allow_context: bool = False,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        key = self._api_key if isinstance(self._api_key, str) and self._api_key else resolve_gd2_api_key()
-        payload = self.build_payload(state, questions, media_parts=media_parts)
-        require_clean(payload, (key,), allow_context=allow_context)
-        body = canonical(payload)
+        try:
+            key = self._api_key if isinstance(self._api_key, str) and self._api_key else resolve_gd2_api_key()
+            payload = self.build_payload(state, questions, media_parts=media_parts)
+            require_clean(payload, (key,), allow_context=allow_context)
+            body = canonical(payload)
+        except AutoError as err:
+            if not hasattr(err, "http_sent"):
+                err.http_sent = False  # type: ignore[attr-defined]
+            raise
         headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
         url = f"https://{GD2_HOST}{GD2_PATH}"
         timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
         started = time.monotonic()
-        status, raw_body = self._exchange(url, headers, body, float(timeout))
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        if status != 200:
-            raise AutoError(f"GD2_HTTP_{status}")
-        validated = validate_gd2_response(decode(raw_body, _RESPONSE_READ_LIMIT), questions)
-        result = {**validated, "provider": "gemini-decision-2", "elapsed_ms": elapsed_ms}
-        require_clean(result, (key,), allow_context=allow_context)
-        return result
+        try:
+            status, raw_body = self._exchange(url, headers, body, float(timeout))
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if status != 200:
+                raise _gd2_error(_classify_http_error(status, raw_body), http_sent=True)
+            validated = validate_gd2_response(decode(raw_body, _RESPONSE_READ_LIMIT), questions)
+            result = {**validated, "provider": "gemini-decision-2", "elapsed_ms": elapsed_ms}
+            require_clean(result, (key,), allow_context=allow_context)
+            return result
+        except AutoError as err:
+            if not hasattr(err, "http_sent"):
+                err.http_sent = True  # type: ignore[attr-defined]
+            raise
 
     def _exchange(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
         try:
@@ -130,14 +194,15 @@ class GD2Client:
                 status, payload = self._transport(url, headers, body, timeout)
             else:
                 status, payload = _https_post(headers, body, timeout)
-        except AutoError:
+        except AutoError as err:
+            err.http_sent = True  # type: ignore[attr-defined]
             raise
         except TimeoutError:
-            raise AutoError("GD2_TIMEOUT") from None
+            raise _gd2_error("GD2_TIMEOUT", http_sent=True) from None
         except Exception:
-            raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY") from None
+            raise _gd2_error("GD2_TRANSPORT_FAILURE_NO_RETRY", http_sent=True) from None
         if isinstance(status, bool) or not isinstance(status, int) or not isinstance(payload, (bytes, bytearray)):
-            raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY")
+            raise _gd2_error("GD2_TRANSPORT_FAILURE_NO_RETRY", http_sent=True)
         return status, bytes(payload)
 
 
@@ -158,7 +223,7 @@ def _key_from_secrets_file(path: Path) -> str:
             return ""
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        raise AutoError("GD2_API_KEY_MISSING") from None
+        raise _gd2_error("GD2_API_KEY_MISSING", http_sent=False) from None
     found: dict[str, str] = {}
     for line in text.splitlines():
         if line.lstrip().startswith("#"):
@@ -197,7 +262,10 @@ def _validate_noul(answer: Any) -> dict[str, Any]:
     value = answer.get("noul") if isinstance(answer, dict) else answer
     if not number(value):
         raise AutoError("NOUL_RANGE")
-    return {"type": "noul", "noul": value}
+    out: dict[str, Any] = {"type": "noul", "noul": value}
+    if isinstance(answer, dict) and "confidence" in answer and answer.get("confidence") is not None:
+        out["confidence"] = _confidence(answer.get("confidence"))
+    return out
 
 
 def _validate_choice(answer: Any, question: Mapping[str, Any]) -> dict[str, Any]:
@@ -233,12 +301,22 @@ def _validate_score(answer: Any, question: Mapping[str, Any]) -> dict[str, Any]:
         raise AutoError("SCORE_EXPECTATION")
     if "confidence" not in answer:
         raise AutoError("CONFIDENCE_RANGE")
-    return {
+    conf = _confidence(answer.get("confidence"))
+    ordered_probs = [float(probabilities[str(index)]) for index in range(levels)]
+    _, _, _, local_c_mad, _ = ordinal_dispersion_metrics(ordered_probs)
+    conf_delta = abs(float(conf) - local_c_mad)
+    out: dict[str, Any] = {
         "type": "score",
         "score": score,
         "probabilities": probabilities,
-        "confidence": _confidence(answer.get("confidence")),
+        "confidence": conf,
+        "local_c_mad": round(local_c_mad, 6),
     }
+    if conf_delta >= 1e-3:
+        out["confidence_drift"] = True
+        out["confidence_delta"] = round(conf_delta, 6)
+        out["confidence_drift_code"] = "GD2_CONFIDENCE_DRIFT"
+    return out
 
 
 def _choice_labels(criteria: Any) -> set[Any]:
@@ -265,15 +343,36 @@ def _confidence(value: Any) -> Any:
     return value
 
 
-def _usage(raw: Any) -> dict[str, int | None]:
+def _usage(raw: Any) -> dict[str, Any]:
     if raw is None:
-        return {"input_tokens": None, "output_tokens": None}
+        return {"input_tokens": None, "output_tokens": None, "by_modality": {}}
     if not isinstance(raw, dict):
         raise AutoError("USAGE_SHAPE")
     return {
         "input_tokens": _usage_int(raw, ("total_input_tokens", "input_tokens")),
         "output_tokens": _usage_int(raw, ("output_tokens", "total_output_tokens")),
+        "by_modality": _usage_by_modality(raw.get("input_tokens_by_modality")),
     }
+
+
+def _usage_by_modality(raw: Any) -> dict[str, int]:
+    if raw is None:
+        return {}
+    out: dict[str, int] = {}
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                out[str(k).lower()] = v
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, Mapping):
+                continue
+            mod = item.get("modality")
+            cnt = item.get("token_count", item.get("tokens", item.get("count")))
+            if isinstance(mod, str) and mod.strip() and isinstance(cnt, int) and not isinstance(cnt, bool) and cnt >= 0:
+                out[mod.strip().lower()] = cnt
+    return out
 
 
 def _usage_int(raw: Mapping[str, Any], names: tuple[str, ...]) -> int | None:

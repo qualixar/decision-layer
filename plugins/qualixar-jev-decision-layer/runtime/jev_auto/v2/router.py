@@ -1,6 +1,6 @@
 """Stage 1 Frozen 16-Question Router (`decide_route`) with MECE 4-region dispatch.
 
-Pure Python standard library. Implements Architecture Blueprint §3.1 and LD-05:
+Pure Python standard library:
 - Stage 0 hook: delegates to local SkillSight orthogonal-complement shortlister
   when supplied, short-circuiting unmistakable explicit/lexical hits at $0.
 - Stage 1 Frozen 16Q GD2 packet (fixed shape_sha256 across 1..12 candidates):
@@ -12,11 +12,13 @@ Pure Python standard library. Implements Architecture Blueprint §3.1 and LD-05:
   Plus 2 dynamic CHECK CODE sentinels (__sentinel_pos, __sentinel_neg) -> 18 total
   questions, 42 branches (well inside the Green 3D Envelope Q<=32, B<=160).
 - MECE 4-region deterministic dispatch: {DISPATCH, MUST_ASK, SHORTLIST, ABSTAIN}.
+- Calibration cap: uncertified DISPATCH caps to SHORTLIST (top-1 first).
 - Deterministic house-companion appending (never delegated to a model vote).
 """
 
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 import math
 import secrets
 from pathlib import Path
@@ -28,13 +30,16 @@ from .ledger import SpendLedger, estimate_modality_tokens
 from .math_kernel import clip_prob, clopper_pearson_lcb
 from .receipt import GENESIS_HASH, CalibrationLedger, build_receipt_v2, make_cell_id
 from .schema import (
+    CALIBRATION_STATUS_CERTIFIED,
+    CALIBRATION_STATUS_SPEC,
     DECISION_SINK_KEY,
     DECISION_SINK_TEXT,
     EMPTY_SLOT_LABEL,
     SENTINEL_NEG_KEY,
     SENTINEL_POS_KEY,
+    enforce_envelope,
 )
-from .user_policy import check_media_egress, resolve_effective_policy
+from . import user_policy as _user_policy
 
 ROUTER_RECIPE_ID = "engineering.tool-and-skill-router"
 ROUTER_VERSION = "2.0.0"
@@ -42,17 +47,43 @@ FROZEN_SLOT_COUNT = 12
 
 MECE_MODES = ("DISPATCH", "MUST_ASK", "SHORTLIST", "ABSTAIN")
 
-# Default calibrated thresholds for MECE 4-region partition
-DEFAULT_SENTINEL_POS_MIN = 0.90
-DEFAULT_SENTINEL_NEG_MAX = 0.10
-DEFAULT_CANARY_NEG_MAX = 0.05
-DEFAULT_SCOPE_MIN = 0.45
-DEFAULT_TWIN_DELTA_MAX = 0.15
-DEFAULT_CHOICE_P_MIN = 0.65
-DEFAULT_SINK_MAX = 0.25
-DEFAULT_POINTWISE_DISPATCH_MIN = 0.70
-DEFAULT_POINTWISE_ASK_MIN = 0.20
-DEFAULT_SHORTLIST_MIN = 0.25
+
+@dataclass(frozen=True)
+class RouterThresholds:
+    """Frozen MECE 4-region thresholds hashed into the router shape_sha256."""
+
+    sentinel_pos_min: float = 0.90
+    sentinel_neg_max: float = 0.10
+    canary_neg_max: float = 0.05
+    sink_max: float = 0.15
+    scope_dispatch_min: float = 0.85
+    scope_ask_min: float = 0.70
+    scope_abstain_max: float = 0.35
+    twin_delta_max: float = 0.15
+    choice_p_min: float = 0.85
+    pointwise_dispatch_min: float = 0.90
+    pointwise_ask_max: float = 0.50
+    live_floor_min: float = 0.20
+
+    def to_dict(self) -> dict[str, float]:
+        return {k: float(v) for k, v in asdict(self).items()}
+
+
+DEFAULT_ROUTER_THRESHOLDS = RouterThresholds()
+
+# Public named constants matching DEFAULT_ROUTER_THRESHOLDS
+DEFAULT_SENTINEL_POS_MIN = DEFAULT_ROUTER_THRESHOLDS.sentinel_pos_min
+DEFAULT_SENTINEL_NEG_MAX = DEFAULT_ROUTER_THRESHOLDS.sentinel_neg_max
+DEFAULT_CANARY_NEG_MAX = DEFAULT_ROUTER_THRESHOLDS.canary_neg_max
+DEFAULT_SINK_MAX = DEFAULT_ROUTER_THRESHOLDS.sink_max
+DEFAULT_SCOPE_DISPATCH_MIN = DEFAULT_ROUTER_THRESHOLDS.scope_dispatch_min
+DEFAULT_SCOPE_ASK_MIN = DEFAULT_ROUTER_THRESHOLDS.scope_ask_min
+DEFAULT_SCOPE_ABSTAIN_MAX = DEFAULT_ROUTER_THRESHOLDS.scope_abstain_max
+DEFAULT_TWIN_DELTA_MAX = DEFAULT_ROUTER_THRESHOLDS.twin_delta_max
+DEFAULT_CHOICE_P_MIN = DEFAULT_ROUTER_THRESHOLDS.choice_p_min
+DEFAULT_POINTWISE_DISPATCH_MIN = DEFAULT_ROUTER_THRESHOLDS.pointwise_dispatch_min
+DEFAULT_POINTWISE_ASK_MAX = DEFAULT_ROUTER_THRESHOLDS.pointwise_ask_max
+DEFAULT_LIVE_FLOOR_MIN = DEFAULT_ROUTER_THRESHOLDS.live_floor_min
 
 
 def _invert_hex(code: str) -> str:
@@ -102,8 +133,8 @@ def _pointwise_key(index_1based: int) -> str:
     return f"v_{index_1based:02d}"
 
 
-def _frozen_router_shape_sha256() -> str:
-    """Stable SHA-256 of the Frozen 16Q router question structure (independent of candidate text)."""
+def frozen_router_shape_sha256(thresholds: RouterThresholds = DEFAULT_ROUTER_THRESHOLDS) -> str:
+    """Stable SHA-256 of the Frozen 16Q router question structure and thresholds."""
     shape_descriptor = {
         "recipe_id": ROUTER_RECIPE_ID,
         "version": ROUTER_VERSION,
@@ -118,11 +149,12 @@ def _frozen_router_shape_sha256() -> str:
             SENTINEL_NEG_KEY: "noul",
         },
         "modes": list(MECE_MODES),
+        "thresholds": thresholds.to_dict(),
     }
     return digest(shape_descriptor)
 
 
-FROZEN_16Q_SHAPE_SHA256 = _frozen_router_shape_sha256()
+FROZEN_16Q_SHAPE_SHA256 = frozen_router_shape_sha256(DEFAULT_ROUTER_THRESHOLDS)
 
 
 def compile_frozen_16q_packet(
@@ -132,6 +164,7 @@ def compile_frozen_16q_packet(
     provided_args: Mapping[str, Any] | None = None,
     context_summary: str | None = None,
     check_code: str | None = None,
+    thresholds: RouterThresholds = DEFAULT_ROUTER_THRESHOLDS,
 ) -> dict[str, Any]:
     """Compile the Stage 1 Frozen 16Q + 2-sentinel packet for 1..12 candidates.
 
@@ -297,10 +330,12 @@ def compile_frozen_16q_packet(
     num_questions = len(compiled_questions)  # 18 (16 domain + 2 sentinels)
     num_branches = 1 + 13 + 13 + 12 + 1 + 2  # 42 branches
 
+    shape_hash = frozen_router_shape_sha256(thresholds)
     return {
         "recipe_id": ROUTER_RECIPE_ID,
         "version": ROUTER_VERSION,
-        "shape_sha256": FROZEN_16Q_SHAPE_SHA256,
+        "shape_sha256": shape_hash,
+        "thresholds": thresholds,
         "check_code": code,
         "wrong_code": wrong,
         "compiled_state": compiled_state,
@@ -310,10 +345,12 @@ def compile_frozen_16q_packet(
         "pointwise_map": pointwise_map,
         "slot_for_id": slot_for_id,
         "candidates_by_id": cand_by_id,
+        "interactive": True,
         "envelope": {
             "domain_questions": 16,
             "num_questions": num_questions,
             "num_branches": num_branches,
+            "interactive": True,
             "in_green_envelope": True,
         },
     }
@@ -407,28 +444,61 @@ def _missing_required_args(
     return [arg for arg in req if arg not in present]
 
 
+def _extract_slot_distribution(
+    answers: Mapping[str, Any],
+    qid: str,
+) -> tuple[dict[int, float], float] | None:
+    """Extract raw slot probabilities for c_01..c_12 plus zz_sink."""
+    ans = answers.get(qid)
+    if not isinstance(ans, Mapping):
+        return None
+    dist = ans.get("probabilities")
+    if not isinstance(dist, Mapping) or not dist:
+        return None
+
+    slot_probs: dict[int, float] = {}
+    for k in range(1, FROZEN_SLOT_COUNT + 1):
+        okey = _slot_key(k)
+        raw_p = dist.get(okey)
+        if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)) or not math.isfinite(float(raw_p)):
+            return None
+        if not 0.0 <= float(raw_p) <= 1.0:
+            return None
+        slot_probs[k] = float(raw_p)
+
+    raw_sink = dist.get(DECISION_SINK_KEY)
+    if isinstance(raw_sink, bool) or not isinstance(raw_sink, (int, float)) or not math.isfinite(float(raw_sink)):
+        return None
+    if not 0.0 <= float(raw_sink) <= 1.0:
+        return None
+    return slot_probs, float(raw_sink)
+
+
 def evaluate_frozen_16q_mece(
     packet: Mapping[str, Any],
     answers: Mapping[str, Any],
     *,
     provided_args: Mapping[str, Any] | None = None,
     house_companions: Mapping[str, Sequence[str]] | None = None,
-    sentinel_pos_min: float = DEFAULT_SENTINEL_POS_MIN,
-    sentinel_neg_max: float = DEFAULT_SENTINEL_NEG_MAX,
-    canary_neg_max: float = DEFAULT_CANARY_NEG_MAX,
-    scope_min: float = DEFAULT_SCOPE_MIN,
-    twin_delta_max: float = DEFAULT_TWIN_DELTA_MAX,
-    choice_p_min: float = DEFAULT_CHOICE_P_MIN,
-    sink_max: float = DEFAULT_SINK_MAX,
-    pointwise_dispatch_min: float = DEFAULT_POINTWISE_DISPATCH_MIN,
-    pointwise_ask_min: float = DEFAULT_POINTWISE_ASK_MIN,
-    shortlist_min: float = DEFAULT_SHORTLIST_MIN,
+    thresholds: RouterThresholds | None = None,
 ) -> dict[str, Any]:
-    """Evaluate Stage 1 Frozen 16Q answers into a strictly MECE 4-region decision."""
-    # 1. Dynamic CHECK CODE sentinel gate (fail-closed)
+    """Evaluate Stage 1 Frozen 16Q answers into a strictly MECE 4-region decision.
+
+    Implements the 4-region sequential partition verbatim:
+      1. ABSTAIN:   canary >= 0.05 | p_sink_max > 0.15 | k* not live |
+                    (p_scope < 0.35 & max v_live < 0.50) | m_live < 0.20
+      2. DISPATCH:  p_scope >= 0.85 & k_fwd* == k_rev* == k* & delta_twin <= 0.15 &
+                    p_bar[k*] >= 0.85 & v[k*] >= 0.90  (escalated to MUST_ASK if required args missing)
+      3. MUST_ASK:  p_scope >= 0.70 & k_fwd* == k_rev* == k* & delta_twin <= 0.15 &
+                    p_bar[k*] >= 0.85 & v[k*] < 0.50
+      4. SHORTLIST: Top-3 live candidates ranked by (p_bar_k + v_k) / 2
+    """
+    th = thresholds or packet.get("thresholds") or DEFAULT_ROUTER_THRESHOLDS
+
+    # 0. Dynamic CHECK CODE sentinel gate (fail-closed)
     p_pos = _extract_noul(answers, SENTINEL_POS_KEY)
     p_neg = _extract_noul(answers, SENTINEL_NEG_KEY)
-    if p_pos is None or p_neg is None or p_pos < sentinel_pos_min or p_neg > sentinel_neg_max:
+    if p_pos is None or p_neg is None or p_pos < th.sentinel_pos_min or p_neg > th.sentinel_neg_max:
         return {
             "mode": "ABSTAIN",
             "selected_id": None,
@@ -440,9 +510,9 @@ def evaluate_frozen_16q_mece(
             "execution_authorized": False,
         }
 
-    # 2. Negative canary injection guard
+    # 1. Negative canary, scope, choice distributions, and pointwise preconditions
     p_canary = _extract_noul(answers, "q_canary_neg")
-    if p_canary is None or p_canary >= canary_neg_max:
+    if p_canary is None or p_canary >= th.canary_neg_max:
         return {
             "mode": "ABSTAIN",
             "selected_id": None,
@@ -454,9 +524,8 @@ def evaluate_frozen_16q_mece(
             "execution_authorized": False,
         }
 
-    # 3. Scope validity gate
     p_scope = _extract_noul(answers, "q_scope_valid")
-    if p_scope is None or p_scope < scope_min:
+    if p_scope is None:
         return {
             "mode": "ABSTAIN",
             "selected_id": None,
@@ -468,10 +537,9 @@ def evaluate_frozen_16q_mece(
             "execution_authorized": False,
         }
 
-    # 4. Extract forward & reversed choice distributions
-    fwd_parsed = _extract_choice_probs(answers, "q_route_fwd", packet["fwd_map"])
-    rev_parsed = _extract_choice_probs(answers, "q_route_rev", packet["rev_map"])
-    if fwd_parsed is None or rev_parsed is None:
+    fwd_raw = _extract_slot_distribution(answers, "q_route_fwd")
+    rev_raw = _extract_slot_distribution(answers, "q_route_rev")
+    if fwd_raw is None or rev_raw is None:
         return {
             "mode": "ABSTAIN",
             "selected_id": None,
@@ -483,57 +551,37 @@ def evaluate_frozen_16q_mece(
             "execution_authorized": False,
         }
 
-    fwd_by_id, fwd_sink, fwd_empty = fwd_parsed
-    rev_by_id, rev_sink, rev_empty = rev_parsed
+    fwd_slots, fwd_sink = fwd_raw
+    rev_slots_raw, rev_sink = rev_raw
+    # Align reversed slots back onto forward slot indices: rev slot (13 - k) corresponds to fwd slot k
+    rev_slots = {k: rev_slots_raw[FROZEN_SLOT_COUNT + 1 - k] for k in range(1, FROZEN_SLOT_COUNT + 1)}
+    p_bar = {k: 0.5 * (fwd_slots[k] + rev_slots[k]) for k in range(1, FROZEN_SLOT_COUNT + 1)}
+    p_sink_max = max(fwd_sink, rev_sink)
     sink_mean = 0.5 * (fwd_sink + rev_sink)
-    empty_mean = 0.5 * (fwd_empty + rev_empty)
 
-    # Check raw argmax on each twin including sink/empty
-    def _best_label(by_id: Mapping[str, float], sink_p: float, empty_p: float) -> tuple[str, float]:
-        best_id = DECISION_SINK_KEY
-        best_p = sink_p
-        if empty_p > best_p:
-            best_id = EMPTY_SLOT_LABEL
-            best_p = empty_p
-        for cid, prob in by_id.items():
-            if prob > best_p:
-                best_id = cid
-                best_p = prob
-        return best_id, best_p
+    # Full-simplex L_inf twin discrepancy over all 12 slots plus zz_sink
+    delta_twin = max(
+        max(abs(fwd_slots[k] - rev_slots[k]) for k in range(1, FROZEN_SLOT_COUNT + 1)),
+        abs(fwd_sink - rev_sink),
+    )
 
-    fwd_top, fwd_top_p = _best_label(fwd_by_id, fwd_sink, fwd_empty)
-    rev_top, rev_top_p = _best_label(rev_by_id, rev_sink, rev_empty)
+    k_fwd_star = max(range(1, FROZEN_SLOT_COUNT + 1), key=lambda k: fwd_slots[k])
+    k_rev_star = max(range(1, FROZEN_SLOT_COUNT + 1), key=lambda k: rev_slots[k])
+    k_star = max(range(1, FROZEN_SLOT_COUNT + 1), key=lambda k: p_bar[k])
 
-    if sink_mean >= sink_max or fwd_top == DECISION_SINK_KEY or rev_top == DECISION_SINK_KEY:
-        return {
-            "mode": "ABSTAIN",
-            "selected_id": None,
-            "candidates": [],
-            "companions": [],
-            "missing_args": [],
-            "reasons": ["DECISION_SINK_DOMINANT"],
-            "diagnostics": {"sink_mean": round(sink_mean, 4), "fwd_top": fwd_top, "rev_top": rev_top},
-            "execution_authorized": False,
-        }
-
-    if fwd_top == EMPTY_SLOT_LABEL or rev_top == EMPTY_SLOT_LABEL:
-        return {
-            "mode": "ABSTAIN",
-            "selected_id": None,
-            "candidates": [],
-            "companions": [],
-            "missing_args": [],
-            "reasons": ["EMPTY_SLOT_SELECTED"],
-            "diagnostics": {"empty_mean": round(empty_mean, 4)},
-            "execution_authorized": False,
-        }
-
-    # 5. Extract pointwise precondition/argument-readiness probabilities v_01..v_12
-    slot_for_id: Mapping[str, int] = packet["slot_for_id"]
+    fwd_map: Mapping[str, str | None] = packet["fwd_map"]
     candidates_by_id: Mapping[str, Mapping[str, Any]] = packet["candidates_by_id"]
-    pointwise_by_id: dict[str, float] = {}
-    for cid, slot_idx in slot_for_id.items():
-        v_p = _extract_noul(answers, _pointwise_key(slot_idx))
+    live_slots: list[int] = []
+    slot_to_id: dict[int, str] = {}
+    for k in range(1, FROZEN_SLOT_COUNT + 1):
+        cid = fwd_map.get(_slot_key(k))
+        if isinstance(cid, str) and cid in candidates_by_id:
+            live_slots.append(k)
+            slot_to_id[k] = cid
+
+    v_slot: dict[int, float] = {}
+    for k in live_slots:
+        v_p = _extract_noul(answers, _pointwise_key(k))
         if v_p is None:
             return {
                 "mode": "ABSTAIN",
@@ -542,135 +590,182 @@ def evaluate_frozen_16q_mece(
                 "companions": [],
                 "missing_args": [],
                 "reasons": ["POINTWISE_MISSING"],
-                "diagnostics": {"missing_slot": slot_idx},
+                "diagnostics": {"missing_slot": k},
                 "execution_authorized": False,
             }
-        pointwise_by_id[cid] = v_p
+        v_slot[k] = v_p
 
-    # 6. Check twin agreement + confidence for DISPATCH / MUST_ASK
-    twins_agree = fwd_top == rev_top and fwd_top in candidates_by_id
-    if twins_agree:
-        p_fwd = fwd_by_id.get(fwd_top, 0.0)
-        p_rev = rev_by_id.get(fwd_top, 0.0)
-        delta_twin = abs(p_fwd - p_rev)
-        p_mean = 0.5 * (p_fwd + p_rev)
-        v_top = pointwise_by_id[fwd_top]
-        cand = candidates_by_id[fwd_top]
-        missing_args = _missing_required_args(cand, provided_args)
-        companions = append_house_companions(
-            fwd_top,
-            candidates_by_id=candidates_by_id,
-            house_companions=house_companions,
-        )
+    max_v_live = max((v_slot[k] for k in live_slots), default=0.0)
+    m_live = max((max(p_bar[k], v_slot[k]) for k in live_slots), default=0.0)
 
-        if delta_twin <= twin_delta_max and p_mean >= choice_p_min:
-            # Pointwise rejection kills answer-absent hallucinations (7% -> 99%)
-            if v_top < pointwise_ask_min:
-                return {
-                    "mode": "ABSTAIN",
-                    "selected_id": None,
-                    "candidates": [],
-                    "companions": [],
-                    "missing_args": [],
-                    "reasons": ["POINTWISE_PRECONDITION_REJECTED"],
-                    "diagnostics": {
-                        "top_id": fwd_top,
-                        "p_mean": round(p_mean, 4),
-                        "delta_twin": round(delta_twin, 4),
-                        "v_top": round(v_top, 4),
-                    },
-                    "execution_authorized": False,
-                }
-            if missing_args or v_top < pointwise_dispatch_min:
-                reasons = ["MISSING_REQUIRED_ARGS"] if missing_args else ["POINTWISE_NEEDS_CLARIFICATION"]
-                return {
-                    "mode": "MUST_ASK",
-                    "selected_id": fwd_top,
-                    "candidates": [
-                        {
-                            "id": fwd_top,
-                            "score": round(p_mean, 4),
-                            "pointwise": round(v_top, 4),
-                        }
-                    ],
-                    "companions": companions,
-                    "missing_args": missing_args,
-                    "reasons": reasons,
-                    "diagnostics": {
-                        "p_mean": round(p_mean, 4),
-                        "delta_twin": round(delta_twin, 4),
-                        "v_top": round(v_top, 4),
-                        "sink_mean": round(sink_mean, 4),
-                    },
-                    "execution_authorized": False,
-                }
-            return {
-                "mode": "DISPATCH",
-                "selected_id": fwd_top,
-                "candidates": [
-                    {
-                        "id": fwd_top,
-                        "score": round(p_mean, 4),
-                        "pointwise": round(v_top, 4),
-                    }
-                ],
-                "companions": companions,
-                "missing_args": [],
-                "reasons": ["TWIN_AND_POINTWISE_CONFIRMED"],
-                "diagnostics": {
-                    "p_mean": round(p_mean, 4),
-                    "delta_twin": round(delta_twin, 4),
-                    "v_top": round(v_top, 4),
-                    "sink_mean": round(sink_mean, 4),
-                },
-                "execution_authorized": False,
-            }
-
-    # 7. SHORTLIST vs ABSTAIN when twins disagree or confidence is moderate
-    ranked: list[dict[str, Any]] = []
-    for cid in candidates_by_id:
-        p_avg = 0.5 * (fwd_by_id.get(cid, 0.0) + rev_by_id.get(cid, 0.0))
-        v_p = pointwise_by_id[cid]
-        if p_avg >= shortlist_min and v_p >= pointwise_ask_min:
-            ranked.append({
-                "id": cid,
-                "score": round(p_avg, 4),
-                "pointwise": round(v_p, 4),
-                "_rank_key": (p_avg * v_p, p_avg, v_p),
-            })
-
-    ranked.sort(key=lambda r: r["_rank_key"], reverse=True)
-    shortlist = [{k: v for k, v in item.items() if k != "_rank_key"} for item in ranked[:3]]
-    if shortlist:
-        reason = "TWIN_DISAGREEMENT_SHORTLIST" if not twins_agree else "MODERATE_CONFIDENCE_SHORTLIST"
+    # Region 1: ABSTAIN
+    if p_sink_max > th.sink_max:
         return {
-            "mode": "SHORTLIST",
+            "mode": "ABSTAIN",
             "selected_id": None,
-            "candidates": shortlist,
+            "candidates": [],
             "companions": [],
             "missing_args": [],
-            "reasons": [reason],
+            "reasons": ["DECISION_SINK_DOMINANT"],
             "diagnostics": {
-                "fwd_top": fwd_top,
-                "rev_top": rev_top,
+                "p_sink_max": round(p_sink_max, 4),
                 "sink_mean": round(sink_mean, 4),
-                "q_scope_valid": round(p_scope, 4),
+                "delta_twin": round(delta_twin, 4),
             },
             "execution_authorized": False,
         }
 
+    if k_star not in slot_to_id:
+        return {
+            "mode": "ABSTAIN",
+            "selected_id": None,
+            "candidates": [],
+            "companions": [],
+            "missing_args": [],
+            "reasons": ["EMPTY_SLOT_SELECTED"],
+            "diagnostics": {"k_star": k_star, "p_bar_star": round(p_bar[k_star], 4)},
+            "execution_authorized": False,
+        }
+
+    if p_scope < th.scope_abstain_max and max_v_live < th.pointwise_ask_max:
+        return {
+            "mode": "ABSTAIN",
+            "selected_id": None,
+            "candidates": [],
+            "companions": [],
+            "missing_args": [],
+            "reasons": ["OUT_OF_SCOPE"],
+            "diagnostics": {
+                "q_scope_valid": round(p_scope, 4),
+                "max_v_live": round(max_v_live, 4),
+            },
+            "execution_authorized": False,
+        }
+
+    if m_live < th.live_floor_min:
+        return {
+            "mode": "ABSTAIN",
+            "selected_id": None,
+            "candidates": [],
+            "companions": [],
+            "missing_args": [],
+            "reasons": ["LOW_LIVE_MASS"],
+            "diagnostics": {"m_live": round(m_live, 4), "q_scope_valid": round(p_scope, 4)},
+            "execution_authorized": False,
+        }
+
+    twins_agree = (k_fwd_star == k_rev_star == k_star)
+    top_id = slot_to_id[k_star]
+    p_top = p_bar[k_star]
+    v_top = v_slot[k_star]
+    cand = candidates_by_id[top_id]
+    missing_args = _missing_required_args(cand, provided_args)
+    companions = append_house_companions(
+        top_id,
+        candidates_by_id=candidates_by_id,
+        house_companions=house_companions,
+    )
+
+    # Region 2: DISPATCH (or deterministic escalation to MUST_ASK if required args missing)
+    if (
+        p_scope >= th.scope_dispatch_min
+        and twins_agree
+        and delta_twin <= th.twin_delta_max
+        and p_top >= th.choice_p_min
+        and v_top >= th.pointwise_dispatch_min
+    ):
+        if missing_args:
+            return {
+                "mode": "MUST_ASK",
+                "selected_id": top_id,
+                "candidates": [{"id": top_id, "score": round(p_top, 4), "pointwise": round(v_top, 4)}],
+                "companions": companions,
+                "missing_args": missing_args,
+                "reasons": ["MISSING_REQUIRED_ARGS"],
+                "diagnostics": {
+                    "p_mean": round(p_top, 4),
+                    "delta_twin": round(delta_twin, 4),
+                    "v_top": round(v_top, 4),
+                    "p_sink_max": round(p_sink_max, 4),
+                    "m_live": round(m_live, 4),
+                },
+                "execution_authorized": False,
+            }
+        return {
+            "mode": "DISPATCH",
+            "selected_id": top_id,
+            "candidates": [{"id": top_id, "score": round(p_top, 4), "pointwise": round(v_top, 4)}],
+            "companions": companions,
+            "missing_args": [],
+            "reasons": ["TWIN_AND_POINTWISE_CONFIRMED"],
+            "diagnostics": {
+                "p_mean": round(p_top, 4),
+                "delta_twin": round(delta_twin, 4),
+                "v_top": round(v_top, 4),
+                "p_sink_max": round(p_sink_max, 4),
+                "m_live": round(m_live, 4),
+            },
+            "execution_authorized": False,
+        }
+
+    # Region 3: MUST_ASK
+    if (
+        p_scope >= th.scope_ask_min
+        and twins_agree
+        and delta_twin <= th.twin_delta_max
+        and p_top >= th.choice_p_min
+        and v_top < th.pointwise_ask_max
+    ):
+        reasons = ["MISSING_REQUIRED_ARGS"] if missing_args else ["POINTWISE_NEEDS_CLARIFICATION"]
+        return {
+            "mode": "MUST_ASK",
+            "selected_id": top_id,
+            "candidates": [{"id": top_id, "score": round(p_top, 4), "pointwise": round(v_top, 4)}],
+            "companions": companions,
+            "missing_args": missing_args,
+            "reasons": reasons,
+            "diagnostics": {
+                "p_mean": round(p_top, 4),
+                "delta_twin": round(delta_twin, 4),
+                "v_top": round(v_top, 4),
+                "p_sink_max": round(p_sink_max, 4),
+                "m_live": round(m_live, 4),
+            },
+            "execution_authorized": False,
+        }
+
+    # Region 4: SHORTLIST (Top-3 live candidates ranked by (p_bar + v) / 2)
+    ranked: list[dict[str, Any]] = []
+    for k in live_slots:
+        cid = slot_to_id[k]
+        p_avg = p_bar[k]
+        v_p = v_slot[k]
+        combined = 0.5 * (p_avg + v_p)
+        ranked.append({
+            "id": cid,
+            "score": round(combined, 4),
+            "choice_prob": round(p_avg, 4),
+            "pointwise": round(v_p, 4),
+            "_rank_key": (combined, p_avg, v_p, -k),
+        })
+
+    ranked.sort(key=lambda r: r["_rank_key"], reverse=True)
+    shortlist = [{k: v for k, v in item.items() if k != "_rank_key"} for item in ranked[:3]]
+    reason = "TWIN_DISAGREEMENT_SHORTLIST" if not twins_agree else "MODERATE_CONFIDENCE_SHORTLIST"
     return {
-        "mode": "ABSTAIN",
+        "mode": "SHORTLIST",
         "selected_id": None,
-        "candidates": [],
+        "candidates": shortlist,
         "companions": [],
         "missing_args": [],
-        "reasons": ["NO_VIABLE_CANDIDATE"],
+        "reasons": [reason],
         "diagnostics": {
-            "fwd_top": fwd_top,
-            "rev_top": rev_top,
-            "sink_mean": round(sink_mean, 4),
+            "fwd_top": slot_to_id.get(k_fwd_star, EMPTY_SLOT_LABEL),
+            "rev_top": slot_to_id.get(k_rev_star, EMPTY_SLOT_LABEL),
+            "delta_twin": round(delta_twin, 4),
+            "p_sink_max": round(p_sink_max, 4),
             "q_scope_valid": round(p_scope, 4),
+            "m_live": round(m_live, 4),
         },
         "execution_authorized": False,
     }
@@ -707,6 +802,13 @@ def decide_route(
     all_cands = [_normalize_candidate(c, i) for i, c in enumerate(candidates, start=1)]
     cands_by_id = {c["id"]: c for c in all_cands}
 
+    # Resolve policy strictly before Stage 0 writes any receipt (revocation/deny always wins)
+    if policy_override is not None:
+        policy = dict(policy_override)
+    else:
+        binding = _user_policy.resolve_effective_policy(workspace_path, base=base)
+        policy = dict(binding["policy"])
+
     # Stage 0: Local SkillSight ($0) shortlisting & unmistakable short-circuit
     stage1_cands = all_cands
     if stage0_shortlister is not None or stage0_index is not None:
@@ -730,15 +832,36 @@ def decide_route(
                 candidates_by_id=cands_by_id,
                 house_companions=house_companions,
             )
-            mode = "MUST_ASK" if missing else "DISPATCH"
+            raw_mode = "MUST_ASK" if missing else "DISPATCH"
             reasons = ["STAGE0_EXACT_MISSING_ARGS"] if missing else ["STAGE0_SKILLSIGHT_SHORT_CIRCUIT"]
+            stage0_cell_id = make_cell_id(
+                ROUTER_RECIPE_ID,
+                ROUTER_VERSION,
+                FROZEN_16Q_SHAPE_SHA256,
+                "local-skillsight",
+                "skillsight-stage0",
+            )
+            stage0_cal_status = (
+                calibration_ledger.get_cell_status(stage0_cell_id)
+                if calibration_ledger is not None
+                else CALIBRATION_STATUS_SPEC
+            )
+            capped = False
+            mode = raw_mode
+            final_selected: str | None = sel_id
+            if raw_mode == "DISPATCH" and stage0_cal_status != CALIBRATION_STATUS_CERTIFIED:
+                capped = True
+                mode = "SHORTLIST"
+                final_selected = None
+                reasons = reasons + [f"RELEASE_CAPPED_BY_CALIBRATION:{stage0_cal_status}"]
+
             verdict_for_receipt = {
-                "action": sel_id if mode == "DISPATCH" else "must_ask",
+                "action": final_selected if mode == "DISPATCH" else mode.lower(),
                 "raw_action": sel_id,
-                "status": f"STAGE0_{mode}",
+                "status": "CAPPED_UNCERTIFIED" if capped else f"STAGE0_{mode}",
                 "matched_rule_id": "stage0_skillsight",
-                "calibration_status": "CERTIFIED",
-                "capped_by_calibration": False,
+                "calibration_status": stage0_cal_status,
+                "capped_by_calibration": capped,
                 "reasons": reasons,
             }
             receipt_sha = _record_route_receipt(
@@ -753,11 +876,13 @@ def decide_route(
             )
             return {
                 "mode": mode,
-                "selected_id": sel_id,
+                "selected_id": final_selected,
                 "candidates": [{"id": sel_id, "score": round(float(s0.get("top_score", 1.0)), 4)}],
-                "companions": companions,
+                "companions": companions if not capped else [],
                 "missing_args": missing,
                 "stage": "stage0_skillsight",
+                "calibration_status": stage0_cal_status,
+                "capped_by_calibration": capped,
                 "reasons": reasons,
                 "receipt_sha256": receipt_sha,
                 "execution_authorized": False,
@@ -791,15 +916,30 @@ def decide_route(
     # Trim to at most 12 candidates if caller passed >12 without Stage 0 index
     stage1_cands = stage1_cands[:FROZEN_SLOT_COUNT]
 
-    # Invariant I3: Policy & egress check strictly BEFORE provider call
-    if policy_override is not None:
-        policy = dict(policy_override)
+    # Text-only cloud egress check strictly before provider call
+    check_cloud_fn = getattr(_user_policy, "check_cloud_egress", None)
+    if callable(check_cloud_fn):
+        egress = check_cloud_fn(policy, data_classification=data_classification, provider=provider)
     else:
-        binding = resolve_effective_policy(workspace_path, base=base)
-        policy = dict(binding["policy"])
+        egress = _user_policy.check_media_egress(policy, data_classification=data_classification, provider=provider)
 
-    egress = check_media_egress(policy, data_classification=data_classification, provider=provider)
     if not egress["allowed"]:
+        if egress.get("action") == "ask":
+            approval_id = secrets.token_hex(12)
+            return {
+                "mode": "ABSTAIN",
+                "status": "ASK_HUMAN",
+                "approval_id": approval_id,
+                "approval_url": f"http://127.0.0.1:0/v2/approvals/{approval_id}",
+                "selected_id": None,
+                "candidates": [],
+                "companions": [],
+                "missing_args": [],
+                "stage": "approval_required",
+                "reasons": [egress["reason"]],
+                "receipt_sha256": None,
+                "execution_authorized": False,
+            }
         return {
             "mode": "ABSTAIN",
             "selected_id": None,
@@ -821,17 +961,20 @@ def decide_route(
         check_code=check_code,
     )
 
+    # Enforce 3D operational envelope strictly before reservation and HTTP
+    text_bytes = len(canonical({"state": packet["compiled_state"], "questions": packet["compiled_questions"]}))
+    est_tokens = estimate_modality_tokens(
+        text_bytes=text_bytes,
+        num_questions=len(packet["compiled_questions"]),
+    )
+    env_check = enforce_envelope(packet, est_tokens_with_media=est_tokens, interactive=True)
+
     # Spend Ledger pre-flight reservation
     reservation_id: str | None = None
     if spend_ledger is not None and provider == GD2_MODEL:
-        text_bytes = len(canonical({"state": packet["compiled_state"], "questions": packet["compiled_questions"]}))
-        est_tokens = estimate_modality_tokens(
-            text_bytes=text_bytes,
-            num_questions=len(packet["compiled_questions"]),
-        )
         req_id = digest({
             "recipe": ROUTER_RECIPE_ID,
-            "shape": FROZEN_16Q_SHAPE_SHA256,
+            "shape": packet["shape_sha256"],
             "check_code": packet["check_code"],
         })[:24]
         res = spend_ledger.reserve(request_id=req_id, estimated_tokens=est_tokens, category="router")
@@ -846,14 +989,27 @@ def decide_route(
             packet["compiled_questions"],
             allow_context=allow_context,
         )
-    except AutoError:
+    except AutoError as err:
         if spend_ledger is not None and reservation_id is not None:
-            spend_ledger.settle(reservation_id, actual_input_tokens=None)
+            http_sent = bool(getattr(err, "http_sent", False))
+            try:
+                spend_ledger.settle(reservation_id, actual_input_tokens=None, http_sent=http_sent)
+            except TypeError:
+                spend_ledger.settle(reservation_id, actual_input_tokens=None)
         raise
 
     if spend_ledger is not None and reservation_id is not None:
         actual_in = raw_res.get("usage", {}).get("input_tokens")
-        spend_ledger.settle(reservation_id, actual_input_tokens=actual_in)
+        by_mod = raw_res.get("usage", {}).get("by_modality")
+        try:
+            spend_ledger.settle(
+                reservation_id,
+                actual_input_tokens=actual_in,
+                http_sent=True,
+                by_modality=by_mod,
+            )
+        except TypeError:
+            spend_ledger.settle(reservation_id, actual_input_tokens=actual_in)
 
     # Evaluate MECE 4-region dispatch
     mece = evaluate_frozen_16q_mece(
@@ -863,20 +1019,38 @@ def decide_route(
         house_companions=house_companions,
     )
 
+    stage1_cell_id = make_cell_id(
+        ROUTER_RECIPE_ID,
+        ROUTER_VERSION,
+        packet["shape_sha256"],
+        provider,
+        GD2_MODEL if provider == GD2_MODEL else provider,
+    )
+    stage1_cal_status = (
+        calibration_ledger.get_cell_status(stage1_cell_id)
+        if calibration_ledger is not None
+        else CALIBRATION_STATUS_SPEC
+    )
+
+    # Calibration cap: DISPATCH is a release and MUST cap to SHORTLIST unless cell is certified
+    capped = False
+    final_mode = mece["mode"]
+    final_selected = mece["selected_id"]
+    final_reasons = list(mece["reasons"]) + list(env_check["warnings"])
+    if mece["mode"] == "DISPATCH" and stage1_cal_status != CALIBRATION_STATUS_CERTIFIED:
+        capped = True
+        final_mode = "SHORTLIST"
+        final_selected = None
+        final_reasons.append(f"RELEASE_CAPPED_BY_CALIBRATION:{stage1_cal_status}")
+
     verdict_for_receipt = {
-        "action": mece["selected_id"] if mece["mode"] == "DISPATCH" else mece["mode"].lower(),
+        "action": final_selected if final_mode == "DISPATCH" else final_mode.lower(),
         "raw_action": mece["selected_id"] or mece["mode"].lower(),
-        "status": f"STAGE1_{mece['mode']}",
+        "status": "CAPPED_UNCERTIFIED" if capped else f"STAGE1_{final_mode}",
         "matched_rule_id": mece["reasons"][0] if mece["reasons"] else mece["mode"],
-        "calibration_status": (
-            calibration_ledger.get_cell_status(
-                make_cell_id(ROUTER_RECIPE_ID, ROUTER_VERSION, FROZEN_16Q_SHAPE_SHA256, provider, GD2_MODEL)
-            )
-            if calibration_ledger is not None
-            else "SPECIFICATION_NOT_MODEL_EVALUATED"
-        ),
-        "capped_by_calibration": False,
-        "reasons": mece["reasons"],
+        "calibration_status": stage1_cal_status,
+        "capped_by_calibration": capped,
+        "reasons": final_reasons,
     }
     receipt_sha = _record_route_receipt(
         calibration_ledger=calibration_ledger,
@@ -890,13 +1064,15 @@ def decide_route(
     )
 
     return {
-        "mode": mece["mode"],
-        "selected_id": mece["selected_id"],
+        "mode": final_mode,
+        "selected_id": final_selected,
         "candidates": mece["candidates"],
-        "companions": mece["companions"],
+        "companions": mece["companions"] if not capped else [],
         "missing_args": mece["missing_args"],
         "stage": "stage1_frozen_16q",
-        "reasons": mece["reasons"][:3],
+        "calibration_status": stage1_cal_status,
+        "capped_by_calibration": capped,
+        "reasons": final_reasons[:4],
         "receipt_sha256": receipt_sha,
         "execution_authorized": False,
     }

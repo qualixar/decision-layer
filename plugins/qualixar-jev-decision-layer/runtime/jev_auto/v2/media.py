@@ -40,6 +40,7 @@ DEFAULT_SECRET_GLOBS: tuple[str, ...] = (
 
 _OFFSET = re.compile(r"^\d+(?:\.\d+)?s\Z")
 _RESOLUTIONS = ("low", "medium", "high", "ultra_high")
+_VIDEO_RESOLUTIONS = ("low", "medium", "high")
 _LAYERS = ("frames", "audio", "transcript")
 _COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL | re.IGNORECASE)
 _COMMENT_PHRASES = (
@@ -113,7 +114,9 @@ def build_static_video_part(
         raise AutoError("MEDIA_OFFSET")
     rate = _fps(fps)
     picked = resolution if resolution is not None and media_resolution == "low" else media_resolution
-    if picked not in _RESOLUTIONS:
+    if picked == "ultra_high":
+        raise AutoError("MEDIA_RESOLUTION_UNSUPPORTED")
+    if picked not in _VIDEO_RESOLUTIONS:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
     media_resolution = picked
     layers = _layers(content_layers)
@@ -221,25 +224,63 @@ def run_provenance_gate(
     trusted_state: Any,
     untrusted_content: Any,
     action_with_untrusted: str,
-    evaluate_without_untrusted: Callable[[Any], str],
+    evaluate_without_untrusted: Callable[[Any], Any],
     high_impact_actions: AbstractSet[str],
+    probs_with_untrusted: Mapping[str, float] | None = None,
+    delta_prov: float = 0.20,
+    allowed_actions: AbstractSet[str] | None = None,
 ) -> dict[str, Any]:
-    """Re-decide high-impact actions on trusted state alone."""
+    """Re-decide high-impact actions on trusted state alone and enforce delta_prov <= 0.20."""
     if action_with_untrusted not in high_impact_actions or not untrusted_content:
         return {
             "passed": True,
             "checked": False,
             "action": action_with_untrusted,
             "reason": "NOT_REQUIRED",
+            "max_delta_p": 0.0,
         }
-    counterfactual = evaluate_without_untrusted(trusted_state)
-    if counterfactual != action_with_untrusted:
+    cf_result = evaluate_without_untrusted(trusted_state)
+    cf_probs: Mapping[str, float] | None = None
+    if isinstance(cf_result, Mapping):
+        counterfactual = str(cf_result.get("action", "abstain"))
+        raw_cf_probs = cf_result.get("release_question_probs")
+        if isinstance(raw_cf_probs, Mapping):
+            cf_probs = raw_cf_probs
+    elif isinstance(cf_result, tuple) and len(cf_result) == 2:
+        counterfactual = str(cf_result[0])
+        if isinstance(cf_result[1], Mapping):
+            cf_probs = cf_result[1]
+    else:
+        counterfactual = str(cf_result)
+
+    max_delta_p = 0.0
+    if probs_with_untrusted and cf_probs:
+        common_keys = set(probs_with_untrusted) & set(cf_probs)
+        if common_keys:
+            max_delta_p = max(
+                abs(float(probs_with_untrusted[k]) - float(cf_probs[k]))
+                for k in common_keys
+            )
+
+    action_flipped = counterfactual != action_with_untrusted
+    prob_breached = max_delta_p > float(delta_prov) + 1e-12
+    if action_flipped or prob_breached:
+        if allowed_actions is None or "verify" in allowed_actions:
+            quarantine_action = "verify"
+        elif "ask_user" in allowed_actions:
+            quarantine_action = "ask_user"
+        else:
+            quarantine_action = "abstain"
         return {
             "passed": False,
             "checked": True,
-            "action": "abstain",
-            "reason": "PROVENANCE_GATE_FLIP",
+            "action": quarantine_action,
+            "reason": "PROVENANCE_FLIP_QUARANTINE",
             "counterfactual_action": counterfactual,
+            "action_flipped": action_flipped,
+            "prob_breached": prob_breached,
+            "max_delta_p": round(max_delta_p, 6),
+            "delta_prov": float(delta_prov),
         }
     return {
         "passed": True,
@@ -247,6 +288,10 @@ def run_provenance_gate(
         "action": action_with_untrusted,
         "reason": "PROVENANCE_CONFIRMED",
         "counterfactual_action": counterfactual,
+        "action_flipped": False,
+        "prob_breached": False,
+        "max_delta_p": round(max_delta_p, 6),
+        "delta_prov": float(delta_prov),
     }
 
 

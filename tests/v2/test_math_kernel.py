@@ -208,7 +208,17 @@ class MathKernelTests(unittest.TestCase):
         # Identical / zero drift
         clean = paired_t_drift_canary(baseline, list(baseline))
         self.assertFalse(clean["drifted"])
+        self.assertEqual(clean["severity"], "OK")
+        self.assertFalse(clean["info_kernel_shift"])
         self.assertEqual(clean["linf"], 0.0)
+
+        # Uniform +1e-4 backend shift -> INFO_BACKEND_KERNEL_SHIFT, NEVER suspended
+        tiny = [b + 1e-4 for b in baseline]
+        res_tiny = paired_t_drift_canary(baseline, tiny)
+        self.assertFalse(res_tiny["drifted"])
+        self.assertFalse(res_tiny["paired_t_tripped"])
+        self.assertTrue(res_tiny["info_kernel_shift"])
+        self.assertEqual(res_tiny["severity"], "INFO_BACKEND_KERNEL_SHIFT")
 
         # Single sudden regression spike > 0.10 trips L_inf
         spiked = list(baseline)
@@ -216,14 +226,26 @@ class MathKernelTests(unittest.TestCase):
         res_spike = paired_t_drift_canary(baseline, spiked)
         self.assertTrue(res_spike["linf_tripped"])
         self.assertTrue(res_spike["drifted"])
+        self.assertEqual(res_spike["severity"], "SUSPEND_POINTWISE_DRIFT")
 
-        # Subtle systematic +0.03 shift across N=30 (all individual shifts < 0.10 and mean_abs <= 0.035)
-        rng = random.Random(42)
-        subtle = [b + 0.028 + rng.uniform(-0.005, 0.005) for b in baseline]
-        res_subtle = paired_t_drift_canary(baseline, subtle)
-        self.assertFalse(res_subtle["linf_tripped"])
-        self.assertTrue(res_subtle["paired_t_tripped"])
-        self.assertTrue(res_subtle["drifted"])
+        # Single T <-> F polarity flip suspends immediately
+        pol_base = [0.90] + baseline[1:]
+        pol_curr = [0.10] + baseline[1:]
+        res_flip = paired_t_drift_canary(pol_base, pol_curr)
+        self.assertTrue(res_flip["polarity_flip_tripped"])
+        self.assertEqual(res_flip["polarity_flip_indices"], [0])
+        self.assertTrue(res_flip["drifted"])
+        self.assertEqual(res_flip["severity"], "SUSPEND_POINTWISE_DRIFT")
+
+        # Subtle systematic +0.03 +- 0.03 shift at N=30 achieves >= 0.99 power over 2,000 simulations
+        rng = random.Random(20261217)
+        suspends = 0
+        trials = 2000
+        for _ in range(trials):
+            shifted = [max(0.0, min(1.0, b + rng.gauss(0.03, 0.03))) for b in baseline]
+            if paired_t_drift_canary(baseline, shifted)["drifted"]:
+                suspends += 1
+        self.assertGreaterEqual(suspends / trials, 0.99)
 
         # Isotonic PAVA produces non-decreasing fitted values
         knots = isotonic_pava([0.1, 0.2, 0.3, 0.4], [0.2, 0.6, 0.4, 0.9])

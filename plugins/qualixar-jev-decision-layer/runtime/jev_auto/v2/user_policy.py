@@ -24,6 +24,11 @@ USER_POLICY_SCHEMA_VERSION = 2
 MEDIA_EGRESS_MODES = ("deny", "ask", "allow_paid_cloud")
 DATA_CLASSIFICATIONS = ("public", "internal-minimized", "restricted")
 VALID_PROVIDERS = ("gemini-decision-2", "typesafe", "openrouter", "laya-mlx")
+# Providers with a working v2 adapter. A v1 workspace grant for any other provider
+# never silently enables a v2 cloud call.
+V2_SUPPORTED_PROVIDERS = ("gemini-decision-2", "laya-mlx")
+DEFAULT_MONTHLY_CAP_USD = 3.0
+DEFAULT_SOFT_CAP_RATIO = 0.80
 DEFAULT_SECRET_GLOBS = (
     ".env",
     ".env.*",
@@ -57,8 +62,8 @@ def default_user_policy() -> dict[str, Any]:
         "default_data_classification": "restricted",
         "media_egress": "ask",
         "cloud_providers_enabled": [],
-        "monthly_cap_usd": 5.0,
-        "soft_cap_ratio": 0.80,
+        "monthly_cap_usd": DEFAULT_MONTHLY_CAP_USD,
+        "soft_cap_ratio": DEFAULT_SOFT_CAP_RATIO,
         "deny_globs": list(DEFAULT_SECRET_GLOBS),
         "deny_paths": [],
         "allow_paths": [],
@@ -196,6 +201,49 @@ def _is_equal_or_inside(target: Path, boundary: Path) -> bool:
         return False
 
 
+def v1_grant_to_v2_policy(grant: Mapping[str, Any]) -> dict[str, Any]:
+    """Explicitly adapt a v1 workspace grant into a v2 policy dict.
+
+    A v1 grant approves one named provider for one folder. It never enables
+    `gemini-decision-2`, and it never approves media egress: both need their own
+    explicit v2 policy.
+    """
+    provider = grant.get("provider") if isinstance(grant, Mapping) else None
+    enabled_providers = [provider] if isinstance(provider, str) and provider else []
+    base = default_user_policy()
+    adapted: dict[str, Any] = {
+        "schema_version": USER_POLICY_SCHEMA_VERSION,
+        "scope": "workspace",
+        "enabled": bool(grant.get("enabled", True)) if isinstance(grant, Mapping) else False,
+        "default_data_classification": "restricted",
+        "media_egress": "deny",
+        "cloud_providers_enabled": enabled_providers,
+        "monthly_cap_usd": DEFAULT_MONTHLY_CAP_USD,
+        "soft_cap_ratio": DEFAULT_SOFT_CAP_RATIO,
+        "deny_globs": list(base["deny_globs"]),
+        "deny_paths": [],
+        "allow_paths": [],
+        "overlay_packs_dir": base["overlay_packs_dir"],
+        "_v1_grant_adapted": True,
+        "_v1_provider": provider if isinstance(provider, str) else None,
+        # Kept so status lines that name the folder's provider keep working.
+        "provider": provider if isinstance(provider, str) else None,
+    }
+    return adapted
+
+
+def normalize_policy(policy: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Adapt a raw v1 grant passed directly; leave v2 and adapted policies untouched."""
+    if (
+        isinstance(policy, Mapping)
+        and not policy.get("_v1_grant_adapted")
+        and policy.get("schema_version") != USER_POLICY_SCHEMA_VERSION
+        and "provider" in policy
+    ):
+        return v1_grant_to_v2_policy(policy)
+    return policy
+
+
 def resolve_effective_policy(
     workspace_path: str | Path | None = None,
     *,
@@ -214,7 +262,12 @@ def resolve_effective_policy(
         if isinstance(workspace_path, str) and (not workspace_path or "\x00" in workspace_path):
             raise AutoError("WORKSPACE_REQUIRED")
         try:
-            return enrollment_binding(workspace_path, base)
+            binding = dict(enrollment_binding(workspace_path, base))
+            raw_policy = binding.get("policy")
+            if isinstance(raw_policy, Mapping) and raw_policy.get("schema_version") != USER_POLICY_SCHEMA_VERSION:
+                binding["raw_v1_policy"] = raw_policy
+                binding["policy"] = v1_grant_to_v2_policy(raw_policy)
+            return binding
         except AutoError as err:
             if str(err) != "WORKSPACE_NOT_ENROLLED":
                 # Explicit revocation/refusal (`AUTO_DISABLED_OR_EXPIRED`) or unsafe
@@ -251,13 +304,14 @@ def resolve_effective_policy(
     }
 
 
-def check_media_egress(
+def check_cloud_egress(
     policy: Mapping[str, Any],
     *,
     data_classification: str,
     provider: str,
 ) -> dict[str, Any]:
-    """Evaluate Invariant I3 (Egress Precedes Model Selection)."""
+    """Egress gate for text-only calls: classification first, then provider approval."""
+    policy = normalize_policy(policy)
     if not isinstance(data_classification, str) or data_classification not in DATA_CLASSIFICATIONS:
         return {
             "allowed": False,
@@ -273,45 +327,54 @@ def check_media_egress(
         }
 
     if provider == "laya-mlx":
-        return {
-            "allowed": True,
-            "action": "allow",
-            "reason": "LOCAL_ONLY",
-        }
+        return {"allowed": True, "action": "allow", "reason": "LOCAL_ONLY"}
 
-    mode = policy.get("media_egress", "ask")
-    if mode == "deny":
+    raw_enabled = policy.get("cloud_providers_enabled", [])
+    enabled = raw_enabled if isinstance(raw_enabled, (list, tuple, set, frozenset)) else ()
+
+    if policy.get("_v1_grant_adapted") and provider not in enabled:
+        return {
+            "allowed": False,
+            "action": "ask",
+            "reason": "PROVIDER_NOT_APPROVED_FOR_FOLDER",
+        }
+    if provider not in V2_SUPPORTED_PROVIDERS:
         return {
             "allowed": False,
             "action": "deny",
-            "reason": "MEDIA_EGRESS_DENIED",
+            "reason": "PROVIDER_ADAPTER_UNAVAILABLE",
         }
+    if provider in enabled:
+        return {"allowed": True, "action": "allow", "reason": "CLOUD_EGRESS_ALLOWED"}
+    return {"allowed": False, "action": "deny", "reason": "PROVIDER_NOT_ENABLED"}
+
+
+def check_media_egress(
+    policy: Mapping[str, Any],
+    *,
+    data_classification: str,
+    provider: str,
+    media_present: bool = True,
+) -> dict[str, Any]:
+    """Evaluate Invariant I3 (Egress Precedes Model Selection).
+
+    Text-only calls follow the cloud-provider gate alone. Media adds the separate
+    `media_egress` approval on top of it.
+    """
+    policy = normalize_policy(policy)
+    cloud = check_cloud_egress(policy, data_classification=data_classification, provider=provider)
+    if not cloud["allowed"] or not media_present:
+        return cloud
+    if provider == "laya-mlx":
+        return cloud
+
+    mode = policy.get("media_egress", "ask")
+    if mode == "allow_paid_cloud":
+        return {"allowed": True, "action": "allow", "reason": "MEDIA_EGRESS_ALLOWED"}
     if mode == "ask":
         return {
             "allowed": False,
             "action": "ask",
             "reason": "MEDIA_EGRESS_APPROVAL_REQUIRED",
         }
-    if mode == "allow_paid_cloud":
-        enabled_providers = policy.get("cloud_providers_enabled", [])
-        if (
-            isinstance(enabled_providers, (list, tuple, set, frozenset))
-            and provider in VALID_PROVIDERS
-            and provider in enabled_providers
-        ):
-            return {
-                "allowed": True,
-                "action": "allow",
-                "reason": "MEDIA_EGRESS_ALLOWED",
-            }
-        return {
-            "allowed": False,
-            "action": "deny",
-            "reason": "PROVIDER_NOT_ENABLED",
-        }
-
-    return {
-        "allowed": False,
-        "action": "deny",
-        "reason": "MEDIA_EGRESS_DENIED",
-    }
+    return {"allowed": False, "action": "deny", "reason": "MEDIA_EGRESS_DENIED"}

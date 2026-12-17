@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import unittest
@@ -72,6 +73,7 @@ class PluginPackageTests(unittest.TestCase):
                    "params": {"protocolVersion": "2025-06-18"}}
         listing = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         names_by_host = {}
+        env_v2 = {k: v for k, v in os.environ.items() if k != "DECISION_LAYER_MCP_PROFILE"}
         for host, config, root, command in (
             ("codex", codex, CODEX_PACKAGE / codex["cwd"], codex["command"]),
             ("claude", claude, PLUGIN, claude["command"].replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN))),
@@ -79,15 +81,14 @@ class PluginPackageTests(unittest.TestCase):
             with self.subTest(host=host):
                 result = subprocess.run(
                     [command, *config["args"]], input=json.dumps(request) + "\n" + json.dumps(listing) + "\n",
-                    capture_output=True, text=True, cwd=root, timeout=15, check=False,
+                    capture_output=True, text=True, cwd=root, env=env_v2, timeout=15, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 responses = [json.loads(line) for line in result.stdout.splitlines()]
-                self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "qualixar-jev")
+                self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "qualixar-decision-layer")
                 names_by_host[host] = {tool["name"] for tool in responses[1]["result"]["tools"]}
         self.assertEqual(names_by_host["codex"], names_by_host["claude"])
-        self.assertTrue({"jev_auto_status", "jev_route", "jev_recipe_catalog", "jev_verify", "jev_rerank"}
-                        <= names_by_host["codex"])
+        self.assertEqual(names_by_host["codex"], {"decide_route", "decide_run", "decide_record"})
 
     def test_readme_relative_links_and_release_images_exist(self):
         readme = (ROOT / "README.md").read_text()

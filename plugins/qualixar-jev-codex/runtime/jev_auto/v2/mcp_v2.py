@@ -1,4 +1,4 @@
-"""Lean 3-tool MCP surface for Qualixar Decision Layer v2.0 (LD-16).
+"""Lean 3-tool MCP surface for Qualixar Decision Layer v2.0.
 
 Default profile (`profile="v2"`) exposes exactly 3 compact tools:
   - `decide_route`: Stage 0 SkillSight + Stage 1 Frozen 16Q routing (<=120 tok)
@@ -23,13 +23,20 @@ from typing import Any, Mapping, Sequence
 from .. import __version__
 from ..common import AutoError, canonical, decode, home_root
 from .gd2 import GD2_MODEL, GD2Client
+from . import ledger as _ledger_mod
 from .ledger import SpendLedger
 from .media import validate_media_path
-from .receipt import CalibrationLedger
+from .pack_glue import prepare_recipe_inputs
+from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
 from .router import decide_route
 from .runner import run_v2_recipe
 from .schema import load_overlay_packs, validate_v2_recipe
-from .user_policy import resolve_effective_policy
+from .user_policy import (
+    DEFAULT_MONTHLY_CAP_USD,
+    check_media_egress,
+    normalize_policy,
+    resolve_effective_policy,
+)
 
 MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MCP_PROFILES = ("v2", "legacy")
@@ -44,6 +51,10 @@ _V2_HINTS = {
     "WORKSPACE_NOT_ENROLLED": "Enable user-global policy or enroll this workspace first.",
     "OUTCOME_SELF_LABELING_FORBIDDEN": "Outcomes must come from a human or deterministic test, never from GD2 or a synthesizer.",
     "RECEIPT_NOT_FOUND": "Pass the exact 64-hex receipt_sha256 returned by decide_route or decide_run.",
+    "OUTCOME_LABEL_SOURCE_INVALID": "label_source must be deterministic_test or human_ui.",
+    "OUTCOME_ATTESTATION_INVALID": "The attestation is missing, wrong, or already used. Labels come from the local Decision Console or broker-observed test evidence.",
+    "MEDIA_TOO_LARGE": "Inline media is capped at 100 MB (50 MB for PDFs). Trim or compress the file.",
+    "MEDIA_DURATION_UNKNOWN": "Pass facts.duration_seconds for media whose length cannot be read.",
 }
 
 
@@ -150,9 +161,10 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
             "name": "decide_record",
             "title": "Record an audited decision outcome",
             "description": (
-                "Record a human or deterministic-test ground-truth outcome for an earlier "
-                "decide_route or decide_run receipt into the local Calibration Ledger. "
-                "No cloud inference; rejects model self-labeling."
+                "Record a ground-truth outcome for an earlier receipt in the local "
+                "Calibration Ledger. label_source must be human_ui (single-use token from "
+                "the local Decision Console) or deterministic_test (broker-observed test "
+                "evidence), each with its attestation. Local write only."
             ),
             "annotations": dict(_LOCAL_WRITE),
             "inputSchema": {
@@ -161,10 +173,11 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "receipt": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                     "outcome": {"type": "string", "minLength": 1, "maxLength": 512},
                     "correct": {"type": "boolean"},
-                    "label_source": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "label_source": {"type": "string", "enum": sorted(ALLOWED_LABEL_SOURCES)},
+                    "attestation": {"type": "object"},
                     "workspace_path": wp,
                 },
-                "required": ["receipt", "outcome", "correct"],
+                "required": ["receipt", "outcome", "correct", "label_source"],
                 "additionalProperties": False,
             },
         },
@@ -173,7 +186,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
 
 def definitions_v2(*, profile: str | None = None, legacy: Any = None) -> list[dict[str, Any]]:
     """Return MCP tool definitions for `v2` (3 tools) or opt-in `legacy` (3 + jev_*)."""
-    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
     if chosen not in MCP_PROFILES:
         raise AutoError("MCP_PROFILE_INVALID")
     tools = v2_tool_definitions()
@@ -233,7 +246,7 @@ def _validate_args(args: Any, schema: Mapping[str, Any]) -> dict[str, Any]:
 
 def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Keep decide_run responses strictly compact (<=200 tokens) and advisory."""
-    return {
+    out = {
         "recipe_id": raw.get("recipe_id"),
         "status": raw.get("status"),
         "action": raw.get("action", "abstain"),
@@ -244,11 +257,19 @@ def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         "receipt_sha256": raw.get("receipt_sha256"),
         "execution_authorized": False,
     }
+    _forward_approval(raw, out)
+    return out
+
+
+def _forward_approval(raw: Mapping[str, Any], out: dict[str, Any]) -> None:
+    for key in ("approval_id", "approval_url"):
+        if raw.get(key):
+            out[key] = raw[key]
 
 
 def _compact_route_result(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Keep decide_route responses strictly compact (<=120 tokens) and advisory."""
-    return {
+    out = {
         "mode": raw.get("mode", "ABSTAIN"),
         "selected_id": raw.get("selected_id"),
         "candidates": list(raw.get("candidates") or ())[:3],
@@ -259,14 +280,42 @@ def _compact_route_result(raw: Mapping[str, Any]) -> dict[str, Any]:
         "receipt_sha256": raw.get("receipt_sha256"),
         "execution_authorized": False,
     }
+    if raw.get("status"):
+        out["status"] = raw["status"]
+    _forward_approval(raw, out)
+    return out
 
 
-def _default_ledgers(base: Path | None) -> tuple[SpendLedger, CalibrationLedger]:
+def _default_ledgers(
+    base: Path | None,
+    policy: Mapping[str, Any] | None = None,
+) -> tuple[SpendLedger, CalibrationLedger]:
     root = Path(base) if base is not None else home_root()
+    pol = policy or {}
+    spend_name = getattr(_ledger_mod, "DEFAULT_SPEND_DB", "v2_spend_ledger.sqlite3")
     return (
-        SpendLedger(root / "v2_spend_ledger.sqlite3"),
-        CalibrationLedger(root / "v2_calibration_ledger.sqlite3"),
+        SpendLedger(
+            root / spend_name,
+            monthly_cap_usd=float(pol.get("monthly_cap_usd", DEFAULT_MONTHLY_CAP_USD)),
+            soft_cap_ratio=float(pol.get("soft_cap_ratio", 0.80)),
+        ),
+        CalibrationLedger(resolve_cal_db_path(root)),
     )
+
+
+def _egress_stop(recipe_id: str, egress: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact result for an egress gate that did not allow the call."""
+    asking = egress.get("action") == "ask"
+    action = "ask" if asking else "abstain"
+    return _compact_run_result({
+        "recipe_id": recipe_id,
+        "status": "ASK_HUMAN" if asking else "ABSTAIN_EGRESS_BLOCKED",
+        "action": action,
+        "raw_action": action,
+        "reasons": [egress["reason"]],
+        "approval_id": egress.get("approval_id"),
+        "approval_url": egress.get("approval_url"),
+    })
 
 
 def dispatch_v2(
@@ -286,7 +335,7 @@ def dispatch_v2(
     house_companions: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Validate and dispatch one v2 MCP tool call (or legacy call if profile='legacy')."""
-    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
     if chosen not in MCP_PROFILES:
         raise AutoError("MCP_PROFILE_INVALID")
 
@@ -300,22 +349,29 @@ def dispatch_v2(
             return legacy_dispatch(name, dict(args) if isinstance(args, Mapping) else args, legacy)
         raise AutoError("MCP_TOOL_NAME")
 
+    if name == "decide_record" and isinstance(args, Mapping) and isinstance(args.get("label_source"), str):
+        # A wrong label source is a ledger-level refusal, not a schema typo.
+        if args["label_source"].strip().lower() in FORBIDDEN_LABEL_SOURCES:
+            raise AutoError("OUTCOME_SELF_LABELING_FORBIDDEN")
+        if args["label_source"].strip() not in ALLOWED_LABEL_SOURCES:
+            raise AutoError("OUTCOME_LABEL_SOURCE_INVALID")
+
     clean = _validate_args(args, v2_defs[name]["inputSchema"])
     workspace_path = clean.get("workspace_path")
-    s_ledger = spend_ledger
-    c_ledger = calibration_ledger
-    if s_ledger is None or c_ledger is None:
-        default_s, default_c = _default_ledgers(base)
-        s_ledger = s_ledger or default_s
-        c_ledger = c_ledger or default_c
 
     if name == "decide_record":
-        label_source = clean.get("label_source", "human_audit")
+        s_ledger = spend_ledger
+        c_ledger = calibration_ledger
+        if s_ledger is None or c_ledger is None:
+            default_s, default_c = _default_ledgers(base)
+            s_ledger = s_ledger or default_s
+            c_ledger = c_ledger or default_c
         recorded = c_ledger.record_outcome(
             receipt_sha256=clean["receipt"],
             observed_outcome=clean["outcome"],
             correct=clean["correct"],
-            label_source=label_source,
+            label_source=clean["label_source"],
+            attestation=clean.get("attestation"),
         )
         cert = c_ledger.evaluate_certification(recorded["cell_id"], promote=False)
         return {
@@ -329,10 +385,21 @@ def dispatch_v2(
             "execution_authorized": False,
         }
 
+    eff_policy = dict(normalize_policy(policy_override)) if policy_override is not None else dict(
+        resolve_effective_policy(workspace_path, base=base)["policy"]
+    )
+    default_class = eff_policy.get("default_data_classification", "restricted")
+    s_ledger = spend_ledger
+    c_ledger = calibration_ledger
+    if s_ledger is None or c_ledger is None:
+        default_s, default_c = _default_ledgers(base, eff_policy)
+        s_ledger = s_ledger or default_s
+        c_ledger = c_ledger or default_c
+
     if name == "decide_route":
-        # Auto-try Stage 0 SkillSight when >12 candidates and no explicit shortlister provided
+        # Stage 0 SkillSight always runs unless the caller supplied its own shortlister.
         s0_index = None
-        if stage0_shortlister is None and len(clean["candidates"]) > 12:
+        if stage0_shortlister is None:
             try:
                 from .skillsight import SkillSightIndex
                 s0_index = SkillSightIndex.build(clean["candidates"])
@@ -347,20 +414,17 @@ def dispatch_v2(
             provided_args=clean.get("provided_args"),
             context_summary=clean.get("context_summary"),
             house_companions=house_companions,
-            data_classification=clean.get("data_classification", "internal-minimized"),
+            data_classification=clean.get("data_classification", default_class),
             workspace_path=workspace_path,
             base=base,
             gd2_client=gd2_client,
             spend_ledger=s_ledger,
             calibration_ledger=c_ledger,
-            policy_override=policy_override,
+            policy_override=eff_policy,
         )
         return _compact_route_result(res)
 
     # name == "decide_run"
-    eff_policy = dict(policy_override) if policy_override is not None else dict(
-        resolve_effective_policy(workspace_path, base=base)["policy"]
-    )
     eff_overlay_dir = overlay_dir if overlay_dir is not None else eff_policy.get("overlay_packs_dir")
     catalog = load_v2_catalog_and_overlays(catalog_path=catalog_path, overlay_dir=eff_overlay_dir)
     recipe = catalog.get(clean["recipe"])
@@ -383,15 +447,47 @@ def dispatch_v2(
             )
             validated_files.append(str(resolved))
 
-    facts = dict(clean.get("facts") or {})
-    if validated_files:
-        facts.setdefault("validated_file_count", len(validated_files))
+    data_class = clean.get("data_classification", default_class)
+
+    def _media_missing() -> dict[str, Any]:
+        return _compact_run_result({
+            "recipe_id": recipe["id"],
+            "status": "ABSTAIN_MEDIA_REQUIRED",
+            "action": "abstain",
+            "raw_action": "abstain",
+            "reasons": ["MEDIA_REQUIRED"],
+        })
+
+    prepared: dict[str, Any] | None = None
+    if not validated_files:
+        prepared = prepare_recipe_inputs(recipe, clean["input"], (), clean.get("facts"), eff_policy)
+        if prepared["media_required_missing"]:
+            return _media_missing()
+
+    # Egress is decided before any media is read or any provider is chosen.
+    egress = check_media_egress(
+        eff_policy,
+        data_classification=data_class,
+        provider=GD2_MODEL,
+        media_present=bool(validated_files),
+    )
+    if not egress["allowed"]:
+        return _egress_stop(recipe["id"], egress)
+
+    if prepared is None:
+        prepared = prepare_recipe_inputs(
+            recipe, clean["input"], validated_files, clean.get("facts"), eff_policy
+        )
+        if prepared["media_required_missing"]:
+            return _media_missing()
 
     res = run_v2_recipe(
         recipe,
-        clean["input"],
-        facts=facts,
-        data_classification=clean.get("data_classification", eff_policy.get("default_data_classification", "restricted")),
+        prepared["state"],
+        facts=prepared["facts"],
+        media_parts=prepared["media_parts"] or None,
+        media_metadata=prepared["media_metadata"] if prepared["media_parts"] else None,
+        data_classification=data_class,
         provider=GD2_MODEL,
         workspace_path=workspace_path,
         base=base,
@@ -419,7 +515,7 @@ def _drain_oversized_line(stream) -> bool:
 
 def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
     """Stdio JSON-RPC 2.0 MCP server loop for the lean 3-tool v2 surface."""
-    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
     if chosen not in MCP_PROFILES:
         raise AutoError("MCP_PROFILE_INVALID")
     legacy = None

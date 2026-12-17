@@ -10,8 +10,10 @@ from __future__ import annotations
 import contextlib
 import datetime
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import math
 import os
+import shutil
 import sqlite3
 import time
 import uuid
@@ -21,6 +23,11 @@ from typing import Any
 
 from ..common import AutoError, private_dir, trusted_path
 
+DEFAULT_SPEND_DB = "v2_spend_ledger.sqlite3"
+LEGACY_SPEND_DB = "v2_spend.sqlite3"
+DEFAULT_MONTHLY_CAP_USD = 3.0
+STALE_RESERVATION_SECONDS = 900.0
+
 NANO_USD_PER_USD = 1_000_000_000
 GD2_NANO_USD_PER_INPUT_TOKEN = 100  # $0.10 / 1M input tokens
 RESERVATION_MARGIN = 1.20
@@ -29,7 +36,7 @@ SHEDDING_ORDER = ("analytics", "router", "model_router", "media", "engineering_c
 
 _SOFT_SHED = ("analytics", "router", "model_router")
 _IMAGE_RATES = {"low": 280, "medium": 560, "high": 1120, "ultra_high": 2240}
-_VIDEO_FRAME_RATES = {"low": 70, "medium": 70, "high": 280, "ultra_high": 280}
+_VIDEO_FRAME_RATES = {"low": 70, "medium": 70, "high": 280}
 _PDF_RATES = {"low": 280, "medium": 560, "high": 1120}
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reservations (
@@ -41,7 +48,8 @@ _SCHEMA = (
         settled_nano_usd INTEGER,
         status TEXT NOT NULL,
         created_at REAL NOT NULL,
-        settled_at REAL
+        settled_at REAL,
+        by_modality TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS latches (
         month TEXT PRIMARY KEY,
@@ -54,6 +62,62 @@ _SCHEMA = (
         status_code INTEGER NOT NULL
     )""",
 )
+
+
+def resolve_spend_db_path(root: str | Path) -> Path:
+    """Resolve canonical spend ledger DB path, migrating legacy DB on open if present."""
+    base = Path(root).expanduser().absolute()
+    private_dir(base)
+    canonical_path = base / DEFAULT_SPEND_DB
+    legacy_path = base / LEGACY_SPEND_DB
+    if legacy_path.is_file() and not legacy_path.is_symlink():
+        if not canonical_path.exists():
+            shutil.copy2(legacy_path, canonical_path)
+            _lock_file(canonical_path)
+            try:
+                legacy_path.rename(base / f"{LEGACY_SPEND_DB}.migrated")
+            except OSError:
+                pass
+        elif not canonical_path.is_symlink():
+            _merge_legacy_spend_db(legacy_path, canonical_path)
+            try:
+                legacy_path.rename(base / f"{LEGACY_SPEND_DB}.migrated")
+            except OSError:
+                pass
+    return canonical_path
+
+
+def _merge_legacy_spend_db(legacy_path: Path, canonical_path: Path) -> None:
+    src = sqlite3.connect(legacy_path, timeout=2.0)
+    dst = sqlite3.connect(canonical_path, timeout=2.0, isolation_level=None)
+    try:
+        dst.execute("BEGIN IMMEDIATE")
+        for stmt in _SCHEMA:
+            dst.execute(stmt)
+        rows = src.execute(
+            "SELECT reservation_id, month, request_id, category, reserved_nano_usd, "
+            "settled_nano_usd, status, created_at, settled_at FROM reservations"
+        ).fetchall()
+        for r in rows:
+            dst.execute(
+                """INSERT OR IGNORE INTO reservations (
+                    reservation_id, month, request_id, category, reserved_nano_usd,
+                    settled_nano_usd, status, created_at, settled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                r,
+            )
+        for lr in src.execute("SELECT month, latched_at, reason FROM latches").fetchall():
+            dst.execute(
+                "INSERT OR IGNORE INTO latches (month, latched_at, reason) VALUES (?, ?, ?)",
+                lr,
+            )
+        dst.execute("COMMIT")
+    except sqlite3.Error:
+        if dst.in_transaction:
+            dst.execute("ROLLBACK")
+    finally:
+        src.close()
+        dst.close()
 
 
 def estimate_modality_tokens(
@@ -113,6 +177,38 @@ class SpendLedger:
         self.lock_timeout_ms = timeout_ms
         self._init_schema()
 
+    @classmethod
+    def from_policy(
+        cls,
+        root: str | Path,
+        policy: Mapping[str, Any] | None = None,
+        *,
+        lock_timeout_ms: int = LOCK_BUSY_MS,
+    ) -> SpendLedger:
+        pol = policy or {}
+        raw_cap = pol.get("monthly_cap_usd", DEFAULT_MONTHLY_CAP_USD)
+        cap_usd = DEFAULT_MONTHLY_CAP_USD if raw_cap is None else float(raw_cap)
+        raw_soft = pol.get("soft_cap_ratio", 0.80)
+        soft_ratio = 0.80 if raw_soft is None else float(raw_soft)
+        return cls(
+            resolve_spend_db_path(root),
+            monthly_cap_usd=cap_usd,
+            soft_cap_ratio=soft_ratio,
+            lock_timeout_ms=lock_timeout_ms,
+        )
+
+    def sweep_stale_reservations(
+        self,
+        *,
+        max_age_s: float = STALE_RESERVATION_SECONDS,
+        now: float | None = None,
+    ) -> int:
+        """Transition open reservations older than max_age_s to settled_conservative."""
+        _, stamp = _clock(now)
+        cutoff = stamp - float(max_age_s)
+        with self._immediate() as conn:
+            return _sweep_stale_in_tx(conn, stamp, cutoff)
+
     def reserve(
         self,
         *,
@@ -128,6 +224,7 @@ class SpendLedger:
         needed = tokens_to_nano_usd(estimated_tokens)
         month, stamp = _clock(now)
         with self._immediate() as conn:
+            _sweep_stale_in_tx(conn, stamp, stamp - STALE_RESERVATION_SECONDS)
             if _latched(conn, month):
                 raise AutoError("LEDGER_LOCAL_ONLY_LATCHED")
             spent = _spent(conn, month)
@@ -142,8 +239,8 @@ class SpendLedger:
             conn.execute(
                 """INSERT INTO reservations (
                     reservation_id, month, request_id, category, reserved_nano_usd,
-                    settled_nano_usd, status, created_at, settled_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL)""",
+                    settled_nano_usd, status, created_at, settled_at, by_modality
+                ) VALUES (?, ?, ?, ?, ?, NULL, 'reserved', ?, NULL, NULL)""",
                 (reservation_id, month, request_id, category, needed, stamp),
             )
         return {
@@ -158,12 +255,15 @@ class SpendLedger:
         reservation_id: str,
         *,
         actual_input_tokens: int | None,
+        http_sent: bool | None = None,
+        by_modality: Mapping[str, int] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         if not isinstance(reservation_id, str) or not reservation_id:
             raise AutoError("RESERVATION_NOT_FOUND")
         _, stamp = _clock(now)
         settled_nano = None if actual_input_tokens is None else tokens_to_nano_usd(actual_input_tokens)
+        mod_json = _serialize_by_modality(by_modality)
         with self._immediate() as conn:
             row = conn.execute(
                 """SELECT month, reserved_nano_usd, status FROM reservations
@@ -175,21 +275,36 @@ class SpendLedger:
             reserved_month, reserved, status = row
             if status != "reserved":
                 raise AutoError("RESERVATION_NOT_OPEN")
-            amount = int(reserved) if settled_nano is None else settled_nano
+            reserved_int = int(reserved)
+            under_reserved = False
+            if http_sent is False:
+                new_status = "refunded_pre_send"
+                amount = 0
+            elif settled_nano is None:
+                new_status = "settled_conservative"
+                amount = reserved_int
+            else:
+                new_status = "settled"
+                amount = settled_nano
+                if amount > reserved_int:
+                    under_reserved = True
+                    _write_latch(conn, reserved_month, stamp, "UNDER_RESERVATION")
             updated = conn.execute(
                 """UPDATE reservations
-                   SET status='settled', settled_nano_usd=?, settled_at=?
+                   SET status=?, settled_nano_usd=?, settled_at=?, by_modality=?
                    WHERE reservation_id=? AND status='reserved'""",
-                (amount, stamp, reservation_id),
+                (new_status, amount, stamp, mod_json, reservation_id),
             ).rowcount
             if updated != 1:
                 raise AutoError("RESERVATION_NOT_OPEN")
         return {
             "reservation_id": reservation_id,
-            "reserved_nano_usd": int(reserved),
+            "reserved_nano_usd": reserved_int,
             "settled_nano_usd": amount,
             "month": reserved_month,
-            "status": "settled",
+            "status": new_status,
+            "under_reserved": under_reserved,
+            "by_modality": dict(by_modality) if isinstance(by_modality, Mapping) else None,
         }
 
     def record_provider_error(self, *, status_code: int, now: float | None = None) -> bool:
@@ -219,12 +334,35 @@ class SpendLedger:
         with self._immediate() as conn:
             conn.execute("DELETE FROM latches WHERE month=?", (target,))
 
-    def summary(self, *, month: str | None = None) -> dict[str, Any]:
-        target = _month_or_now(month)
+    def summary(self, *, month: str | None = None, now: float | None = None) -> dict[str, Any]:
+        clock_month, stamp = _clock(now)
+        target = clock_month if month is None else _month_or_now(month)
+        cutoff = stamp - STALE_RESERVATION_SECONDS
+        conn = self._connect()
+        has_stale = False
+        try:
+            stale = conn.execute(
+                "SELECT 1 FROM reservations WHERE status='reserved' AND created_at<=? LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            has_stale = stale is not None
+        finally:
+            conn.close()
+        if has_stale:
+            self.sweep_stale_reservations(now=stamp)
         conn = self._connect()
         try:
             reason = conn.execute(
                 "SELECT reason FROM latches WHERE month=?",
+                (target,),
+            ).fetchone()
+            counts = conn.execute(
+                """SELECT
+                       COUNT(*),
+                       COALESCE(SUM(CASE WHEN status='reserved' THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN status='refunded_pre_send' THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN status='settled_conservative' THEN 1 ELSE 0 END), 0)
+                   FROM reservations WHERE month=?""",
                 (target,),
             ).fetchone()
             return {
@@ -234,6 +372,10 @@ class SpendLedger:
                 "soft_cap_nano_usd": int(self.monthly_cap_nano_usd * self.soft_cap_ratio),
                 "latched": reason is not None,
                 "latch_reason": None if reason is None else reason[0],
+                "reservation_count": int(counts[0] or 0),
+                "open_reservations": int(counts[1] or 0),
+                "refunded_pre_send_count": int(counts[2] or 0),
+                "settled_conservative_count": int(counts[3] or 0),
             }
         finally:
             conn.close()
@@ -291,6 +433,9 @@ class SpendLedger:
         try:
             for statement in _SCHEMA:
                 conn.execute(statement)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(reservations)").fetchall()}
+            if "by_modality" not in cols:
+                conn.execute("ALTER TABLE reservations ADD COLUMN by_modality TEXT")
         finally:
             conn.close()
             _lock_sidecars(self.path)
@@ -338,6 +483,8 @@ def _video_tokens(clip: Mapping[str, Any]) -> int:
     seconds = _nonneg_float(raw_seconds, allow_zero=True)
     fps = _nonneg_float(clip.get("fps"), allow_zero=False)
     resolution = clip.get("resolution", clip.get("media_resolution"))
+    if resolution == "ultra_high":
+        raise AutoError("MEDIA_RESOLUTION_UNSUPPORTED")
     frame_rate = _VIDEO_FRAME_RATES.get(resolution)
     if frame_rate is None:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
@@ -359,7 +506,10 @@ def _pdf_tokens(pdf: Mapping[str, Any]) -> int:
         raise AutoError("INVALID_MEDIA")
     pages = _nonneg_int(pdf.get("pages"), "INVALID_MEDIA")
     text = _nonneg_int(pdf.get("extracted_text_bytes"), "INVALID_MEDIA")
-    rate = _PDF_RATES.get(pdf.get("resolution"))
+    pdf_res = pdf.get("resolution")
+    if pdf_res == "ultra_high":
+        raise AutoError("MEDIA_RESOLUTION_UNSUPPORTED")
+    rate = _PDF_RATES.get(pdf_res)
     if rate is None:
         raise AutoError("INVALID_MEDIA_RESOLUTION")
     return pages * rate + text
@@ -375,7 +525,7 @@ def _ceil_margin(total: int) -> int:
 def _resolve_cap(monthly_cap_usd: float | None, monthly_cap_nano_usd: int | None) -> int:
     """Dollars are the caller-facing cap. Nano-dollars stay exact inside the ledger."""
     if monthly_cap_nano_usd is None and monthly_cap_usd is None:
-        monthly_cap_usd = 5.0
+        monthly_cap_usd = DEFAULT_MONTHLY_CAP_USD
     nano_from_usd = None if monthly_cap_usd is None else _usd_to_nano(monthly_cap_usd)
     if monthly_cap_nano_usd is None:
         if nano_from_usd is None:
@@ -439,13 +589,32 @@ def _month_or_now(month: str | None) -> str:
     return month
 
 
+def _sweep_stale_in_tx(conn: sqlite3.Connection, stamp: float, cutoff: float) -> int:
+    cur = conn.execute(
+        """UPDATE reservations
+           SET status='settled_conservative', settled_nano_usd=reserved_nano_usd, settled_at=?
+           WHERE status='reserved' AND created_at<=?""",
+        (stamp, cutoff),
+    )
+    return int(cur.rowcount)
+
+
+def _serialize_by_modality(by_modality: Mapping[str, int] | None) -> str | None:
+    if by_modality is None:
+        return None
+    if not isinstance(by_modality, Mapping):
+        return None
+    clean = {str(k): int(v) for k, v in by_modality.items() if isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+    return json.dumps(clean, sort_keys=True, separators=(",", ":")) if clean else None
+
+
 def _spent(conn: sqlite3.Connection, month: str) -> int:
     row = conn.execute(
         """SELECT COALESCE(SUM(
-               CASE WHEN status='settled' THEN settled_nano_usd ELSE reserved_nano_usd END
+               CASE WHEN status IN ('settled', 'settled_conservative') THEN settled_nano_usd ELSE reserved_nano_usd END
            ), 0)
            FROM reservations
-           WHERE month=? AND status IN ('reserved', 'settled')""",
+           WHERE month=? AND status IN ('reserved', 'settled', 'settled_conservative')""",
         (month,),
     ).fetchone()
     return int(row[0] or 0)

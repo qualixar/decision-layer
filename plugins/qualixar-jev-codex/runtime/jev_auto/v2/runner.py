@@ -14,6 +14,7 @@ Execution order (fail-closed at every boundary):
 from __future__ import annotations
 
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -23,10 +24,36 @@ from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .media import run_provenance_gate
 from .receipt import GENESIS_HASH, CalibrationLedger, build_receipt_v2, make_cell_id
-from .schema import compile_frozen_pack
+from .schema import compile_frozen_pack, enforce_envelope
 from .user_policy import check_media_egress, resolve_effective_policy
 
 _HTTP_STATUS_RE = re.compile(r"^GD2_HTTP_(\d{3})\Z")
+
+
+def select_provider(
+    policy: Mapping[str, Any],
+    data_classification: str,
+    pack_tokens: int,
+) -> str:
+    """Post-egress provider selector hook (extended by local provider routing)."""
+    _ = (policy, data_classification, pack_tokens)
+    return GD2_MODEL
+
+
+def _has_media_metadata(meta: Mapping[str, Any]) -> bool:
+    return bool(
+        meta.get("images")
+        or meta.get("videos")
+        or meta.get("audio_seconds")
+        or meta.get("pdfs")
+    )
+
+
+def _compose_fenced_state(trusted_state: Any, untrusted_content: Any) -> dict[str, Any]:
+    return {
+        "trusted_state": trusted_state,
+        "untrusted_content_fenced": untrusted_content,
+    }
 
 
 def run_v2_recipe(
@@ -60,8 +87,29 @@ def run_v2_recipe(
         policy = dict(binding["policy"])
 
     # 2. Invariant I3: Egress check strictly precedes provider selection/network call
-    egress = check_media_egress(policy, data_classification=data_classification, provider=provider)
+    has_media = bool(media_parts)
+    egress = check_media_egress(
+        policy,
+        data_classification=data_classification,
+        provider=provider,
+        media_present=has_media,
+    )
     if not egress["allowed"]:
+        if egress.get("action") == "ask":
+            approval_id = secrets.token_hex(12)
+            return {
+                "status": "ASK_HUMAN",
+                "approval_id": approval_id,
+                "approval_url": f"http://127.0.0.1:0/v2/approvals/{approval_id}",
+                "action": "abstain",
+                "raw_action": "abstain",
+                "reasons": [egress["reason"]],
+                "provider": provider,
+                "model_requested": provider,
+                "model_served": None,
+                "receipt_sha256": None,
+                "execution_authorized": False,
+            }
         return {
             "status": "ABSTAIN_EGRESS_BLOCKED",
             "action": "abstain",
@@ -74,10 +122,32 @@ def run_v2_recipe(
             "execution_authorized": False,
         }
 
+    # Require untrusted_content when recipe declares untrusted_inputs
+    if recipe.get("untrusted_inputs") and untrusted_content is None:
+        return {
+            "status": "ABSTAIN_UNTRUSTED_CONTENT_REQUIRED",
+            "action": "abstain",
+            "raw_action": "abstain",
+            "reasons": ["UNTRUSTED_CONTENT_REQUIRED"],
+            "provider": provider,
+            "model_requested": provider,
+            "model_served": None,
+            "receipt_sha256": None,
+            "execution_authorized": False,
+        }
+
+    # Compose fenced s0+A+U state inside the runner when untrusted_content is supplied separately
+    if untrusted_content is not None and trusted_state_only is None:
+        clean_trusted_state = state
+        effective_state: Any = _compose_fenced_state(clean_trusted_state, untrusted_content)
+    else:
+        clean_trusted_state = trusted_state_only
+        effective_state = state
+
     # 3. Compile frozen pack (shape_sha256 + twins + sentinels + Kleene normal form)
     compiled = compile_frozen_pack(
         recipe,
-        state=state,
+        state=effective_state,
         check_code=check_code,
         dynamic_candidates=dynamic_candidates,
     )
@@ -95,8 +165,10 @@ def run_v2_recipe(
         else compiled["status"]
     )
 
-    # 4. Modality-aware spend reservation (SQLite WAL BEGIN IMMEDIATE)
+    # 4. Modality-aware spend reservation + 3D envelope check strictly BEFORE reservation/HTTP
     meta = dict(media_metadata or {})
+    if has_media and not _has_media_metadata(meta):
+        raise AutoError("MEDIA_METADATA_REQUIRED")
     text_bytes = len(canonical({"state": compiled["compiled_state"], "questions": compiled["compiled_questions"]}))
     est_tokens = estimate_modality_tokens(
         text_bytes=text_bytes,
@@ -106,6 +178,7 @@ def run_v2_recipe(
         pdfs=meta.get("pdfs", ()),
         num_questions=len(compiled["compiled_questions"]),
     )
+    env_check = enforce_envelope(compiled, est_tokens_with_media=est_tokens)
 
     reservation_id: str | None = None
     if spend_ledger is not None and provider == GD2_MODEL:
@@ -133,13 +206,19 @@ def run_v2_recipe(
             if m:
                 spend_ledger.record_provider_error(status_code=int(m.group(1)))
             if reservation_id is not None:
-                # Retain full reservation on ambiguous/failed provider call
-                spend_ledger.settle(reservation_id, actual_input_tokens=None)
+                http_sent = bool(getattr(err, "http_sent", False))
+                spend_ledger.settle(reservation_id, actual_input_tokens=None, http_sent=http_sent)
         raise
 
     if spend_ledger is not None and reservation_id is not None:
         actual_in = raw_res.get("usage", {}).get("input_tokens")
-        spend_ledger.settle(reservation_id, actual_input_tokens=actual_in)
+        by_mod = raw_res.get("usage", {}).get("by_modality")
+        spend_ledger.settle(
+            reservation_id,
+            actual_input_tokens=actual_in,
+            http_sent=True,
+            by_modality=by_mod,
+        )
 
     # 6. Broker-side pre-compaction composition (full answers, never truncated!)
     verdict = compose_decision(
@@ -148,40 +227,84 @@ def run_v2_recipe(
         facts=facts,
         calibration_status=cal_status,
     )
+    if env_check["warnings"]:
+        verdict["reasons"] = list(verdict["reasons"]) + list(env_check["warnings"])
 
-    # 7. LEVER Counterfactual Provenance Gate when untrusted content touches high-impact action
+    # 7. Counterfactual Provenance Gate when untrusted content touches high-impact action
     high_impact = set(compiled.get("high_impact_actions", []))
-    if untrusted_content is not None and trusted_state_only is not None and high_impact:
-        def _eval_without_untrusted(clean_state: Any) -> str:
+    if untrusted_content is not None and clean_trusted_state is not None and high_impact:
+        def _eval_without_untrusted(clean_state: Any) -> dict[str, Any]:
             cf_compiled = compile_frozen_pack(
                 recipe,
                 state=clean_state,
                 dynamic_candidates=dynamic_candidates,
             )
-            cf_res = client.evaluate(
-                cf_compiled["compiled_state"],
-                cf_compiled["compiled_questions"],
-                allow_context=allow_context,
+            cf_text_bytes = len(
+                canonical({"state": cf_compiled["compiled_state"], "questions": cf_compiled["compiled_questions"]})
             )
+            cf_est = estimate_modality_tokens(
+                text_bytes=cf_text_bytes,
+                num_questions=len(cf_compiled["compiled_questions"]),
+            )
+            cf_res_id: str | None = None
+            if spend_ledger is not None and provider == GD2_MODEL:
+                cf_req_id = digest({
+                    "recipe": cf_compiled["recipe_id"],
+                    "shape": cf_compiled["shape_sha256"],
+                    "check_code": cf_compiled["check_code"],
+                    "counterfactual": True,
+                })[:24]
+                cf_res_id = spend_ledger.reserve(
+                    request_id=cf_req_id,
+                    estimated_tokens=cf_est,
+                    category=category,
+                )["reservation_id"]
+            try:
+                cf_res = client.evaluate(
+                    cf_compiled["compiled_state"],
+                    cf_compiled["compiled_questions"],
+                    allow_context=allow_context,
+                )
+            except AutoError as err:
+                if spend_ledger is not None and cf_res_id is not None:
+                    spend_ledger.settle(
+                        cf_res_id,
+                        actual_input_tokens=None,
+                        http_sent=bool(getattr(err, "http_sent", False)),
+                    )
+                raise
+            if spend_ledger is not None and cf_res_id is not None:
+                spend_ledger.settle(
+                    cf_res_id,
+                    actual_input_tokens=cf_res.get("usage", {}).get("input_tokens"),
+                    http_sent=True,
+                    by_modality=cf_res.get("usage", {}).get("by_modality"),
+                )
             cf_verdict = compose_decision(
                 cf_compiled,
                 cf_res["answers"],
                 facts=facts,
                 calibration_status=cal_status,
             )
-            return str(cf_verdict["action"])
+            return {
+                "action": str(cf_verdict["action"]),
+                "release_question_probs": cf_verdict.get("release_question_probs", {}),
+            }
 
         prov = run_provenance_gate(
-            trusted_state=trusted_state_only,
+            trusted_state=clean_trusted_state,
             untrusted_content=untrusted_content,
             action_with_untrusted=str(verdict["action"]),
             evaluate_without_untrusted=_eval_without_untrusted,
             high_impact_actions=high_impact,
+            probs_with_untrusted=verdict.get("release_question_probs"),
+            delta_prov=0.20,
+            allowed_actions=set(compiled["allowed_actions"]),
         )
         verdict["provenance_gate"] = prov
         if not prov["passed"]:
-            verdict["action"] = "abstain"
-            verdict["status"] = "ABSTAIN_PROVENANCE_FLIP"
+            verdict["action"] = prov["action"]
+            verdict["status"] = "PROVENANCE_FLIP_QUARANTINE"
             verdict["reasons"] = list(verdict["reasons"]) + [prov["reason"]]
 
     # 8. Hash-chained adl.receipt.v2

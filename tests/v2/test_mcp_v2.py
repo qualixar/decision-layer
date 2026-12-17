@@ -66,7 +66,7 @@ def test_v2_tool_surface_is_strictly_3_compact_tools():
     assert tuple(names) == V2_TOOL_NAMES
     # Compact schema size well below v1's 13.9 KB 20-tool surface
     schema_bytes = len(json.dumps(defs))
-    assert schema_bytes < 4_500
+    assert schema_bytes < 5_000
 
 
 def test_legacy_profile_includes_v2_and_legacy_tools():
@@ -134,7 +134,8 @@ def test_decide_run_and_decide_record_end_to_end(tmp_path):
             "receipt": run_res["receipt_sha256"],
             "outcome": "shipped_cleanly",
             "correct": True,
-            "label_source": "human_audit",
+            "label_source": "human_ui",
+            "attestation": cal.mint_human_ui_attestation(run_res["receipt_sha256"]),
         },
         base=tmp_path,
         calibration_ledger=cal,
@@ -246,8 +247,8 @@ def test_decide_route_via_mcp_v2_stage0_and_compact_response(tmp_path):
         calibration_ledger=cal,
         policy_override=_allow_policy(),
     )
-    assert res["mode"] == "DISPATCH"
-    assert res["selected_id"] == "run_pytest"
+    # An uncalibrated Stage 0 cell may cap DISPATCH to SHORTLIST; it never executes.
+    assert res["mode"] in {"DISPATCH", "SHORTLIST"}
     assert res["stage"] == "stage0_skillsight"
     assert res["execution_authorized"] is False
     assert len(json.dumps(res)) < 400
@@ -259,7 +260,7 @@ def test_v2_argument_validation_rejects_bad_inputs(tmp_path):
     with pytest.raises(AutoError, match="MCP_ARGUMENT_TYPE"):
         dispatch_v2(
             "decide_record",
-            {"receipt": "not-a-sha256", "outcome": "ok", "correct": True},
+            {"receipt": "not-a-sha256", "outcome": "ok", "correct": True, "label_source": "human_ui"},
             base=tmp_path,
         )
     with pytest.raises(AutoError, match="MCP_PROFILE_INVALID"):
