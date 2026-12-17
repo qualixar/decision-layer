@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "agy_hook_v2",
+    "analytics",
     "claim_gate",
     "compose",
     "gd2",
