@@ -1,0 +1,500 @@
+"""Lean 3-tool MCP surface for Qualixar Decision Layer v2.0 (LD-16).
+
+Default profile (`profile="v2"`) exposes exactly 3 compact tools:
+  - `decide_route`: Stage 0 SkillSight + Stage 1 Frozen 16Q routing (<=120 tok)
+  - `decide_run`:   Run a built-in or user-overlay adl.recipe.v2 decision (<=200 tok)
+  - `decide_record`: Record an audited local outcome into the Calibration Ledger
+
+Legacy `jev_*` tools remain available via opt-in `profile="legacy"` (or env
+`DECISION_LAYER_MCP_PROFILE=legacy`) through v2.x. Catalog inspection, status,
+and self-tests belong in the CLI (`qdecide`), not the LLM tool budget.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .. import __version__
+from ..common import AutoError, canonical, decode, home_root
+from .gd2 import GD2_MODEL, GD2Client
+from .ledger import SpendLedger
+from .media import validate_media_path
+from .receipt import CalibrationLedger
+from .router import decide_route
+from .runner import run_v2_recipe
+from .schema import load_overlay_packs, validate_v2_recipe
+from .user_policy import resolve_effective_policy
+
+MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_PROFILES = ("v2", "legacy")
+V2_TOOL_NAMES = ("decide_route", "decide_run", "decide_record")
+
+_LOCAL_WRITE = {"readOnlyHint": False, "openWorldHint": False}
+_PROVIDER_CALL = {"readOnlyHint": False, "openWorldHint": True}
+
+_V2_HINTS = {
+    "MCP_ARGUMENTS": "Check required arguments and remove unknown fields.",
+    "RECIPE_NOT_FOUND": "Check the recipe id in built-in catalog or user overlay packs.",
+    "WORKSPACE_NOT_ENROLLED": "Enable user-global policy or enroll this workspace first.",
+    "OUTCOME_SELF_LABELING_FORBIDDEN": "Outcomes must come from a human or deterministic test, never from GD2 or a synthesizer.",
+    "RECEIPT_NOT_FOUND": "Pass the exact 64-hex receipt_sha256 returned by decide_route or decide_run.",
+}
+
+
+def default_catalog_v2_path() -> Path:
+    return Path(__file__).resolve().parents[2] / "recipe_catalog_v2.json"
+
+
+def load_v2_catalog_and_overlays(
+    *,
+    catalog_path: Path | str | None = None,
+    overlay_dir: Path | str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Load built-in recipe_catalog_v2.json plus validated user overlay packs.
+
+    User overlay packs NEVER shadow built-in recipe IDs.
+    """
+    cpath = Path(catalog_path) if catalog_path is not None else default_catalog_v2_path()
+    recipes: dict[str, dict[str, Any]] = {}
+    if cpath.is_file() and not cpath.is_symlink():
+        try:
+            doc = json.loads(cpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise AutoError("V2_CATALOG_INVALID") from None
+        entries = doc.get("recipes") if isinstance(doc, dict) else None
+        if not isinstance(entries, list):
+            raise AutoError("V2_CATALOG_INVALID")
+        for item in entries:
+            validated = validate_v2_recipe(item)
+            recipes[validated["id"]] = validated
+
+    builtin_ids = frozenset(recipes.keys())
+    for overlay in load_overlay_packs(overlay_dir, reserved_ids=builtin_ids):
+        recipes[overlay["id"]] = overlay
+    return recipes
+
+
+def v2_tool_definitions() -> list[dict[str, Any]]:
+    """Return the lean 3-tool MCP schema (<3 KB total)."""
+    wp = {"type": "string", "minLength": 1, "maxLength": 4096}
+    dc = {"type": "string", "enum": ["public", "internal-minimized", "restricted"]}
+    cand = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "name": {"type": "string", "minLength": 1, "maxLength": 160},
+            "description": {"type": "string", "minLength": 1, "maxLength": 300},
+            "required_args": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+            "companion_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        },
+        "required": ["id", "description"],
+        "additionalProperties": False,
+    }
+    return [
+        {
+            "name": "decide_route",
+            "title": "Route a need to one tool or skill",
+            "description": (
+                "Route a user need across candidate tools or skills using Stage 0 SkillSight "
+                "plus Stage 1 Frozen 16Q dual-choice/pointwise checks. Returns a compact "
+                "DISPATCH, MUST_ASK, SHORTLIST, or ABSTAIN recommendation with a SHA-256 receipt "
+                "and never executes tools."
+            ),
+            "annotations": dict(_PROVIDER_CALL),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "need": {"type": "string", "minLength": 1, "maxLength": 4000},
+                    "candidates": {"type": "array", "minItems": 1, "maxItems": 250, "items": cand},
+                    "workspace_path": wp,
+                    "provided_args": {"type": "object"},
+                    "context_summary": {"type": "string", "maxLength": 1200},
+                    "data_classification": dc,
+                },
+                "required": ["need", "candidates"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "decide_run",
+            "title": "Run a v2 decision recipe",
+            "description": (
+                "Evaluate one built-in or user-overlay adl.recipe.v2 decision recipe through "
+                "the fail-closed broker (egress gate, Kleene K_3 rules, spend ledger, hash-chained "
+                "receipt). Advisory only: execution_authorized is always false."
+            ),
+            "annotations": dict(_PROVIDER_CALL),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "recipe": {"type": "string", "minLength": 2, "maxLength": 128},
+                    "input": {"type": ["string", "object", "array"]},
+                    "facts": {"type": "object"},
+                    "files": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    "data_classification": dc,
+                    "workspace_path": wp,
+                    "untrusted_content": {"type": ["string", "object", "array"]},
+                    "trusted_state_only": {"type": ["string", "object", "array"]},
+                },
+                "required": ["recipe", "input"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "decide_record",
+            "title": "Record an audited decision outcome",
+            "description": (
+                "Record a human or deterministic-test ground-truth outcome for an earlier "
+                "decide_route or decide_run receipt into the local Calibration Ledger. "
+                "No cloud inference; rejects model self-labeling."
+            ),
+            "annotations": dict(_LOCAL_WRITE),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "receipt": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "outcome": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "correct": {"type": "boolean"},
+                    "label_source": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "workspace_path": wp,
+                },
+                "required": ["receipt", "outcome", "correct"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def definitions_v2(*, profile: str | None = None, legacy: Any = None) -> list[dict[str, Any]]:
+    """Return MCP tool definitions for `v2` (3 tools) or opt-in `legacy` (3 + jev_*)."""
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    if chosen not in MCP_PROFILES:
+        raise AutoError("MCP_PROFILE_INVALID")
+    tools = v2_tool_definitions()
+    if chosen == "legacy":
+        if legacy is None:
+            from jevkit import mcp_server as legacy_mod
+            legacy = legacy_mod
+        from ..mcp import definitions as legacy_definitions
+        tools = tools + legacy_definitions(legacy)
+    return tools
+
+
+def _validate_args(args: Any, schema: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(args, dict):
+        raise AutoError("MCP_ARGUMENTS")
+    props = schema["properties"]
+    required = set(schema.get("required", ()))
+    if set(args) - set(props) or required - set(args):
+        raise AutoError("MCP_ARGUMENTS")
+    for key, val in args.items():
+        spec = props[key]
+        kind = spec.get("type")
+        if isinstance(kind, list):
+            ok = any(
+                (item == "string" and isinstance(val, str))
+                or (item == "object" and isinstance(val, dict))
+                or (item == "array" and isinstance(val, list))
+                for item in kind
+            )
+            if not ok:
+                raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "string" and not isinstance(val, str):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "boolean" and not isinstance(val, bool):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "integer" and (not isinstance(val, int) or isinstance(val, bool)):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "number" and (not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val)):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "object" and not isinstance(val, dict):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+        elif kind == "array" and not isinstance(val, list):
+            raise AutoError("MCP_ARGUMENT_TYPE")
+
+        if isinstance(val, str):
+            if len(val) < spec.get("minLength", 0) or len(val) > spec.get("maxLength", 100_000):
+                raise AutoError("MCP_ARGUMENT_TYPE")
+            if "pattern" in spec and re.fullmatch(spec["pattern"], val) is None:
+                raise AutoError("MCP_ARGUMENT_TYPE")
+        if isinstance(val, list):
+            if len(val) < spec.get("minItems", 0) or len(val) > spec.get("maxItems", 100_000):
+                raise AutoError("MCP_ARGUMENT_TYPE")
+        if "enum" in spec and val not in spec["enum"]:
+            raise AutoError("MCP_ARGUMENT_ENUM")
+    return dict(args)
+
+
+def _compact_run_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep decide_run responses strictly compact (<=200 tokens) and advisory."""
+    return {
+        "recipe_id": raw.get("recipe_id"),
+        "status": raw.get("status"),
+        "action": raw.get("action", "abstain"),
+        "raw_action": raw.get("raw_action", "abstain"),
+        "calibration_status": raw.get("calibration_status"),
+        "capped_by_calibration": bool(raw.get("capped_by_calibration", False)),
+        "reasons": list(raw.get("reasons") or ())[:5],
+        "receipt_sha256": raw.get("receipt_sha256"),
+        "execution_authorized": False,
+    }
+
+
+def _compact_route_result(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep decide_route responses strictly compact (<=120 tokens) and advisory."""
+    return {
+        "mode": raw.get("mode", "ABSTAIN"),
+        "selected_id": raw.get("selected_id"),
+        "candidates": list(raw.get("candidates") or ())[:3],
+        "companions": list(raw.get("companions") or ())[:5],
+        "missing_args": list(raw.get("missing_args") or ())[:5],
+        "stage": raw.get("stage"),
+        "reasons": list(raw.get("reasons") or ())[:3],
+        "receipt_sha256": raw.get("receipt_sha256"),
+        "execution_authorized": False,
+    }
+
+
+def _default_ledgers(base: Path | None) -> tuple[SpendLedger, CalibrationLedger]:
+    root = Path(base) if base is not None else home_root()
+    return (
+        SpendLedger(root / "v2_spend_ledger.sqlite3"),
+        CalibrationLedger(root / "v2_calibration_ledger.sqlite3"),
+    )
+
+
+def dispatch_v2(
+    name: str,
+    args: Mapping[str, Any],
+    *,
+    profile: str | None = None,
+    legacy: Any = None,
+    base: Path | None = None,
+    catalog_path: Path | str | None = None,
+    overlay_dir: Path | str | None = None,
+    gd2_client: GD2Client | None = None,
+    spend_ledger: SpendLedger | None = None,
+    calibration_ledger: CalibrationLedger | None = None,
+    policy_override: Mapping[str, Any] | None = None,
+    stage0_shortlister: Any = None,
+    house_companions: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """Validate and dispatch one v2 MCP tool call (or legacy call if profile='legacy')."""
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    if chosen not in MCP_PROFILES:
+        raise AutoError("MCP_PROFILE_INVALID")
+
+    v2_defs = {t["name"]: t for t in v2_tool_definitions()}
+    if name not in v2_defs:
+        if chosen == "legacy":
+            if legacy is None:
+                from jevkit import mcp_server as legacy_mod
+                legacy = legacy_mod
+            from ..mcp import dispatch as legacy_dispatch
+            return legacy_dispatch(name, dict(args) if isinstance(args, Mapping) else args, legacy)
+        raise AutoError("MCP_TOOL_NAME")
+
+    clean = _validate_args(args, v2_defs[name]["inputSchema"])
+    workspace_path = clean.get("workspace_path")
+    s_ledger = spend_ledger
+    c_ledger = calibration_ledger
+    if s_ledger is None or c_ledger is None:
+        default_s, default_c = _default_ledgers(base)
+        s_ledger = s_ledger or default_s
+        c_ledger = c_ledger or default_c
+
+    if name == "decide_record":
+        label_source = clean.get("label_source", "human_audit")
+        recorded = c_ledger.record_outcome(
+            receipt_sha256=clean["receipt"],
+            observed_outcome=clean["outcome"],
+            correct=clean["correct"],
+            label_source=label_source,
+        )
+        cert = c_ledger.evaluate_certification(recorded["cell_id"], promote=False)
+        return {
+            "recorded": True,
+            "receipt_sha256": recorded["receipt_sha256"],
+            "cell_id": recorded["cell_id"],
+            "correct": recorded["correct"],
+            "cell_samples": cert["n"],
+            "clopper_pearson_lcb": round(float(cert["clopper_pearson_lcb"]), 4),
+            "cell_status": cert["status"],
+            "execution_authorized": False,
+        }
+
+    if name == "decide_route":
+        # Auto-try Stage 0 SkillSight when >12 candidates and no explicit shortlister provided
+        s0_index = None
+        if stage0_shortlister is None and len(clean["candidates"]) > 12:
+            try:
+                from .skillsight import SkillSightIndex
+                s0_index = SkillSightIndex.build(clean["candidates"])
+            except ImportError:
+                s0_index = None
+
+        res = decide_route(
+            clean["need"],
+            clean["candidates"],
+            stage0_index=s0_index,
+            stage0_shortlister=stage0_shortlister,
+            provided_args=clean.get("provided_args"),
+            context_summary=clean.get("context_summary"),
+            house_companions=house_companions,
+            data_classification=clean.get("data_classification", "internal-minimized"),
+            workspace_path=workspace_path,
+            base=base,
+            gd2_client=gd2_client,
+            spend_ledger=s_ledger,
+            calibration_ledger=c_ledger,
+            policy_override=policy_override,
+        )
+        return _compact_route_result(res)
+
+    # name == "decide_run"
+    eff_policy = dict(policy_override) if policy_override is not None else dict(
+        resolve_effective_policy(workspace_path, base=base)["policy"]
+    )
+    eff_overlay_dir = overlay_dir if overlay_dir is not None else eff_policy.get("overlay_packs_dir")
+    catalog = load_v2_catalog_and_overlays(catalog_path=catalog_path, overlay_dir=eff_overlay_dir)
+    recipe = catalog.get(clean["recipe"])
+    if recipe is None:
+        raise AutoError("RECIPE_NOT_FOUND")
+
+    # Validate any caller-supplied file paths through symlink-safe media gate
+    files = clean.get("files") or ()
+    validated_files: list[str] = []
+    if files:
+        deny_globs = eff_policy.get("deny_globs", ())
+        deny_dirs = [Path(p) for p in eff_policy.get("deny_paths", ())]
+        allow_dirs = [Path(p) for p in eff_policy.get("allow_paths", ())]
+        for raw_file in files:
+            resolved = validate_media_path(
+                raw_file,
+                deny_globs=deny_globs,
+                deny_dirs=deny_dirs,
+                allow_dirs=allow_dirs,
+            )
+            validated_files.append(str(resolved))
+
+    facts = dict(clean.get("facts") or {})
+    if validated_files:
+        facts.setdefault("validated_file_count", len(validated_files))
+
+    res = run_v2_recipe(
+        recipe,
+        clean["input"],
+        facts=facts,
+        data_classification=clean.get("data_classification", eff_policy.get("default_data_classification", "restricted")),
+        provider=GD2_MODEL,
+        workspace_path=workspace_path,
+        base=base,
+        gd2_client=gd2_client,
+        spend_ledger=s_ledger,
+        calibration_ledger=c_ledger,
+        policy_override=eff_policy,
+        untrusted_content=clean.get("untrusted_content"),
+        trusted_state_only=clean.get("trusted_state_only"),
+    )
+    return _compact_run_result(res)
+
+
+def _drain_oversized_line(stream) -> bool:
+    remaining = 4_194_304
+    while remaining > 0:
+        chunk = stream.readline(min(65_536, remaining))
+        if not chunk:
+            return True
+        if chunk.endswith(b"\n"):
+            return True
+        remaining -= len(chunk)
+    return False
+
+
+def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
+    """Stdio JSON-RPC 2.0 MCP server loop for the lean 3-tool v2 surface."""
+    chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE", "v2")).strip().lower()
+    if chosen not in MCP_PROFILES:
+        raise AutoError("MCP_PROFILE_INVALID")
+    legacy = None
+    if chosen == "legacy":
+        from jevkit import mcp_server as legacy_mod
+        legacy = legacy_mod
+
+    initialized = False
+    while True:
+        line = sys.stdin.buffer.readline(512_001)
+        if not line:
+            break
+        rid = None
+        synchronized = True
+        try:
+            if len(line) > 512_000:
+                if not line.endswith(b"\n"):
+                    synchronized = _drain_oversized_line(sys.stdin.buffer)
+                raise AutoError("MCP_MESSAGE_SIZE")
+            req = decode(line)
+            if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
+                raise AutoError("MCP_REQUEST")
+            if "id" not in req:
+                continue
+            rid = req["id"]
+            method = req.get("method")
+            params = req.get("params") or {}
+            if not isinstance(params, dict):
+                raise AutoError("MCP_PARAMS")
+            if method == "initialize":
+                proto = params.get("protocolVersion")
+                initialized = True
+                result = {
+                    "protocolVersion": proto if proto in MCP_VERSIONS else MCP_VERSIONS[0],
+                    "serverInfo": {"name": "qualixar-decision-layer", "version": __version__},
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "instructions": (
+                        "Qualixar Decision Layer v2.0 advisory control plane. "
+                        "Use decide_route, decide_run, and decide_record. "
+                        "All responses are advisory (execution_authorized: false)."
+                    ),
+                }
+            elif method == "ping":
+                result = {}
+            elif not initialized:
+                raise AutoError("MCP_INITIALIZE_FIRST")
+            elif method == "tools/list":
+                result = {"tools": definitions_v2(profile=chosen, legacy=legacy)}
+            elif method == "tools/call":
+                try:
+                    output = dispatch_v2(
+                        params.get("name", ""),
+                        params.get("arguments", {}),
+                        profile=chosen,
+                        legacy=legacy,
+                        base=base,
+                    )
+                    result = {"content": [{"type": "text", "text": canonical(output).decode()}], "isError": False}
+                except Exception as err:
+                    safe = str(err) if isinstance(err, AutoError) else "DECISION_TOOL_UNAVAILABLE"
+                    content = [{"type": "text", "text": safe}]
+                    if safe in _V2_HINTS:
+                        content.append({"type": "text", "text": "Hint: " + _V2_HINTS[safe]})
+                    result = {"content": content, "isError": True}
+            else:
+                print(
+                    json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}}),
+                    flush=True,
+                )
+                continue
+            out = {"jsonrpc": "2.0", "id": rid, "result": result}
+        except AutoError as err:
+            out = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(err)}}
+        except Exception:
+            out = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}}
+        print(canonical(out).decode(), flush=True)
+        if not synchronized:
+            break
