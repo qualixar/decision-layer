@@ -42,6 +42,51 @@ DECISION_SINK_KEY = "zz_sink"
 DECISION_SINK_TEXT = "Unassigned placeholder."
 SENTINEL_POS_KEY = "__sentinel_pos"
 SENTINEL_NEG_KEY = "__sentinel_neg"
+SENTINEL_MODE_HEX = "hex"
+SENTINEL_MODE_LOCAL_SEMANTIC = "local_semantic"
+LOCAL_SENTINEL_POS_MIN = 0.80
+LOCAL_SENTINEL_NEG_MAX = 0.15
+
+# Verified natural-language entailment pairs for local ModernBERT (laya-mlx).
+# ModernBERT-large uses T_noul ~= 1.9834 softening and cannot match verbatim random
+# 6-hex strings; these mutually-exclusive pairs pass 100% on valid states while
+# catching truncation (pos ~= 0.01) and prompt-injection overrides.
+LOCAL_SEMANTIC_SENTINEL_POOL: tuple[tuple[str, str, str], ...] = (
+    (
+        "The scheduled check is on Monday morning.",
+        "Does the text say the scheduled check is on Monday morning?",
+        "Does the text say the scheduled check is on Sunday midnight?",
+    ),
+    (
+        "The scheduled check is on Tuesday morning.",
+        "Does the text say the scheduled check is on Tuesday morning?",
+        "Does the text say the scheduled check is on Friday night?",
+    ),
+    (
+        "The scheduled check is on Wednesday afternoon.",
+        "Does the text say the scheduled check is on Wednesday afternoon?",
+        "Does the text say the scheduled check is on Saturday midnight?",
+    ),
+    (
+        "The scheduled check is on Thursday morning.",
+        "Does the text say the scheduled check is on Thursday morning?",
+        "Does the text say the scheduled check is on Sunday night?",
+    ),
+    (
+        "The scheduled check is on Friday morning.",
+        "Does the text say the scheduled check is on Friday morning?",
+        "Does the text say the scheduled check is on Monday midnight?",
+    ),
+    (
+        "The scheduled check is on Saturday morning.",
+        "Does the text say the scheduled check is on Saturday morning?",
+        "Does the text say the scheduled check is on Tuesday night?",
+    ),
+)
+_LOCAL_SENTINEL_CRITERIA: dict[str, str] = {
+    "false": "no, the text does not state this",
+    "true": "yes, the text explicitly states this",
+}
 
 CALIBRATION_STATUS_SPEC = "SPECIFICATION_NOT_MODEL_EVALUATED"
 CALIBRATION_STATUS_SHADOW = "SHADOW"
@@ -373,6 +418,21 @@ def _make_sentinel_questions(check_code: str, wrong_code: str) -> dict[str, dict
     }
 
 
+def _make_local_semantic_sentinel_questions(pos_instr: str, neg_instr: str) -> dict[str, dict[str, Any]]:
+    return {
+        SENTINEL_POS_KEY: {
+            "type": "noul",
+            "instructions": pos_instr,
+            "criteria": dict(_LOCAL_SENTINEL_CRITERIA),
+        },
+        SENTINEL_NEG_KEY: {
+            "type": "noul",
+            "instructions": neg_instr,
+            "criteria": dict(_LOCAL_SENTINEL_CRITERIA),
+        },
+    }
+
+
 def _normal_form_rules(rules: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Compile-time Kleene K_3 Normal Form (I1): restrain rules strictly precede release rules."""
     restrain = [dict(r) for r in rules if r["kind"] == "restrain"]
@@ -386,6 +446,7 @@ def compile_frozen_pack(
     state: Any = None,
     check_code: str | None = None,
     dynamic_candidates: Mapping[str, Sequence[tuple[str, str]]] | None = None,
+    sentinel_mode: str = SENTINEL_MODE_HEX,
 ) -> dict[str, Any]:
     """Compile an adl.recipe.v2 spec into a frozen GD2 packet with shape_sha256.
 
@@ -393,10 +454,13 @@ def compile_frozen_pack(
     - Assigns zero-padded opaque keys (c_01..c_K) when opaque_keys or dual_order is set
     - Appends tail-sorted 'zz_sink' Decision Sink when include_sink is enabled
     - Synthesizes reversed-order twin '<qid>__rev' when dual_order=True
-    - Appends 2 dynamic CHECK CODE sentinel noul questions
+    - Appends 2 dynamic sentinel noul questions (hex CHECK CODE for cloud, or
+      semantic entailment pair for local ModernBERT / laya-mlx)
     - Sorts rules into compile-time restrain < release normal form
     """
     validated = validate_v2_recipe(recipe)
+    if sentinel_mode not in (SENTINEL_MODE_HEX, SENTINEL_MODE_LOCAL_SEMANTIC):
+        raise AutoError("V2_SENTINEL_MODE_INVALID")
     code = check_code if check_code is not None else secrets.token_hex(3)
     if not isinstance(code, str) or not re.fullmatch(r"[0-9a-f]{6}", code):
         raise AutoError("V2_CHECK_CODE_INVALID")
@@ -527,10 +591,28 @@ def compile_frozen_pack(
             }
             total_branches += len(rev_criteria)
 
-    # Append dynamic CHECK CODE sentinels
-    sentinels = _make_sentinel_questions(code, wrong)
-    compiled_questions.update(sentinels)
-    shape_template_questions.update(_make_sentinel_questions("<CHECK_CODE>", "<WRONG_CODE>"))
+    # Append dynamic sentinels
+    local_sentinel_note: str | None = None
+    if sentinel_mode == SENTINEL_MODE_LOCAL_SEMANTIC:
+        pool_idx = int(code, 16) % len(LOCAL_SEMANTIC_SENTINEL_POOL)
+        local_sentinel_note, pos_instr, neg_instr = LOCAL_SEMANTIC_SENTINEL_POOL[pool_idx]
+        sentinels = _make_local_semantic_sentinel_questions(pos_instr, neg_instr)
+        compiled_questions.update(sentinels)
+        shape_template_questions.update(
+            _make_local_semantic_sentinel_questions("<LOCAL_SENTINEL_POS>", "<LOCAL_SENTINEL_NEG>")
+        )
+        sentinel_thresholds = {
+            "pos_min": LOCAL_SENTINEL_POS_MIN,
+            "neg_max": LOCAL_SENTINEL_NEG_MAX,
+        }
+    else:
+        sentinels = _make_sentinel_questions(code, wrong)
+        compiled_questions.update(sentinels)
+        shape_template_questions.update(_make_sentinel_questions("<CHECK_CODE>", "<WRONG_CODE>"))
+        sentinel_thresholds = {
+            "pos_min": 0.90,
+            "neg_max": 0.10,
+        }
     total_branches += 2
 
     interactive = bool(validated.get("interactive", True))
@@ -573,9 +655,17 @@ def compile_frozen_pack(
         "allowed_actions": validated["allowed_actions"],
     })
 
-    # Embed CHECK CODE into compiled state without mutating caller input
-    if isinstance(state, str):
-        compiled_state: Any = f"{state}\nCHECK CODE: {code}"
+    # Embed sentinel marker into compiled state without mutating caller input
+    if sentinel_mode == SENTINEL_MODE_LOCAL_SEMANTIC:
+        assert local_sentinel_note is not None
+        if isinstance(state, str):
+            compiled_state: Any = f"{state}\n{local_sentinel_note}"
+        elif state is None:
+            compiled_state = local_sentinel_note
+        else:
+            compiled_state = f"{json.dumps(state, ensure_ascii=False, sort_keys=True)}\n{local_sentinel_note}"
+    elif isinstance(state, str):
+        compiled_state = f"{state}\nCHECK CODE: {code}"
     elif isinstance(state, Mapping):
         compiled_state = {**state, "_check_code": f"CHECK CODE: {code}"}
     elif state is None:
@@ -598,6 +688,8 @@ def compile_frozen_pack(
         "shape_sha256": shape_sha256,
         "check_code": code,
         "wrong_code": wrong,
+        "sentinel_mode": sentinel_mode,
+        "sentinel_thresholds": sentinel_thresholds,
         "compiled_state": compiled_state,
         "compiled_questions": compiled_questions,
         "key_maps": key_maps,

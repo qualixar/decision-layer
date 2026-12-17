@@ -862,13 +862,16 @@ class Wave8LowAndStratTests(unittest.TestCase):
     def test_strat09_host_consent_matrix_script_passes(self):
         script = ROOT / "tools" / "host_consent_matrix.py"
         self.assertTrue(script.is_file())
-        proc = subprocess.run(
-            [sys.executable, str(script)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory() as td:
+            sub_env = {**os.environ, "XDG_STATE_HOME": td}
+            proc = subprocess.run(
+                [sys.executable, str(script)],
+                capture_output=True,
+                text=True,
+                env=sub_env,
+                timeout=30,
+                check=False,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["all_passed"])

@@ -43,6 +43,8 @@ from .receipt import (
 from .schema import (
     BATCH_INJECTION_KEY,
     aggregate_sweep_answers,
+    SENTINEL_MODE_HEX,
+    SENTINEL_MODE_LOCAL_SEMANTIC,
     compile_frozen_pack,
     compile_multi_item_pack,
     compile_sweep_pack,
@@ -327,11 +329,13 @@ def run_v2_recipe(
         effective_state = state
 
     # Pre-compile frozen pack (zero network) so approval digests bind to exact shape_sha256 and cost estimate
+    sentinel_mode = SENTINEL_MODE_LOCAL_SEMANTIC if provider == LAYA_PROVIDER else SENTINEL_MODE_HEX
     compiled = compile_frozen_pack(
         recipe,
         state=effective_state,
         check_code=check_code,
         dynamic_candidates=dynamic_candidates,
+        sentinel_mode=sentinel_mode,
     )
     # Resolve pre-registered verification_contract_id from CalibrationLedger (F-003)
     resolved_contract: dict[str, Any] | None = None
@@ -551,18 +555,27 @@ def run_v2_recipe(
         # STRAT-06: Optional Laya-first local cascade for <=512-token text-only recipes
         if cascade and not has_media and est_tokens <= 512 and provider in CLOUD_ENGINES:
             try:
+                laya_compiled = compile_frozen_pack(
+                    recipe,
+                    state=effective_state,
+                    check_code=check_code,
+                    dynamic_candidates=dynamic_candidates,
+                    sentinel_mode=SENTINEL_MODE_LOCAL_SEMANTIC,
+                )
                 laya_client = LayaV2Adapter(socket_path=laya_socket_path, base=base)
                 laya_res = laya_client.evaluate(
-                    compiled["compiled_state"],
-                    compiled["compiled_questions"],
+                    laya_compiled["compiled_state"],
+                    laya_compiled["compiled_questions"],
                     allow_context=(data_classification != "public"),
                 )
-                laya_verdict = compose_decision(compiled, laya_res["answers"], facts=facts, calibration_status=cal_status)
+                laya_verdict = compose_decision(laya_compiled, laya_res["answers"], facts=facts, calibration_status=cal_status)
                 laya_gp = laya_verdict.get("raw_governing_prob")
                 lo, hi = float(cascade_band[0]), float(cascade_band[1])
                 cascade_legs.append({"provider": LAYA_PROVIDER, "governing_prob": laya_gp, "escalated": False})
                 if isinstance(laya_gp, (int, float)) and (laya_gp < lo or laya_gp > hi):
                     raw_res = laya_res
+                    compiled = laya_compiled
+                    sentinel_mode = SENTINEL_MODE_LOCAL_SEMANTIC
                     provider = LAYA_PROVIDER
                 else:
                     cascade_legs[-1]["escalated"] = True
@@ -723,6 +736,7 @@ def run_v2_recipe(
             recipe,
             state=clean_state,
             dynamic_candidates=dynamic_candidates,
+            sentinel_mode=sentinel_mode,
         )
         cf_state_bytes = len(canonical(cf_compiled["compiled_state"]))
         cf_q_bytes = _conservative_question_token_bytes(cf_compiled["compiled_questions"])

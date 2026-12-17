@@ -589,8 +589,13 @@ def compose_decision(
     twin_configs = compiled_pack.get("twin_configs", {})
     score_configs = compiled_pack.get("score_configs", {})
 
-    # 1. Verify dynamic CHECK CODE sentinels first
-    sentinel_res = verify_sentinels(raw_answers)
+    # 1. Verify dynamic sentinels first (cloud uses 0.90/0.10; local ModernBERT uses 0.80/0.15)
+    sent_cfg = compiled_pack.get("sentinel_thresholds") or {}
+    sentinel_res = verify_sentinels(
+        raw_answers,
+        pos_min=float(sent_cfg.get("pos_min", 0.90)),
+        neg_max=float(sent_cfg.get("neg_max", 0.10)),
+    )
     if not sentinel_res["passed"]:
         return {
             "status": "ABSTAIN_SENTINEL_FAILED",

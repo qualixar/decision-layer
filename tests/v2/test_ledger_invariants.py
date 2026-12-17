@@ -118,6 +118,9 @@ class LedgerAndMoneyPathInvariantTests(unittest.TestCase):
 
             old_gem = os.environ.pop("GEMINI_API_KEY", None)
             old_goo = os.environ.pop("GOOGLE_API_KEY", None)
+            old_dl = os.environ.pop("DECISION_LAYER_GD2_API_KEY", None)
+            old_kc = os.environ.get("DECISION_LAYER_DISABLE_KEYCHAIN")
+            os.environ["DECISION_LAYER_DISABLE_KEYCHAIN"] = "1"
             try:
                 with self.assertRaises(AutoError) as ctx:
                     run_v2_recipe(
@@ -135,6 +138,12 @@ class LedgerAndMoneyPathInvariantTests(unittest.TestCase):
                     os.environ["GEMINI_API_KEY"] = old_gem
                 if old_goo is not None:
                     os.environ["GOOGLE_API_KEY"] = old_goo
+                if old_dl is not None:
+                    os.environ["DECISION_LAYER_GD2_API_KEY"] = old_dl
+                if old_kc is None:
+                    os.environ.pop("DECISION_LAYER_DISABLE_KEYCHAIN", None)
+                else:
+                    os.environ["DECISION_LAYER_DISABLE_KEYCHAIN"] = old_kc
 
             summary = spend.summary()
             self.assertEqual(summary["spent_nano_usd"], 0)

@@ -90,7 +90,7 @@ def _sanitize_candidate(cid: str, name: str, desc: str) -> dict[str, Any] | None
     }
 
 
-def _discover_via_finder_cli(need: str, limit: int, timeout_s: float = 2.5) -> list[dict[str, Any]]:
+def _discover_via_finder_cli(need: str, limit: int, timeout_s: float = 5.0) -> list[dict[str, Any]]:
     """Query an installed local skill finder CLI if present (fail-open)."""
     finder = os.environ.get("DECISION_LAYER_SKILL_FINDER", "").strip()
     if not finder:

@@ -42,7 +42,7 @@ from .outcomes import HumanSelectionResolver, record_resolved_outcome
 from .pack_glue import prepare_recipe_inputs, recipe_requires_media
 from .providers_v2 import CLOUD_ENGINES, resolve_escalation_engine, select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
-from .router import FROZEN_16Q_SHAPE_SHA256, build_route_approval_extra, decide_route
+from .router import FROZEN_16Q_SHAPE_SHA256, ROUTER_VERSION, build_route_approval_extra, decide_route
 from .runner import run_v2_multi_item, run_v2_recipe, run_v2_sweep
 from .runtime_integrity import verify_runtime_manifest
 from .schema import compile_frozen_pack, load_overlay_packs, validate_v2_recipe
@@ -556,7 +556,7 @@ def dispatch_v2(
                 stage1_top = existing_sum.get("stage1_top_id")
                 hs_rec = c_ledger.append_receipt(
                     recipe_id="router.human_selection",
-                    version="2.0.0",
+                    version=ROUTER_VERSION,
                     shape_sha256=FROZEN_16Q_SHAPE_SHA256,
                     provider="human_console",
                     model_requested="human_console",

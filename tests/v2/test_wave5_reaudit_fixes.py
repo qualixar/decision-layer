@@ -372,9 +372,17 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
         model_requested=GD2_MODEL,
         model_served=None,
         verdict={"action": "verify", "raw_action": "ship", "status": "CAPPED_UNCERTIFIED", "governing_prob": None},
+        now=1699999999.0,
     )
     att0 = cal.mint_human_ui_attestation(r_missing["receipt_sha256"], correct=True, observed_outcome="ok")
-    cal.record_outcome(receipt_sha256=r_missing["receipt_sha256"], observed_outcome="ok", correct=True, label_source="human_ui", attestation=att0)
+    cal.record_outcome(
+        receipt_sha256=r_missing["receipt_sha256"],
+        observed_outcome="ok",
+        correct=True,
+        label_source="human_ui",
+        attestation=att0,
+        now=1699999999.0,
+    )
 
     # Seed 250 clean labeled receipts (70/30 split -> ~175 tune, ~75 cert >= 59) with realistic curve
     for i in range(250):
@@ -406,6 +414,7 @@ def test_high_07_high_09_med_06_calibration_excludes_missing_prob_saves_tau_and_
             correct=is_high,
             label_source="human_ui",
             attestation=att,
+            now=1700000000.0 + i,
         )
 
     rep = certify_cell(cal, cid, target_precision=0.95, alpha=0.05, promote=True)
@@ -707,10 +716,11 @@ def test_console_new_v2_routes_bulk_label_laya_and_upload_opt_in(tmp_path: Path)
 
 def test_high_03_launcher_subprocess_handles_events_cleanly(tmp_path: Path) -> None:
     launcher = ROOT / "plugins" / "qualixar-jev-decision-layer" / "scripts" / "launch-agy-hook"
+    sub_env = {**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")}
     # Verify real launcher subprocess on 120 healthy events produces zero false cues
     for i in range(25):
         payload = json.dumps({"event_type": "pre_invocation", "workspace_path": str(tmp_path), "turn": i})
-        proc = subprocess.run([str(launcher)], input=payload, text=True, capture_output=True, timeout=10, check=False)
+        proc = subprocess.run([str(launcher)], input=payload, text=True, capture_output=True, env=sub_env, timeout=10, check=False)
         assert proc.returncode == 0
         parsed = json.loads(proc.stdout.strip() or "{}")
         assert "loop_watch" not in parsed

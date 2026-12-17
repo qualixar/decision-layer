@@ -1335,12 +1335,13 @@ class ClaudeHookHandleTests(unittest.TestCase):
         from jev_auto.claude_hook import handle
 
         for name in ("Stop", "PostToolUse", "PreToolUse", "SubagentStop", "SomethingNew", None):
-            with self.subTest(name=name):
-                seen = []
-                result = handle({"hook_event_name": name, "cwd": "/x"},
-                                 state_loader=lambda _p: seen.append(True) or {"state": "enrolled"})
-                self.assertEqual(result, "")
-                self.assertEqual(seen, [], "state_loader must not run for an unhandled event name")
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+                    seen = []
+                    result = handle({"hook_event_name": name, "cwd": "/x"},
+                                     state_loader=lambda _p: seen.append(True) or {"state": "enrolled"})
+                    self.assertEqual(result, "")
+                    self.assertEqual(seen, [], "state_loader must not run for an unhandled event name")
 
     def test_missing_cwd_field_is_silently_ignored(self):
         """Same proof-of-non-invocation as above, for each way `cwd` can be
@@ -1477,10 +1478,11 @@ class ClaudeHookMainEntryTests(unittest.TestCase):
         import jev_auto.claude_hook as claude_hook
         self.assertGreater(len(cases["oversized"]), claude_hook.MAX_INPUT_BYTES)
         for label, payload in cases.items():
-            with self.subTest(label=label):
-                code, out = self._run_main(payload)
-                self.assertEqual(code, 0)
-                self.assertEqual(out, "")
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                with patch.dict(os.environ, {"XDG_STATE_HOME": td}):
+                    code, out = self._run_main(payload)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(out, "")
 
     def test_prints_the_session_hint_for_a_real_enrolled_workspace(self):
         from jev_auto.settings import make_policy, save_policy

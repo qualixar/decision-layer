@@ -275,22 +275,30 @@ def test_gth_01_active_mcp_elicitation_and_detached_cli_console(tmp_path: Path) 
     img = tmp_path / "shot.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
 
+    state_dir = tmp_path / "xdg_state"
     env = {
         **os.environ,
         "HOME": str(tmp_path),
+        "XDG_STATE_HOME": str(state_dir),
         "DECISION_LAYER_DISABLE_KEYCHAIN": "1",
         "DECISION_CONSOLE_IDLE_SECONDS": "30",
     }
     env.pop("DECISION_CONSOLE_INPROCESS", None)
-    # Write policy into the temp HOME's real home_root()
+    # Write policy into the temp HOME/XDG's real home_root()
     old_home = os.environ.get("HOME")
+    old_xdg = os.environ.get("XDG_STATE_HOME")
     os.environ["HOME"] = str(tmp_path)
+    os.environ["XDG_STATE_HOME"] = str(state_dir)
     try:
         from jev_auto.common import home_root
         cfg = home_root()
     finally:
         if old_home is not None:
             os.environ["HOME"] = old_home
+        if old_xdg is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = old_xdg
     save_user_policy(_policy(tmp_path, media_egress="ask"), cfg)
 
     try:

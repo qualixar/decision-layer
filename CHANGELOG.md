@@ -2,6 +2,17 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-17
+
+Local Laya sentinel reliability for restricted data, test-suite isolation, and enforced v2 module coverage floors. Cloud decision maths (`gemini-decision-2` and `typesafe`) and plugin/marketplace IDs are unchanged so existing installs upgrade without breakage.
+
+### Fixed
+- **Local Laya (`laya-mlx`) sentinel abstains on `restricted` recipes.** ModernBERT-large uses `T = 1.9834` logit softening on `noul` questions and cannot negate random 6-character hex strings (`CHECK CODE: ...`), causing `0/50` text recipes to pass local sentinels. `compile_frozen_pack` now supports `sentinel_mode="local_semantic"` automatically when running on `laya-mlx`, using a dynamic mutually-exclusive natural-language entailment pool with temperature-equivalent thresholds (`pos >= 0.80`, `neg <= 0.15`, corresponding to raw logits `+2.75 / -3.44`) and isolated `shape_sha256` calibration cells. Cloud engines (`gemini-decision-2` and `typesafe`) keep the exact hex `CHECK CODE` sentinel and strict `0.90 / 0.10` thresholds untouched.
+- **Test-suite Keychain isolation.** `tests/v2/test_ledger_invariants.py` (`test_probe_e_pre_send_missing_key_refunds_to_zero`) now disables macOS Keychain lookup during the missing-key check instead of reading a developer's real Keychain entry.
+- **False-positive version-parity flag on receipt schema version.** `jev_auto/v2/mcp_v2.py` now imports `ROUTER_VERSION` from `jev_auto/v2/router.py` for `router.human_selection` receipts instead of hardcoding `"2.0.0"`, keeping `ServerReportsItsOwnVersion` clean across releases.
+- **Deterministic calibration split test.** `tests/v2/test_wave5_reaudit_fixes.py` now pins `now=` on every seeded receipt and outcome in the hash chain, removing the ~1-in-10 wall-clock flake in the 70/30 tune/cert split.
+- **State-directory isolation and v2 coverage floors.** Isolated tests that wrote outside their temporary state roots and recorded line-coverage floors for all `jev_auto/v2/*` modules in `coverage-floor.json` so `tools/coverage_gate.py --check` passes cleanly.
+
 ## [2.0.2] - 2026-12-17
 
 One product, one catalog, three decision engines. The decision maths, calibration and thresholds are unchanged.
