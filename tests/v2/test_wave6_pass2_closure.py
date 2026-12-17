@@ -398,8 +398,8 @@ def test_gth_04_weekly_media_smoke_cli_and_install_agent(tmp_path: Path) -> None
     agents_dir = tmp_path / "LaunchAgents"
     assert cli_v2_main(["canary", "install-media-agent", "--qdecide-path", "/usr/local/bin/qdecide", "--launch-agents-dir", str(agents_dir)]) == 0
     plist = (agents_dir / "ai.qualixar.decision-layer.media-smoke.plist").read_text(encoding="utf-8")
-    assert "run-media" in plist and "/usr/local/bin/qdecide" in plist
-    assert cli_v2_main(["canary", "run-media", "--mode", "stub", "--base", str(tmp_path)]) == 0
-    cal = CalibrationLedger(tmp_path / "v2_calibration_ledger.sqlite3")
-    hist = cal.list_canary_history("media-smoke-weekly")
-    assert len(hist) == 1 and hist[0]["drifted"] is False
+    assert "run-media" in plist and "/usr/local/bin/qdecide" in plist and "<string>live</string>" in plist
+    # Stub mode runs cleanly from packaged jev_auto.v2.media_harness with ZERO DB creation
+    absent_base = tmp_path / "absent_stub_state"
+    assert cli_v2_main(["canary", "run-media", "--mode", "stub", "--base", str(absent_base)]) == 0
+    assert not (absent_base / "v2_calibration_ledger.sqlite3").exists()

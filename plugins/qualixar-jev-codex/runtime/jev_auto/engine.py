@@ -323,9 +323,11 @@ class Engine:
             media_mat_in=prepared['materialize_media_parts']
             pre_gates_in=prepared['gates_run']
         else:
+            if req.get('media_parts') is not None:
+                raise AutoError('MEDIA_RAW_PARTS_DISALLOWED_ON_IPC')
             state_in=req.get('state')
             facts_in=req.get('facts')
-            media_parts_in=req.get('media_parts')
+            media_parts_in=None
             media_meta_in=req.get('media_metadata')
             media_desc_in=None
             media_mat_in=None

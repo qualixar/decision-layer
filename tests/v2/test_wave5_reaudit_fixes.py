@@ -469,7 +469,7 @@ def test_crit_05_broker_test_evidence_hook_and_cli_test_run(tmp_path: Path) -> N
         rows = c.execute("SELECT evidence_hash, exit_code FROM broker_test_evidence").fetchall()
     assert len(rows) == 0
 
-    # 2. qdecide test-run executes a real command inside the broker boundary and binds HMAC evidence to exact receipt
+    # 2. qdecide test-run executes a pre-bound verification contract inside the broker boundary
     rec = cal.append_receipt(
         recipe_id="engineering.ship-readiness-gate",
         version="2.0.0",
@@ -478,6 +478,10 @@ def test_crit_05_broker_test_evidence_hook_and_cli_test_run(tmp_path: Path) -> N
         model_requested=GD2_MODEL,
         model_served=None,
         verdict={"action": "verify", "raw_action": "ship", "status": "DECIDED", "governing_prob": 0.92},
+        verification_contract={
+            "command_argv": [sys.executable, "-c", "print('broker-ok')"],
+            "expected_exit_code": 0,
+        },
     )
     rc = cli_v2_main([
         "test-run", "--base", str(tmp_path), "--receipt", rec["receipt_sha256"],

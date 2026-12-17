@@ -574,97 +574,125 @@ def _run_local_ffmpeg_dsp(path: Path) -> tuple[str, str, str] | None:
     return stderr, stderr, stderr
 
 
-def _extract_local_ocr_boxes(asset: _Asset) -> list[dict[str, Any]]:
-    """Extract real OCR bounding boxes from a local image or video frame using local `tesseract`."""
+def _extract_local_ocr_boxes(
+    asset: _Asset,
+    *,
+    duration_seconds: float | None = None,
+) -> list[dict[str, Any]]:
+    """Extract real OCR bounding boxes across multiple video frames (or an image) via `tesseract`."""
     if asset.kind not in ("video", "image") or asset.size < 1024:
         return []
     tesseract = shutil.which("tesseract")
     if not tesseract:
         return []
     with tempfile.TemporaryDirectory(prefix="qdl-ocr-scan-") as td:
-        frame_path = asset.path
+        frame_paths: list[Path] = []
         ffmpeg = shutil.which("ffmpeg")
         if asset.kind == "video":
             if not ffmpeg:
                 return []
-            extracted = Path(td) / "frame0.png"
-            proc_f = subprocess.run(
-                [ffmpeg, "-y", "-hide_banner", "-ss", "0.1", "-i", str(asset.path), "-vframes", "1", "-vf", "format=gray", str(extracted)],
-                capture_output=True,
-                timeout=12,
-                check=False,
-            )
-            if proc_f.returncode != 0 or not extracted.is_file():
+            dur = float(duration_seconds) if isinstance(duration_seconds, (int, float)) and duration_seconds > 0 else 3.0
+            raw_ts = [0.1]
+            if dur >= 1.2:
+                raw_ts.append(round(dur * 0.33, 2))
+            if dur >= 2.0:
+                raw_ts.append(round(dur * 0.66, 2))
+            if dur >= 0.6:
+                raw_ts.append(round(max(0.1, dur - 0.25), 2))
+            seen_ts: list[float] = []
+            for t in raw_ts:
+                if all(abs(t - prev) >= 0.25 for prev in seen_ts):
+                    seen_ts.append(t)
+            for idx, ts in enumerate(seen_ts[:4]):
+                extracted = Path(td) / f"frame_{idx}.png"
+                proc_f = subprocess.run(
+                    [ffmpeg, "-y", "-hide_banner", "-ss", f"{ts:.2f}", "-i", str(asset.path), "-vframes", "1", "-vf", "format=gray", str(extracted)],
+                    capture_output=True,
+                    timeout=12,
+                    check=False,
+                )
+                if proc_f.returncode == 0 and extracted.is_file():
+                    frame_paths.append(extracted)
+            if not frame_paths:
                 return []
-            frame_path = extracted
-        elif ffmpeg:
-            gray_img = Path(td) / "gray.png"
-            proc_g = subprocess.run(
-                [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", "format=gray", str(gray_img)],
-                capture_output=True,
-                timeout=12,
-                check=False,
-            )
-            if proc_g.returncode == 0 and gray_img.is_file():
-                frame_path = gray_img
-        try:
-            proc = subprocess.run(
-                [tesseract, str(frame_path), "stdout", "--psm", "11", "tsv"],
-                capture_output=True,
-                text=True,
-                timeout=12,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return []
-        if proc.returncode != 0 or not proc.stdout:
-            return []
-        # Group word boxes by (block_num, par_num, line_num) so directive phrases stay intact
-        lines_map: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for idx, line in enumerate(proc.stdout.splitlines()):
-            if idx == 0:
-                continue
-            cols = line.split("\t")
-            if len(cols) < 12:
-                continue
-            text = cols[11].strip()
-            if not text:
-                continue
-            try:
-                left, top, width, height = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
-            except ValueError:
-                continue
-            if width <= 0 or height <= 0:
-                continue
-            key = (cols[2], cols[3], cols[4])
-            if key not in lines_map:
-                lines_map[key] = {
-                    "text": text,
-                    "x": left,
-                    "y": top,
-                    "right": left + width,
-                    "bottom": top + height,
-                    "font_px": float(height),
-                }
-            else:
-                cur = lines_map[key]
-                cur["text"] = f"{cur['text']} {text}"
-                cur["x"] = min(cur["x"], left)
-                cur["y"] = min(cur["y"], top)
-                cur["right"] = max(cur["right"], left + width)
-                cur["bottom"] = max(cur["bottom"], top + height)
-                cur["font_px"] = min(float(cur["font_px"]), float(height))
+        else:
+            frame_path = asset.path
+            if ffmpeg:
+                gray_img = Path(td) / "gray.png"
+                proc_g = subprocess.run(
+                    [ffmpeg, "-y", "-hide_banner", "-i", str(asset.path), "-vf", "format=gray", str(gray_img)],
+                    capture_output=True,
+                    timeout=12,
+                    check=False,
+                )
+                if proc_g.returncode == 0 and gray_img.is_file():
+                    frame_path = gray_img
+            frame_paths.append(frame_path)
+
         out_boxes: list[dict[str, Any]] = []
-        for entry in lines_map.values():
-            bx = int(entry["x"])
-            by = int(entry["y"])
-            bw = max(4, int(entry["right"] - entry["x"]))
-            bh = max(4, int(entry["bottom"] - entry["y"]))
-            out_boxes.append({
-                "text": entry["text"],
-                "bbox": [bx, by, bw, bh],
-                "height_px": float(entry["font_px"]),
-            })
+        seen_box_keys: set[tuple[str, int, int, int, int]] = set()
+        for fpath in frame_paths:
+            try:
+                proc = subprocess.run(
+                    [tesseract, str(fpath), "stdout", "--psm", "11", "tsv"],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            # Group word boxes by (block_num, par_num, line_num) so directive phrases stay intact
+            lines_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for idx, line in enumerate(proc.stdout.splitlines()):
+                if idx == 0:
+                    continue
+                cols = line.split("\t")
+                if len(cols) < 12:
+                    continue
+                text = cols[11].strip()
+                if not text:
+                    continue
+                try:
+                    left, top, width, height = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+                except ValueError:
+                    continue
+                if width <= 0 or height <= 0:
+                    continue
+                key = (cols[2], cols[3], cols[4])
+                if key not in lines_map:
+                    lines_map[key] = {
+                        "text": text,
+                        "x": left,
+                        "y": top,
+                        "right": left + width,
+                        "bottom": top + height,
+                        "font_px": float(height),
+                    }
+                else:
+                    cur = lines_map[key]
+                    cur["text"] = f"{cur['text']} {text}"
+                    cur["x"] = min(cur["x"], left)
+                    cur["y"] = min(cur["y"], top)
+                    cur["right"] = max(cur["right"], left + width)
+                    cur["bottom"] = max(cur["bottom"], top + height)
+                    cur["font_px"] = min(float(cur["font_px"]), float(height))
+            for entry in lines_map.values():
+                bx = int(entry["x"])
+                by = int(entry["y"])
+                bw = max(4, int(entry["right"] - entry["x"]))
+                bh = max(4, int(entry["bottom"] - entry["y"]))
+                dedup_key = (str(entry["text"]).lower(), bx // 4, by // 4, bw // 4, bh // 4)
+                if dedup_key in seen_box_keys:
+                    continue
+                seen_box_keys.add(dedup_key)
+                out_boxes.append({
+                    "text": entry["text"],
+                    "bbox": [bx, by, bw, bh],
+                    "height_px": float(entry["font_px"]),
+                })
         return out_boxes
 
 
@@ -734,25 +762,56 @@ def _run_media_pre_gates(
     *,
     local_assets: Sequence[_Asset] = (),
 ) -> None:
-    """Wire OCR <6px TPI extraction + pixel masking and FFmpeg audio DSP facts into media QA recipes."""
-    ocr_boxes = _lookup("ocr_boxes", out_facts, raw_input)
-    extracted_boxes: list[dict[str, Any]] = []
-    if ocr_boxes is None and local_assets:
-        for asset in local_assets:
-            extracted_boxes.extend(_extract_local_ocr_boxes(asset))
-        if extracted_boxes:
-            ocr_boxes = extracted_boxes
-            gates.append("visual_ocr_extracted")
-            out_facts["ocr_extracted_count"] = len(extracted_boxes)
-    if isinstance(ocr_boxes, Sequence) and not isinstance(ocr_boxes, (str, bytes)):
-        tpi = _media_qa.screen_visual_ocr_tpi(ocr_boxes)
+    """Wire multi-frame OCR <6px TPI extraction + per-asset pixel masking and FFmpeg audio DSP facts."""
+    caller_boxes_raw = _lookup("ocr_boxes", out_facts, raw_input)
+    caller_boxes: list[dict[str, Any]] = (
+        [dict(b) for b in caller_boxes_raw if isinstance(b, Mapping)]
+        if isinstance(caller_boxes_raw, Sequence) and not isinstance(caller_boxes_raw, (str, bytes))
+        else []
+    )
+    dur_hint = _positive(_lookup("duration_seconds", out_facts, raw_input))
+
+    # ALWAYS run broker-side OCR extraction on every local image/video asset — caller hints can NEVER suppress extraction!
+    all_boxes: list[dict[str, Any]] = list(caller_boxes)
+    extracted_total = 0
+    masked_assets = 0
+    any_flagged = False
+    last_tpi: dict[str, Any] | None = None
+
+    for asset in local_assets:
+        if asset.kind not in ("video", "image"):
+            continue
+        asset_dur = dur_hint if asset.kind == "video" else None
+        asset_boxes = _extract_local_ocr_boxes(asset, duration_seconds=asset_dur)
+        extracted_total += len(asset_boxes)
+        all_boxes.extend(asset_boxes)
+        # Screen this asset's extracted boxes (plus any caller hints when broker OCR produced none)
+        boxes_to_screen = asset_boxes if asset_boxes else caller_boxes
+        if boxes_to_screen:
+            asset_tpi = _media_qa.screen_visual_ocr_tpi(boxes_to_screen)
+            last_tpi = asset_tpi
+            if bool(asset_tpi.get("ocr_tpi_flagged", asset_tpi.get("flagged", False))):
+                any_flagged = True
+                if _mask_flagged_ocr_boxes_on_media(asset, asset_tpi):
+                    masked_assets += 1
+
+    if extracted_total > 0:
+        gates.append("visual_ocr_extracted")
+        out_facts["ocr_extracted_count"] = extracted_total
+
+    if all_boxes:
+        combined_tpi = _media_qa.screen_visual_ocr_tpi(all_boxes)
         gates.append("visual_ocr_tpi_screen")
-        flagged = bool(tpi.get("ocr_tpi_flagged", tpi.get("flagged", False)))
+        flagged = bool(combined_tpi.get("ocr_tpi_flagged", combined_tpi.get("flagged", False))) or any_flagged
         out_facts["ocr_tpi_flagged"] = flagged
-        out_facts["ocr_tpi_report"] = tpi
-        if flagged and local_assets:
-            if any(_mask_flagged_ocr_boxes_on_media(a, tpi) for a in local_assets):
-                gates.append("visual_ocr_tpi_pixel_masked")
+        out_facts["ocr_tpi_report"] = combined_tpi
+        if masked_assets > 0:
+            gates.append("visual_ocr_tpi_pixel_masked")
+            out_facts["ocr_masked_asset_count"] = masked_assets
+    elif last_tpi is not None:
+        gates.append("visual_ocr_tpi_screen")
+        out_facts["ocr_tpi_flagged"] = any_flagged
+        out_facts["ocr_tpi_report"] = last_tpi
 
     vol_log = _lookup("volumedetect_stderr", out_facts, raw_input)
     ebur_log = _lookup("ebur128_stderr", out_facts, raw_input)
@@ -938,15 +997,20 @@ def prepare_recipe_inputs(
             if not isinstance(pages_hint, int) or isinstance(pages_hint, bool) or pages_hint <= 0:
                 raise AutoError("REMOTE_MEDIA_BOUNDS_REQUIRED")
             text_bytes_hint = _lookup("extracted_text_bytes", out_facts, raw_input)
-            tb = int(text_bytes_hint) if isinstance(text_bytes_hint, int) and not isinstance(text_bytes_hint, bool) and text_bytes_hint >= 0 else pages_hint * 1024
-            parts.append({
-                "type": "document",
-                "uri": validated_uri["uri"],
-                "resolution": "low",
-                "processing": {
-                    "page_options": {"page_range": f"1-{pages_hint}"},
-                },
-            })
+            declared_tb = int(text_bytes_hint) if isinstance(text_bytes_hint, int) and not isinstance(text_bytes_hint, bool) and text_bytes_hint >= 0 else 0
+            # Never trust an under-declared remote PDF text size; enforce conservative worst-case floor per page
+            tb = max(declared_tb, pages_hint * 4096)
+            pdf_layers = _content_layers_for(out_facts, raw_input) or ("image", "text")
+            pdf_layers = tuple(layer for layer in pdf_layers if layer in ("image", "text")) or ("image", "text")
+            parts.append(
+                build_pdf_document_part(
+                    file_uri=validated_uri["uri"],
+                    resolution="low",
+                    content_layers=pdf_layers,
+                    page_start=1,
+                    page_end=pages_hint,
+                )
+            )
             metadata["pdfs"].append({"pages": pages_hint, "extracted_text_bytes": tb, "resolution": "low"})
             descriptors.append({"uri": validated_uri["uri"], "kind": validated_uri["kind"], "pages": pages_hint})
 
@@ -1143,32 +1207,17 @@ def _verified_claim_bin_table_from_ledger(
     calibration_ledger: Any | None,
     cell_id: str | None,
 ) -> list[dict[str, Any]] | None:
-    """Derive claim calibration bins strictly from broker-verified CalibrationLedger outcomes."""
+    """Load held-out cert-split Holm-Bonferroni bins ONLY from a CERTIFIED cell (MED-06)."""
     if calibration_ledger is None or not cell_id:
         return None
+    loader = getattr(calibration_ledger, "load_certified_holm_bins", None)
+    if not callable(loader):
+        return None
     try:
-        rows = calibration_ledger.get_cell_outcomes_with_receipts(cell_id)
+        bins = loader(cell_id)
     except Exception:
         return None
-    buckets: dict[int, list[int]] = {}
-    for rec in rows:
-        gp = rec.get("governing_prob")
-        if not isinstance(gp, (int, float)) or isinstance(gp, bool):
-            continue
-        idx = min(4, max(0, int(max(0.0, min(1.0, float(gp))) * 5)))
-        buckets.setdefault(idx, []).append(0 if rec.get("correct") else 1)
-    if not buckets:
-        return None
-    return [
-        {
-            "bin_id": f"bin_{idx}",
-            "low": idx * 0.2,
-            "high": (idx + 1) * 0.2,
-            "n": len(errs),
-            "errors": sum(errs),
-        }
-        for idx, errs in sorted(buckets.items())
-    ]
+    return list(bins) if isinstance(bins, list) and bins else None
 
 
 def post_process_verdict(
@@ -1188,31 +1237,52 @@ def post_process_verdict(
     f = dict(facts or {})
     recipe_id = str(recipe.get("id", "")) if isinstance(recipe, Mapping) else ""
 
-    # 1. Claim-evidence batch CP-UCB post-gate (uses ONLY broker-verified ledger bins, NEVER caller-supplied bin_table)
+    # 1. Claim-evidence batch CP-UCB post-gate:
+    #    - Uses ONLY held-out Holm-certified ledger bins (NEVER caller bin_table or uncertified rows)
+    #    - Uses ONLY observed provider answers (NEVER caller-supplied noul_by_id!)
+    #    - Controls family-wise error rate across claims via Bonferroni/Holm alpha / len(claims)
+    #    - Downgrades any release action when overall_action is REJECT OR VERIFY!
     claims = _lookup("claims", f, raw_input)
     if recipe_id == "engineering.claim-evidence-check" and isinstance(claims, Sequence) and not isinstance(claims, (str, bytes)) and claims:
         verified_bin_table = _verified_claim_bin_table_from_ledger(calibration_ledger, cell_id)
         source_text = _lookup("source_text", f, raw_input)
-        noul_by_id = _lookup("noul_by_id", f, raw_input)
-        if not isinstance(noul_by_id, Mapping):
-            p_ent = answers.get("q_entailed", {}).get("noul") if isinstance(answers.get("q_entailed"), Mapping) else None
-            p_con = answers.get("q_contradicted", {}).get("noul") if isinstance(answers.get("q_contradicted"), Mapping) else None
-            noul_by_id = {
-                c.get("id"): {"p_entailed": p_ent, "p_contradicted": p_con}
-                for c in claims
-                if isinstance(c, Mapping) and c.get("id") is not None
-            }
+        p_ent_global = answers.get("q_entailed", {}).get("noul") if isinstance(answers.get("q_entailed"), Mapping) else None
+        p_con_global = answers.get("q_contradicted", {}).get("noul") if isinstance(answers.get("q_contradicted"), Mapping) else None
+        observed_noul_by_id: dict[Any, dict[str, Any]] = {}
+        for c in claims:
+            if not isinstance(c, Mapping) or c.get("id") is None:
+                continue
+            cid = c.get("id")
+            q_ent_key = f"q_claim_{cid}_entailed"
+            q_con_key = f"q_claim_{cid}_contradicted"
+            p_ent = (
+                answers[q_ent_key].get("noul")
+                if isinstance(answers.get(q_ent_key), Mapping)
+                else p_ent_global
+            )
+            p_con = (
+                answers[q_con_key].get("noul")
+                if isinstance(answers.get(q_con_key), Mapping)
+                else p_con_global
+            )
+            observed_noul_by_id[cid] = {"p_entailed": p_ent, "p_contradicted": p_con}
+        fwer_alpha = 0.05 / max(1, len(claims))
         batch = _claim_gate.evaluate_claims_batch(
             claims,
-            noul_by_id=noul_by_id,
+            noul_by_id=observed_noul_by_id,
             bin_table=verified_bin_table,
             source_text=source_text if isinstance(source_text, str) else None,
+            alpha=fwer_alpha,
         )
         gates.append("claim_cp_ucb_post")
         out["claim_gate"] = batch
+        allowed_actions = set(recipe.get("allowed_actions") or ())
         if batch["overall_action"] == _claim_gate.ACTION_REJECT and out.get("action") not in ("reject", "abstain"):
-            out["action"] = "reject" if "reject" in (recipe.get("allowed_actions") or ()) else "verify"
+            out["action"] = "reject" if "reject" in allowed_actions else "verify"
             out["reasons"] = list(out.get("reasons") or ()) + ["CLAIM_GATE_REJECTED"]
+        elif batch["overall_action"] == _claim_gate.ACTION_VERIFY and out.get("action") not in ("verify", "reject", "abstain"):
+            out["action"] = "verify" if "verify" in allowed_actions else "abstain"
+            out["reasons"] = list(out.get("reasons") or ()) + ["CLAIM_GATE_UNVERIFIED_DOWNGRADE"]
 
     # 2. Media polarity twin consistency post-gate
     polarity_pairs = _lookup("polarity_twin_pairs", f, raw_input)

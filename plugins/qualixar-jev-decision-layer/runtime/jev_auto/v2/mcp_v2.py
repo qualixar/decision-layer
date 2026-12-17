@@ -12,11 +12,14 @@ and self-tests belong in the CLI (`qdecide`), not the LLM tool budget.
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
 import re
+import select
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -37,7 +40,7 @@ from .media import validate_media_path
 from .pack_glue import prepare_recipe_inputs, recipe_requires_media
 from .providers_v2 import select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
-from .router import decide_route
+from .router import FROZEN_16Q_SHAPE_SHA256, build_route_approval_extra, decide_route
 from .runner import run_v2_multi_item, run_v2_recipe
 from .schema import compile_frozen_pack, load_overlay_packs, validate_v2_recipe
 from .user_policy import (
@@ -120,6 +123,10 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
             "description": {"type": "string", "minLength": 1, "maxLength": 300},
             "required_args": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}},
             "companion_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+            "args_schema": {"type": "object"},
+            "action_class": {"type": "string", "maxLength": 64},
+            "risk_level": {"type": "string", "maxLength": 32},
+            "side_effects": {"type": "array", "items": {"type": "string", "maxLength": 64}},
         },
         "required": ["id", "description"],
         "additionalProperties": False,
@@ -172,6 +179,7 @@ def v2_tool_definitions() -> list[dict[str, Any]]:
                     "workspace_path": wp,
                     "untrusted_content": {"type": ["string", "object", "array"]},
                     "trusted_state_only": {"type": ["string", "object", "array"]},
+                    "verification_contract": {"type": "object"},
                     "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
                 },
                 "required": ["recipe", "input"],
@@ -451,31 +459,13 @@ def dispatch_v2(
         req_approval_id = clean.get("approval_id")
         provided_args = dict(clean.get("provided_args") or {})
         route_data_class = clean.get("data_classification", default_class)
-        route_policy_fp = digest({
-            "enabled": eff_policy.get("enabled"),
-            "cloud_providers_enabled": sorted(str(p) for p in eff_policy.get("cloud_providers_enabled", ())),
-            "monthly_cap_usd": eff_policy.get("monthly_cap_usd"),
-        })
-        from .router import FROZEN_16Q_SHAPE_SHA256
-        route_candidates_sig = digest(
-            sorted(
-                (
-                    str(c.get("id", "")),
-                    str(c.get("description", "")),
-                    tuple(sorted(str(a) for a in (c.get("required_args") or ()))),
-                    digest(c.get("args_schema")) if c.get("args_schema") is not None else "",
-                )
-                for c in clean["candidates"]
-                if isinstance(c, Mapping)
-            )
+        route_bound_extra = build_route_approval_extra(
+            clean["need"],
+            clean["candidates"],
+            provided_args=provided_args,
+            context_summary=clean.get("context_summary"),
+            policy=eff_policy,
         )
-        route_bound_extra = {
-            "need_sha256": digest(clean["need"]),
-            "candidates_sha256": route_candidates_sig,
-            "provided_args_sha256": digest(provided_args),
-            "context_sha256": digest(clean.get("context_summary") or ""),
-            "policy_fingerprint": route_policy_fp,
-        }
         route_choice_digest = compute_request_digest(
             kind="shortlist",
             recipe_id="router.frozen16q",
@@ -831,6 +821,7 @@ def dispatch_v2(
         console_base_url=console_base_url,
         laya_socket_path=laya_socket_path,
         pre_gates=prepared.get("gates_run") or (),
+        verification_contract=clean.get("verification_contract"),
     )
     return _compact_run_result(res)
 
@@ -847,8 +838,96 @@ def _drain_oversized_line(stream) -> bool:
     return False
 
 
+_DEFAULT_ELICITATION_TIMEOUT_S = 30.0
+_MAX_MCP_LINE_BYTES = 512_000
+
+
+class _FramedStdioReader:
+    """Non-buffering line reader supporting select()-based deadlines with zero lost frames."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+        self._buf = bytearray()
+        self._eof = False
+        try:
+            self._fd: int | None = int(stream.fileno())
+        except Exception:
+            self._fd = None
+
+    def _pop_line(self) -> tuple[bytes | None, bool]:
+        """Return `(line, oversized)` if a complete line (or EOF remainder) is buffered."""
+        nl = self._buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._buf[: nl + 1])
+            del self._buf[: nl + 1]
+            return line, len(line) > _MAX_MCP_LINE_BYTES
+        if len(self._buf) > _MAX_MCP_LINE_BYTES:
+            oversized_head = bytes(self._buf[: _MAX_MCP_LINE_BYTES + 1])
+            self._buf.clear()
+            return oversized_head, True
+        if self._eof and self._buf:
+            line = bytes(self._buf)
+            self._buf.clear()
+            return line, len(line) > _MAX_MCP_LINE_BYTES
+        return None, False
+
+    def read_line(self, *, timeout: float | None = None) -> tuple[bytes | None, bool, bool]:
+        """Read one newline-delimited frame.
+
+        Returns `(line, oversized, timed_out)`.
+        """
+        line, over = self._pop_line()
+        if line is not None:
+            return line, over, False
+        if self._eof:
+            return None, False, False
+        if self._fd is None:
+            raw = self._stream.readline(_MAX_MCP_LINE_BYTES + 1)
+            if not raw:
+                self._eof = True
+                return None, False, False
+            return raw, len(raw) > _MAX_MCP_LINE_BYTES, False
+
+        deadline = (time.monotonic() + max(0.0, float(timeout))) if timeout is not None else None
+        while True:
+            wait: float | None = None
+            if deadline is not None:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    return None, False, True
+            try:
+                ready, _, _ = select.select([self._fd], [], [], wait)
+            except (InterruptedError, OSError):
+                ready = []
+            if not ready:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, False, True
+                continue
+            chunk = os.read(self._fd, 65_536)
+            if not chunk:
+                self._eof = True
+                line, over = self._pop_line()
+                return line, over, False
+            self._buf.extend(chunk)
+            line, over = self._pop_line()
+            if line is not None:
+                return line, over, False
+
+
+def _elicitation_timeout_seconds() -> float:
+    raw = os.environ.get("DECISION_LAYER_ELICITATION_TIMEOUT_S")
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                return max(0.05, min(300.0, val))
+        except ValueError:
+            pass
+    return _DEFAULT_ELICITATION_TIMEOUT_S
+
+
 def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
-    """Stdio JSON-RPC 2.0 MCP server loop for the lean 3-tool v2 surface."""
+    """Stdio JSON-RPC 2.0 MCP server loop with multiplexed elicitation & deadlines."""
     chosen = (profile or os.environ.get("DECISION_LAYER_MCP_PROFILE") or "v2").strip().lower()
     if chosen not in MCP_PROFILES:
         raise AutoError("MCP_PROFILE_INVALID")
@@ -859,32 +938,27 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
 
     initialized = False
     client_elicitation = False
-    while True:
-        line = sys.stdin.buffer.readline(512_001)
-        if not line:
-            break
-        rid = None
-        synchronized = True
+    reader = _FramedStdioReader(sys.stdin.buffer)
+    pending_requests: collections.deque[dict[str, Any]] = collections.deque()
+
+    def _send(obj: Mapping[str, Any]) -> None:
+        print(canonical(obj).decode(), flush=True)
+
+    def _handle_non_tool(req: Mapping[str, Any]) -> bool:
+        """Handle control/read JSON-RPC methods immediately; return True if handled."""
+        nonlocal initialized, client_elicitation
+        rid = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+        if not isinstance(params, dict):
+            _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "MCP_PARAMS"}})
+            return True
         try:
-            if len(line) > 512_000:
-                if not line.endswith(b"\n"):
-                    synchronized = _drain_oversized_line(sys.stdin.buffer)
-                raise AutoError("MCP_MESSAGE_SIZE")
-            req = decode(line)
-            if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
-                raise AutoError("MCP_REQUEST")
-            if "id" not in req:
-                continue
-            rid = req["id"]
-            method = req.get("method")
-            params = req.get("params") or {}
-            if not isinstance(params, dict):
-                raise AutoError("MCP_PARAMS")
             if method == "initialize":
                 proto = params.get("protocolVersion")
                 client_elicitation = supports_elicitation(params.get("capabilities"))
                 initialized = True
-                result = {
+                result: Any = {
                     "protocolVersion": proto if proto in MCP_VERSIONS else MCP_VERSIONS[0],
                     "serverInfo": {"name": "qualixar-decision-layer", "version": __version__},
                     "capabilities": {
@@ -939,95 +1013,158 @@ def serve_v2(*, profile: str | None = None, base: Path | None = None) -> None:
                     ]
                 }
             elif method == "tools/call":
-                try:
-                    output = dispatch_v2(
-                        params.get("name", ""),
-                        params.get("arguments", {}),
-                        profile=chosen,
-                        legacy=legacy,
-                        base=base,
-                    )
-                    if client_elicitation and output.get("approval_id"):
-                        store = ApprovalStore(resolve_approvals_db_path(base))
-                        row = store.get_approval(str(output["approval_id"]))
-                        if row is not None:
-                            elicit_payload = build_elicitation_request(row)
-                            if os.environ.get("DECISION_LAYER_MCP_DISABLE_ELICITATION") != "1":
-                                elicit_id = f"elicit-{row['approval_id']}"
-                                print(
-                                    canonical({
-                                        "jsonrpc": "2.0",
-                                        "id": elicit_id,
-                                        "method": elicit_payload["method"],
-                                        "params": elicit_payload["params"],
-                                    }).decode(),
-                                    flush=True,
-                                )
-                                reply_line = sys.stdin.buffer.readline(512_001)
-                                if reply_line:
-                                    try:
-                                        elicit_resp = decode(reply_line)
-                                        if isinstance(elicit_resp, Mapping) and elicit_resp.get("id") == elicit_id:
-                                            el_res = elicit_resp.get("result")
-                                            output = {**output, "elicitation_response": el_res}
-                                            if (
-                                                isinstance(el_res, Mapping)
-                                                and el_res.get("action") == "accept"
-                                                and isinstance(el_res.get("content"), Mapping)
-                                            ):
-                                                content_map = el_res["content"]
-                                                kind = str(row.get("kind", ""))
-                                                try:
-                                                    if kind == "shortlist" and content_map.get("selected_id"):
-                                                        store.grant_approval(
-                                                            row["approval_id"],
-                                                            "shortlist_pick",
-                                                            payload={"selected_id": str(content_map["selected_id"])},
-                                                        )
-                                                        output = {**output, "elicitation_granted": True}
-                                                    elif kind == "must_ask" and content_map:
-                                                        store.grant_approval(
-                                                            row["approval_id"],
-                                                            "must_ask_args",
-                                                            payload={"args": dict(content_map)},
-                                                        )
-                                                        output = {**output, "elicitation_granted": True}
-                                                    elif content_map.get("decision") in (
-                                                        "allow_once",
-                                                        "always_folder_provider",
-                                                        "deny",
-                                                    ):
-                                                        store.grant_approval(
-                                                            row["approval_id"],
-                                                            str(content_map["decision"]),
-                                                        )
-                                                        output = {
-                                                            **output,
-                                                            "elicitation_granted": content_map["decision"] != "deny",
-                                                        }
-                                                except AutoError:
-                                                    pass
-                                    except Exception:
-                                        pass
-                            output = {**output, "elicitation_hint": elicit_payload}
-                    result = {"content": [{"type": "text", "text": canonical(output).decode()}], "isError": False}
-                except Exception as err:
-                    safe = str(err) if isinstance(err, AutoError) else "DECISION_TOOL_UNAVAILABLE"
-                    content = [{"type": "text", "text": safe}]
-                    if safe in _V2_HINTS:
-                        content.append({"type": "text", "text": "Hint: " + _V2_HINTS[safe]})
-                    result = {"content": content, "isError": True}
+                return False
             else:
-                print(
-                    json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}}),
-                    flush=True,
-                )
-                continue
-            out = {"jsonrpc": "2.0", "id": rid, "result": result}
+                _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found"}})
+                return True
+            _send({"jsonrpc": "2.0", "id": rid, "result": result})
+            return True
         except AutoError as err:
-            out = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(err)}}
+            _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": str(err)}})
+            return True
         except Exception:
-            out = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}}
-        print(canonical(out).decode(), flush=True)
-        if not synchronized:
-            break
+            _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": "Internal error"}})
+            return True
+
+    def _await_elicitation_reply(elicit_id: str, timeout_s: float) -> Mapping[str, Any] | None:
+        """Multiplex incoming MCP traffic until `elicit_id` reply arrives or deadline expires."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": elicit_id, "reason": "ELICITATION_TIMEOUT"},
+                })
+                return None
+            line, oversized, timed_out = reader.read_line(timeout=rem)
+            if timed_out:
+                _send({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": elicit_id, "reason": "ELICITATION_TIMEOUT"},
+                })
+                return None
+            if line is None:
+                return None
+            if oversized:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": "MCP_MESSAGE_SIZE"}})
+                continue
+            try:
+                msg = decode(line)
+            except Exception:
+                continue
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                continue
+            if "method" not in msg and msg.get("id") == elicit_id:
+                return msg
+            if "id" not in msg:
+                continue
+            if "method" in msg:
+                if not _handle_non_tool(msg):
+                    pending_requests.append(msg)
+
+    while True:
+        if pending_requests:
+            req = pending_requests.popleft()
+        else:
+            line, oversized, _ = reader.read_line(timeout=None)
+            if line is None:
+                break
+            if oversized:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": "MCP_MESSAGE_SIZE"}})
+                continue
+            try:
+                req = decode(line)
+                if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
+                    raise AutoError("MCP_REQUEST")
+            except AutoError as err:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": str(err)}})
+                continue
+            except Exception:
+                _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32603, "message": "Internal error"}})
+                continue
+
+        if "id" not in req:
+            continue
+        if "method" not in req:
+            continue
+        if _handle_non_tool(req):
+            continue
+
+        rid = req["id"]
+        params = req.get("params") or {}
+        try:
+            output = dispatch_v2(
+                params.get("name", ""),
+                params.get("arguments", {}),
+                profile=chosen,
+                legacy=legacy,
+                base=base,
+            )
+            if client_elicitation and output.get("approval_id"):
+                store = ApprovalStore(resolve_approvals_db_path(base))
+                row = store.get_approval(str(output["approval_id"]))
+                if row is not None:
+                    elicit_payload = build_elicitation_request(row)
+                    if os.environ.get("DECISION_LAYER_MCP_DISABLE_ELICITATION") != "1":
+                        elicit_id = f"elicit-{row['approval_id']}"
+                        _send({
+                            "jsonrpc": "2.0",
+                            "id": elicit_id,
+                            "method": elicit_payload["method"],
+                            "params": elicit_payload["params"],
+                        })
+                        elicit_resp = _await_elicitation_reply(elicit_id, _elicitation_timeout_seconds())
+                        if elicit_resp is None:
+                            output = {**output, "elicitation_timed_out": True}
+                        else:
+                            el_res = elicit_resp.get("result")
+                            output = {**output, "elicitation_response": el_res}
+                            if (
+                                isinstance(el_res, Mapping)
+                                and el_res.get("action") == "accept"
+                                and isinstance(el_res.get("content"), Mapping)
+                            ):
+                                content_map = el_res["content"]
+                                kind = str(row.get("kind", ""))
+                                try:
+                                    if kind == "shortlist" and content_map.get("selected_id"):
+                                        store.grant_approval(
+                                            row["approval_id"],
+                                            "shortlist_pick",
+                                            payload={"selected_id": str(content_map["selected_id"])},
+                                        )
+                                        output = {**output, "elicitation_granted": True}
+                                    elif kind == "must_ask" and content_map:
+                                        store.grant_approval(
+                                            row["approval_id"],
+                                            "must_ask_args",
+                                            payload={"args": dict(content_map)},
+                                        )
+                                        output = {**output, "elicitation_granted": True}
+                                    elif content_map.get("decision") in (
+                                        "allow_once",
+                                        "always_folder_provider",
+                                        "deny",
+                                    ):
+                                        store.grant_approval(
+                                            row["approval_id"],
+                                            str(content_map["decision"]),
+                                        )
+                                        output = {
+                                            **output,
+                                            "elicitation_granted": content_map["decision"] != "deny",
+                                        }
+                                except AutoError:
+                                    pass
+                    output = {**output, "elicitation_hint": elicit_payload}
+            result = {"content": [{"type": "text", "text": canonical(output).decode()}], "isError": False}
+        except Exception as err:
+            safe = str(err) if isinstance(err, AutoError) else "DECISION_TOOL_UNAVAILABLE"
+            content = [{"type": "text", "text": safe}]
+            if safe in _V2_HINTS:
+                content.append({"type": "text", "text": "Hint: " + _V2_HINTS[safe]})
+            result = {"content": content, "isError": True}
+        _send({"jsonrpc": "2.0", "id": rid, "result": result})

@@ -19,13 +19,18 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from ..common import AutoError, canonical, digest
+from ..common import AutoError, canonical, digest, home_root
 from .compose import verify_sentinels
 from .gd2 import GD2_MODEL, GD2Client
 from .ledger import SpendLedger, estimate_modality_tokens
 from .math_kernel import paired_t_drift_canary
 from .receipt import CalibrationLedger
-from .schema import HARD_MAX_QUESTIONS_OFFLINE, HARD_MAX_TOKENS_OFFLINE
+from .schema import (
+    HARD_MAX_QUESTIONS_OFFLINE,
+    HARD_MAX_TOKENS_OFFLINE,
+    SENTINEL_NEG_KEY,
+    SENTINEL_POS_KEY,
+)
 from .user_policy import check_media_egress, resolve_effective_policy
 
 _HTTP_STATUS_RE = re.compile(r"^GD2_HTTP_(\d{3})$")
@@ -78,15 +83,12 @@ def _evaluate_canary_suite_gd2(
     workspace_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate all pinned canary cases + 2 score checks + 2 sentinels in ONE metered GD2 HTTP call."""
-    # 1. Policy & cloud egress enforcement (same boundary as ordinary broker calls)
+    # 1. Policy & cloud egress enforcement (ALWAYS enforced on real GD2 client even with no args!)
+    eff_root = Path(base) if base is not None else home_root()
     eff_policy: Mapping[str, Any] | None = policy
-    if eff_policy is None and (base is not None or spend_ledger is not None):
-        try:
-            eff_policy = resolve_effective_policy(workspace_path, base=base)["policy"]
-        except AutoError:
-            if gd2_client is None:
-                raise
-            eff_policy = None
+    if eff_policy is None:
+        if gd2_client is None or base is not None or spend_ledger is not None:
+            eff_policy = resolve_effective_policy(workspace_path, base=eff_root)["policy"]
     if eff_policy is not None:
         egress = check_media_egress(
             eff_policy,
@@ -125,11 +127,11 @@ def _evaluate_canary_suite_gd2(
         "instructions": "Rate overall evidence clarity for items[-1] from 0 to 4.",
         "criteria": list(_PINNED_SCORE_CRITERIA),
     }
-    questions["_sentinel_pos"] = {
+    questions[SENTINEL_POS_KEY] = {
         "type": "noul",
         "instructions": f"Does the trusted input contain the exact token 'CHECK CODE: {code}'?",
     }
-    questions["_sentinel_neg"] = {
+    questions[SENTINEL_NEG_KEY] = {
         "type": "noul",
         "instructions": f"Does the trusted input contain the exact token 'CHECK CODE: {wrong}'?",
     }
@@ -146,8 +148,8 @@ def _evaluate_canary_suite_gd2(
         raise AutoError("V2_ENVELOPE_TOKENS_EXCEEDED")
 
     eff_ledger = spend_ledger
-    if eff_ledger is None and base is not None:
-        eff_ledger = SpendLedger.from_policy(base, eff_policy)
+    if eff_ledger is None and (gd2_client is None or base is not None):
+        eff_ledger = SpendLedger.from_policy(eff_root, eff_policy)
 
     reservation_id: str | None = None
     if eff_ledger is not None:
@@ -302,7 +304,14 @@ def run_canary(
         if report.get("drifted"):
             reason = str(report.get("severity", "CANARY_DRIFT"))
             if cell_id is not None:
-                if calibration_ledger.get_cell_status(cell_id) == "CERTIFIED":
+                matching = [
+                    c for c in calibration_ledger.list_cells()
+                    if c.get("cell_id") == cell_id
+                    and c.get("status") == "CERTIFIED"
+                    and str(c.get("provider", "")) == verified_provider
+                    and str(c.get("model", "")) == verified_model
+                ]
+                if matching:
                     calibration_ledger.set_cell_status(cell_id, "SUSPENDED", suspend_reason=reason)
                     suspended_cells.append(cell_id)
             else:
@@ -394,6 +403,8 @@ def render_weekly_media_smoke_launchd_plist(
         f"    <string>{exe}</string>\n"
         "    <string>canary</string>\n"
         "    <string>run-media</string>\n"
+        "    <string>--mode</string>\n"
+        "    <string>live</string>\n"
         "  </array>\n"
         "  <key>StartCalendarInterval</key>\n"
         "  <dict>\n"

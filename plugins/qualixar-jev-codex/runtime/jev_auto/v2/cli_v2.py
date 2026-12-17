@@ -312,7 +312,7 @@ def _build_parser() -> argparse.ArgumentParser:
     can_inst.add_argument("--launch-agents-dir", type=Path, default=None)
     can_inst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
     can_media = can_sub.add_parser("run-media", help="Run the multimodal media QA smoke check and log result.")
-    can_media.add_argument("--mode", choices=("stub", "live"), default="live")
+    can_media.add_argument("--mode", choices=("stub", "live"), default="stub")
     can_media.add_argument("--base", type=Path, default=None)
     can_minst = can_sub.add_parser("install-media-agent", help="Install the weekly macOS LaunchAgent plist for media smoke.")
     can_minst.add_argument("--qdecide-path", type=Path, default=None)
@@ -332,9 +332,8 @@ def _build_parser() -> argparse.ArgumentParser:
     laya_inst.add_argument("--launch-agents-dir", type=Path, default=None)
     laya_inst.add_argument("--load", action="store_true", help="Also bootstrap the LaunchAgent via launchctl.")
 
-    tr_p = sub.add_parser("test-run", help="Execute a deterministic test command as broker and record receipt-bound evidence.")
-    tr_p.add_argument("--receipt", required=True, type=str, help="Receipt SHA-256 to bind this test run to.")
-    tr_p.add_argument("--expected-exit", type=int, default=0)
+    tr_p = sub.add_parser("test-run", help="Execute a pre-bound deterministic test contract as broker and record receipt-bound evidence.")
+    tr_p.add_argument("--receipt", required=True, type=str, help="Receipt SHA-256 carrying the pre-decision verification contract.")
     tr_p.add_argument("--base", type=Path, default=None)
     tr_p.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -566,34 +565,44 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps({"ok": True, "installed": str(dst), "executable": str(exe), "bootstrapped": bool(ns.load)}, indent=2, sort_keys=True))
                 return 0
             if ns.canary_cmd == "run-media":
-                import subprocess as _subprocess
+                from .media_harness import run_media_e2e_harness
 
                 root = Path(ns.base) if ns.base is not None else home_root()
-                harness = Path(__file__).resolve().parents[5] / "tools" / "media_e2e_harness.py"
-                if not harness.is_file():
-                    raise AutoError("MEDIA_HARNESS_NOT_FOUND")
-                proc = _subprocess.run(
-                    [sys.executable, str(harness), "--mode", ns.mode],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                report_obj = run_media_e2e_harness(
+                    mode=ns.mode,
+                    base=root,
+                    isolated_smoke=(ns.mode == "stub"),
                 )
-                report_obj = json.loads(proc.stdout) if (proc.stdout or "").strip() else {"ok": False}
-                cal = CalibrationLedger(resolve_cal_db_path(root))
                 drifted = not bool(report_obj.get("ok"))
-                cal.record_canary_run(
-                    "media-smoke-weekly",
-                    {
-                        "severity": "OK" if not drifted else "MEDIA_SMOKE_FAILED",
-                        "drifted": drifted,
-                        "linf": 0.0,
-                        "mean_abs_diff": 0.0,
-                        "t_stat": 0.0,
-                        "media_smoke": report_obj,
-                    },
-                )
+                if ns.mode == "live":
+                    cal = CalibrationLedger(resolve_cal_db_path(root))
+                    cal.record_canary_run(
+                        "media-smoke-weekly",
+                        {
+                            "severity": "OK" if not drifted else "MEDIA_SMOKE_FAILED",
+                            "drifted": drifted,
+                            "linf": 0.0,
+                            "mean_abs_diff": 0.0,
+                            "t_stat": 0.0,
+                            "media_smoke": report_obj,
+                        },
+                    )
                 print(json.dumps(report_obj, indent=2, sort_keys=True))
                 return 0 if not drifted else 1
+            if ns.stub:
+                # Offline synthetic dry-run MUST NOT create or mutate any SQLite ledgers!
+                rep = run_canary(
+                    suite_path=ns.suite,
+                    calibration_ledger=None,
+                    spend_ledger=None,
+                    policy_override=None,
+                    base=None,
+                    cell_id=ns.cell,
+                    stub_delta=float(ns.stub_delta),
+                    dry_run=True,
+                )
+                print(json.dumps(rep, indent=2, sort_keys=True))
+                return 0 if not rep.get("drifted") else 1
             root = Path(ns.base) if ns.base is not None else home_root()
             cal = CalibrationLedger(resolve_cal_db_path(root))
             pol = load_user_policy(root)
@@ -605,8 +614,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 policy_override=pol,
                 base=root,
                 cell_id=ns.cell,
-                stub_delta=float(ns.stub_delta) if ns.stub else None,
-                dry_run=bool(ns.stub),
+                stub_delta=None,
+                dry_run=False,
             )
             print(json.dumps(rep, indent=2, sort_keys=True))
             return 0 if not rep.get("drifted") else 1
@@ -661,7 +670,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = cal.run_broker_test_command(
                 cmd_args,
                 receipt_sha256=str(ns.receipt),
-                expected_exit_code=int(ns.expected_exit),
             )
             print(json.dumps(res, indent=2, sort_keys=True))
             return int(res["exit_code"])

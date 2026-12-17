@@ -32,11 +32,14 @@ from jev_auto.v2.user_policy import default_user_policy, save_user_policy  # noq
 def _make_stub_laya_config(tmp_path: Path) -> dict[str, str]:
     model_dir = tmp_path / "laya_model"
     model_dir.mkdir(parents=True, exist_ok=True)
+    model_dir.chmod(0o700)
     weights = model_dir / "model.safetensors"
     weights.write_bytes(b"stub-weights-v2")
+    weights.chmod(0o600)
     weight_sha = hashlib.sha256(weights.read_bytes()).hexdigest()
     manifest_path = model_dir / "manifest.json"
     manifest_path.write_text(json.dumps({"files": {"model.safetensors": weight_sha}}))
+    manifest_path.chmod(0o600)
     manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     return {
         "repository": "local/stub-laya",

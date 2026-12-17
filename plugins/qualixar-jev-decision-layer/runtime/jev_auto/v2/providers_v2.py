@@ -51,12 +51,22 @@ def select_provider(
     enabled = set(raw_enabled) if isinstance(raw_enabled, (list, tuple, set, frozenset)) else set()
     if data_classification == "restricted":
         sock_present = False
+        agent_installed = False
         try:
             sock = Path(laya_socket_path) if laya_socket_path is not None else default_laya_socket_path(base)
             sock_present = sock.exists()
         except Exception:
             sock_present = False
-        if sock_present or LAYA_PROVIDER in enabled:
+        if os.environ.get("DECISION_LAYA_NO_AUTOSTART") != "1":
+            try:
+                if base is not None:
+                    plist_path = Path(base).expanduser() / "LaunchAgents" / "ai.qualixar.decision-layer.laya.plist"
+                else:
+                    plist_path = Path.home() / "Library" / "LaunchAgents" / "ai.qualixar.decision-layer.laya.plist"
+                agent_installed = plist_path.is_file() and not plist_path.is_symlink()
+            except Exception:
+                agent_installed = False
+        if sock_present or agent_installed or LAYA_PROVIDER in enabled:
             return LAYA_PROVIDER
         return GD2_MODEL
     if pol.get("_v1_grant_adapted"):

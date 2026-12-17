@@ -88,7 +88,10 @@ def select_ltt_threshold(
     }
 
 
-def _reliability_bins(records: Sequence[Mapping[str, Any]], num_bins: int = 5) -> list[tuple[float, float, int]]:
+def _reliability_bins_with_bounds(
+    records: Sequence[Mapping[str, Any]],
+    num_bins: int = 5,
+) -> list[dict[str, Any]]:
     if not records:
         return []
     bins: list[list[tuple[float, int]]] = [[] for _ in range(num_bins)]
@@ -97,43 +100,63 @@ def _reliability_bins(records: Sequence[Mapping[str, Any]], num_bins: int = 5) -
         y = 1 if rec.get("correct") else 0
         idx = min(num_bins - 1, int(p * num_bins))
         bins[idx].append((p, y))
-    out: list[tuple[float, float, int]] = []
-    for b in bins:
+    out: list[dict[str, Any]] = []
+    for idx, b in enumerate(bins):
         if not b:
             continue
         mean_p = sum(x[0] for x in b) / len(b)
         mean_y = sum(x[1] for x in b) / len(b)
-        out.append((round(mean_p, 4), round(mean_y, 4), len(b)))
+        errors = sum(1 - x[1] for x in b)
+        out.append({
+            "bin_id": f"bin_{idx}",
+            "low": round(idx / num_bins, 4),
+            "high": round((idx + 1) / num_bins, 4),
+            "mean_p": round(mean_p, 4),
+            "mean_y": round(mean_y, 4),
+            "n": len(b),
+            "errors": int(errors),
+        })
     return out
 
 
+def _reliability_bins(records: Sequence[Mapping[str, Any]], num_bins: int = 5) -> list[tuple[float, float, int]]:
+    return [
+        (float(b["mean_p"]), float(b["mean_y"]), int(b["n"]))
+        for b in _reliability_bins_with_bounds(records, num_bins=num_bins)
+    ]
+
+
 def _build_pooled_observations(records: Sequence[Mapping[str, Any]]) -> dict[str, list[tuple[float, float]]]:
-    """Build per-question `(p, y)` groups from receipts (retaining genuine question-level shifts)."""
+    """Build per-question `(raw_p, y)` groups strictly from raw uncalibrated observations (HIGH-09)."""
     obs: dict[str, list[tuple[float, float]]] = {}
     for rec in records:
         y = 1.0 if bool(rec.get("correct")) else 0.0
-        qprobs = rec.get("question_probs")
-        if isinstance(qprobs, Mapping) and qprobs:
-            for qid, pval in sorted(qprobs.items()):
+        raw_qprobs = rec.get("raw_question_probs")
+        if isinstance(raw_qprobs, Mapping) and raw_qprobs:
+            for qid, pval in sorted(raw_qprobs.items()):
                 if isinstance(pval, (int, float)) and not isinstance(pval, bool):
                     obs.setdefault(str(qid), []).append((float(pval), y))
         else:
-            obs.setdefault("default", []).append((float(rec["governing_prob"]), y))
+            raw_gp = rec.get("raw_governing_prob")
+            if isinstance(raw_gp, (int, float)) and not isinstance(raw_gp, bool):
+                obs.setdefault("default", []).append((float(raw_gp), y))
     return obs
 
 
 def _recalibrated_governing_prob(model: Mapping[str, Any], rec: Mapping[str, Any]) -> float:
-    """Apply fitted pooled-isotonic model to a single record identically to runtime."""
-    qprobs = rec.get("question_probs")
-    if isinstance(qprobs, Mapping) and qprobs:
+    """Apply fitted pooled-isotonic model to a record's RAW provider probabilities identically to runtime."""
+    raw_qprobs = rec.get("raw_question_probs")
+    if isinstance(raw_qprobs, Mapping) and raw_qprobs:
         vals = [
             apply_pooled_isotonic(model, str(qid), float(pval))
-            for qid, pval in qprobs.items()
+            for qid, pval in raw_qprobs.items()
             if isinstance(pval, (int, float)) and not isinstance(pval, bool)
         ]
         if vals:
             return min(vals)
-    return apply_pooled_isotonic(model, "default", float(rec["governing_prob"]))
+    raw_gp = rec.get("raw_governing_prob")
+    base_p = float(raw_gp) if isinstance(raw_gp, (int, float)) and not isinstance(raw_gp, bool) else float(rec["governing_prob"])
+    return apply_pooled_isotonic(model, "default", base_p)
 
 
 def certify_cell(
@@ -166,7 +189,10 @@ def certify_cell(
     raw_records = ledger.get_cell_outcomes_with_receipts(cell_id)
     records = [
         r for r in raw_records
-        if isinstance(r.get("governing_prob"), (int, float)) and not isinstance(r.get("governing_prob"), bool)
+        if (
+            isinstance(r.get("raw_governing_prob"), (int, float))
+            and not isinstance(r.get("raw_governing_prob"), bool)
+        )
     ]
     excluded_missing_features = len(raw_records) - len(records)
     sentinel_rate, sentinel_failed_n, total_receipts = ledger.get_cell_sentinel_failure_rate(cell_id)
@@ -217,17 +243,32 @@ def certify_cell(
     from .claim_gate import certify_bins_holm_bonferroni
 
     rel_bins = _reliability_bins(cert_eval_records)
-    accepted_rel_bins = _reliability_bins(cert_pool)
+    accepted_bins_bounded = _reliability_bins_with_bounds(cert_pool)
     nonempty_bins = [
-        {"bin_id": f"bin_{idx}", "n": int(n), "errors": max(0, int(round(n * (1.0 - float(mean_y)))))}
-        for idx, (_mean_p, mean_y, n) in enumerate(accepted_rel_bins)
-        if int(n) > 0
+        {
+            "bin_id": b["bin_id"],
+            "low": b["low"],
+            "high": b["high"],
+            "n": int(b["n"]),
+            "errors": int(b["errors"]),
+        }
+        for b in accepted_bins_bounded
+        if int(b["n"]) > 0
     ]
     holm_bins = (
         certify_bins_holm_bonferroni(nonempty_bins[:5], delta_0=1.0 - target_precision, alpha=alpha)
         if nonempty_bins
         else []
     )
+    bounds_by_id = {b["bin_id"]: (b["low"], b["high"]) for b in nonempty_bins[:5]}
+    holm_bins_with_bounds = [
+        {
+            **hb,
+            "low": bounds_by_id.get(hb["bin_id"], (0.0, 1.0))[0],
+            "high": bounds_by_id.get(hb["bin_id"], (0.0, 1.0))[1],
+        }
+        for hb in holm_bins
+    ]
     holm_bins_ok = bool(holm_bins) and all(bool(b.get("certified")) for b in holm_bins)
 
     eligible = bool(
@@ -255,6 +296,7 @@ def certify_cell(
                 suspended = True
         elif promote and eligible:
             ledger.set_cell_status(cell_id, "CERTIFIED", selected_threshold=tau_star)
+            ledger.save_certified_holm_bins(cell_id, holm_bins_with_bounds)
             if recalibration_model_preview is not None:
                 ledger.save_recalibration_model(cell_id, recalibration_model_preview)
                 recalibration_model_saved = True

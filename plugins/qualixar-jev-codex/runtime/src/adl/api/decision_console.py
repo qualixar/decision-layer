@@ -879,6 +879,7 @@ class DecisionConsole:
             f"<p>Socket: <code>{_esc(sock_display)}</code> · Status: <span class='badge {'ok' if alive else 'warn'}'>{_esc(status_text)}</span></p>"
             "<form method='post' action='/v2/laya' style='display:inline'>"
             f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+            "<label style='display:inline;margin-right:10px'><input type='checkbox' name='bootstrap' value='1'> Load via launchctl bootstrap</label>"
             "<button type='submit' name='op' value='install_agent'>Install Laya LaunchAgent</button> "
             "<button type='submit' name='op' value='stop' class='danger'>Stop Worker</button>"
             "</form></div>"
@@ -891,12 +892,15 @@ class DecisionConsole:
             from jev_auto.v2.canary import install_launch_agent, render_laya_launchd_plist
 
             exe = Path(shutil.which("qdecide") or (Path.home() / ".local" / "bin" / "qdecide"))
+            do_bootstrap = self._first(form, "bootstrap") == "1"
             dst = install_launch_agent(
                 render_laya_launchd_plist(exe),
                 "ai.qualixar.decision-layer.laya",
                 launch_agents_dir=self.base / "LaunchAgents" if self.base != home_root() else None,
+                bootstrap=do_bootstrap,
             )
-            return 200, self._render_laya(csrf, notice=f"Installed Laya LaunchAgent at {dst}.")
+            state_note = " and bootstrapped via launchctl" if do_bootstrap else ""
+            return 200, self._render_laya(csrf, notice=f"Installed Laya LaunchAgent at {dst}{state_note}.")
         if op == "stop":
             from jev_auto.v2.laya_worker import LayaUDSClient, default_socket_path
 

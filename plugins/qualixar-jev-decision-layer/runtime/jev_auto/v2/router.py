@@ -101,12 +101,20 @@ def _normalize_candidate(item: Any, idx: int) -> dict[str, Any]:
         name = item.get("name", cid)
         req_args = item.get("required_args", ())
         companions = item.get("companion_ids", ())
+        args_schema = item.get("args_schema")
+        action_class = item.get("action_class")
+        risk_level = item.get("risk_level")
+        side_effects = item.get("side_effects")
     else:
         cid = getattr(item, "id", None)
         desc = getattr(item, "description", None)
         name = getattr(item, "name", cid)
         req_args = getattr(item, "required_args", ())
         companions = getattr(item, "companion_ids", ())
+        args_schema = getattr(item, "args_schema", None)
+        action_class = getattr(item, "action_class", None)
+        risk_level = getattr(item, "risk_level", None)
+        side_effects = getattr(item, "side_effects", None)
 
     if not isinstance(cid, str) or not cid.strip():
         raise AutoError("ROUTER_CANDIDATE_INVALID")
@@ -118,7 +126,7 @@ def _normalize_candidate(item: Any, idx: int) -> dict[str, Any]:
         req_args = ()
     if isinstance(companions, str) or not isinstance(companions, Sequence):
         companions = ()
-    return {
+    norm: dict[str, Any] = {
         "id": cid.strip(),
         "name": str(name).strip() if name else cid.strip(),
         "description": desc.strip()[:300],
@@ -126,6 +134,15 @@ def _normalize_candidate(item: Any, idx: int) -> dict[str, Any]:
         "companion_ids": [str(c).strip() for c in companions if isinstance(c, str) and c.strip()],
         "slot_index": idx,
     }
+    if args_schema is not None:
+        norm["args_schema"] = args_schema
+    if action_class is not None:
+        norm["action_class"] = str(action_class)
+    if risk_level is not None:
+        norm["risk_level"] = str(risk_level)
+    if side_effects is not None:
+        norm["side_effects"] = side_effects
+    return norm
 
 
 def _slot_key(index_1based: int) -> str:
@@ -774,6 +791,47 @@ def evaluate_frozen_16q_mece(
     }
 
 
+def build_route_approval_extra(
+    need: str,
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    provided_args: Mapping[str, Any] | None = None,
+    context_summary: str | None = None,
+    policy: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single canonical routing snapshot bound into BOTH provider_folder and shortlist/must_ask HMAC digests."""
+    pol = dict(policy or {})
+    policy_fp = digest({
+        "enabled": pol.get("enabled"),
+        "cloud_providers_enabled": sorted(str(p) for p in pol.get("cloud_providers_enabled", ())),
+        "monthly_cap_usd": pol.get("monthly_cap_usd"),
+    })
+    candidates_sig = digest(
+        sorted(
+            (
+                str(c.get("id", "")),
+                str(c.get("description", "")),
+                tuple(sorted(str(a) for a in (c.get("required_args") or ()))),
+                digest(c.get("args_schema")) if c.get("args_schema") is not None else "",
+                str(c.get("action_class", "")),
+                str(c.get("risk_level", "")),
+                tuple(sorted(str(s) for s in (c.get("side_effects") or ())))
+                if isinstance(c.get("side_effects"), Sequence) and not isinstance(c.get("side_effects"), (str, bytes))
+                else str(c.get("side_effects", "")),
+            )
+            for c in candidates
+            if isinstance(c, Mapping)
+        )
+    )
+    return {
+        "need_sha256": digest(str(need)),
+        "candidates_sha256": candidates_sig,
+        "provided_args_sha256": digest(dict(provided_args or {})),
+        "context_sha256": digest(str(context_summary or "")),
+        "policy_fingerprint": policy_fp,
+    }
+
+
 def decide_route(
     need: str,
     candidates: Sequence[Any],
@@ -964,11 +1022,6 @@ def decide_route(
     if not egress["allowed"]:
         if egress.get("action") == "ask":
             store = approval_store or ApprovalStore(resolve_approvals_db_path(base))
-            policy_fp = digest({
-                "enabled": policy.get("enabled"),
-                "cloud_providers_enabled": sorted(str(p) for p in policy.get("cloud_providers_enabled", ())),
-                "monthly_cap_usd": policy.get("monthly_cap_usd"),
-            })
             req_digest = compute_request_digest(
                 kind="provider_folder",
                 recipe_id=ROUTER_RECIPE_ID,
@@ -976,13 +1029,13 @@ def decide_route(
                 data_classification=data_classification,
                 provider=provider,
                 workspace_path=str(workspace_path) if workspace_path else None,
-                extra={
-                    "need_sha256": digest(need),
-                    "candidates_sha256": digest([(c["id"], c["description"]) for c in stage1_cands]),
-                    "provided_args_sha256": digest(dict(provided_args or {})),
-                    "context_sha256": digest(context_summary or ""),
-                    "policy_fingerprint": policy_fp,
-                },
+                extra=build_route_approval_extra(
+                    need,
+                    stage1_cands,
+                    provided_args=provided_args,
+                    context_summary=context_summary,
+                    policy=policy,
+                ),
             )
             approved_via_human = False
             if approval_id is not None:

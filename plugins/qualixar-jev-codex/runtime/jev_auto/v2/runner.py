@@ -93,16 +93,64 @@ def _compose_fenced_state(trusted_state: Any, untrusted_content: Any) -> dict[st
     }
 
 
+def _part_modalities(parts: Sequence[Mapping[str, Any]] | None) -> set[str]:
+    """Derive actual media modalities strictly from inspected provider media parts."""
+    present: set[str] = set()
+    for p in parts or ():
+        if not isinstance(p, Mapping):
+            continue
+        ptype = str(p.get("type", "")).lower()
+        mime = str(p.get("mime_type", "")).lower()
+        inline = p.get("inline_data")
+        if not mime and isinstance(inline, Mapping):
+            mime = str(inline.get("mime_type", "")).lower()
+        fdata = p.get("file_data")
+        if not mime and isinstance(fdata, Mapping):
+            mime = str(fdata.get("mime_type", "")).lower()
+        if ptype == "video" or mime.startswith("video/"):
+            present.add("video")
+        if ptype == "image" or mime.startswith("image/"):
+            present.add("image")
+        if ptype == "audio" or mime.startswith("audio/"):
+            present.add("audio")
+        if ptype in ("document", "pdf") or mime == "application/pdf":
+            present.add("document")
+            present.add("pdf")
+    return present
+
+
+def _corroborate_media_metadata_with_parts(
+    parts: Sequence[Mapping[str, Any]] | None,
+    meta: Mapping[str, Any] | None,
+) -> None:
+    """Verify every modality claimed in `media_metadata` is backed by an actual part."""
+    if not meta:
+        return
+    present = _part_modalities(parts)
+    if meta.get("videos") and "video" not in present:
+        raise AutoError("MEDIA_METADATA_DETACHED")
+    if meta.get("images") and "image" not in present:
+        raise AutoError("MEDIA_METADATA_DETACHED")
+    if meta.get("pdfs") and not ("pdf" in present or "document" in present):
+        raise AutoError("MEDIA_METADATA_DETACHED")
+    # Video clips carry embedded audio tracks; standalone audio_seconds requires audio or video part
+    if meta.get("audio_seconds") and not ("audio" in present or "video" in present):
+        raise AutoError("MEDIA_METADATA_DETACHED")
+
+
 def check_recipe_media_modalities(
     recipe: Mapping[str, Any],
     media_parts: Sequence[Mapping[str, Any]] | None,
     media_metadata: Mapping[str, Any] | None,
 ) -> tuple[bool, str | None]:
-    """Verify attached/remote media parts satisfy recipe-specific modality requirements."""
+    """Verify attached/remote media parts satisfy recipe-specific modality requirements.
+
+    Derives modalities strictly from inspected `media_parts` (never trusting
+    uncorroborated `media_metadata` alone).
+    """
     if not recipe_requires_media(recipe):
         return True, None
     parts = list(media_parts or ())
-    meta = dict(media_metadata or {})
     rid = str(recipe.get("id", ""))
     required_mods: set[str] = set()
     mreq = recipe.get("media_requirements")
@@ -120,31 +168,7 @@ def check_recipe_media_modalities(
     if not required_mods:
         return True, None
 
-    present_mods: set[str] = set()
-    for p in parts:
-        if not isinstance(p, Mapping):
-            continue
-        ptype = str(p.get("type", "")).lower()
-        mime = str(p.get("mime_type", "")).lower()
-        if ptype == "video" or mime.startswith("video/"):
-            present_mods.add("video")
-        if ptype == "image" or mime.startswith("image/"):
-            present_mods.add("image")
-        if ptype == "audio" or mime.startswith("audio/"):
-            present_mods.add("audio")
-        if ptype in ("document", "pdf") or mime == "application/pdf":
-            present_mods.add("document")
-            present_mods.add("pdf")
-    if meta.get("videos"):
-        present_mods.add("video")
-    if meta.get("images"):
-        present_mods.add("image")
-    if meta.get("audio_seconds"):
-        present_mods.add("audio")
-    if meta.get("pdfs"):
-        present_mods.add("document")
-        present_mods.add("pdf")
-
+    present_mods = _part_modalities(parts)
     for req in sorted(required_mods):
         if req == "pdf" and ("pdf" in present_mods or "document" in present_mods):
             continue
@@ -181,6 +205,7 @@ def run_v2_recipe(
     pre_gates: Sequence[str] = (),
     media_descriptors: Sequence[Mapping[str, Any]] | None = None,
     media_materializer: Any | None = None,
+    verification_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one adl.recipe.v2 decision end-to-end inside the broker."""
     # 0. Shared media-required and detached-metadata guards (applies to MCP, IPC, and Python callers)
@@ -188,6 +213,8 @@ def run_v2_recipe(
     meta_preview = dict(media_metadata or {})
     if not has_media and _has_media_metadata(meta_preview):
         raise AutoError("MEDIA_METADATA_DETACHED")
+    if has_media and _has_media_metadata(meta_preview):
+        _corroborate_media_metadata_with_parts(media_parts, meta_preview)
     if recipe_requires_media(recipe) and not has_media:
         return {
             "schema_version": "adl.recipe.v2",
@@ -478,13 +505,40 @@ def run_v2_recipe(
     answers_for_compose, tp_applied = apply_trust_partitioning(recipe, answers_for_compose)
     if tp_applied:
         gates_run.append("trust_partitioned_offset_logits")
+    # Preserve raw (uncalibrated) per-question noul observations BEFORE recalibration (HIGH-09)
+    raw_question_probs: dict[str, float] = {
+        str(qid): float(ans["noul"])
+        for qid, ans in answers_for_compose.items()
+        if not str(qid).startswith("_sentinel_")
+        and not str(qid).startswith("__sentinel_")
+        and isinstance(ans, Mapping)
+        and isinstance(ans.get("noul"), (int, float))
+        and not isinstance(ans.get("noul"), bool)
+    }
+    raw_verdict_preview = compose_decision(
+        compiled,
+        answers_for_compose,
+        facts=facts,
+        calibration_status=cal_status,
+        certified_threshold=certified_threshold,
+    )
+    raw_rel_probs = raw_verdict_preview.get("release_question_probs") or {}
+    if isinstance(raw_rel_probs, Mapping) and raw_rel_probs:
+        raw_governing_prob: float | None = min(float(v) for v in raw_rel_probs.values())
+        raw_recorded_qprobs = {str(k): float(v) for k, v in raw_rel_probs.items()}
+    else:
+        raw_governing_prob = max(raw_question_probs.values()) if raw_question_probs else None
+        raw_recorded_qprobs = dict(raw_question_probs)
+
     recalibrated = False
+    calibrator_epoch = 0
     recal_model = None
     if calibration_ledger is not None:
         recal_model = calibration_ledger.load_recalibration_model(cell_id)
         if recal_model is not None:
             answers_for_compose = recalibrate_noul_answers(answers_for_compose, recal_model)
             recalibrated = True
+            calibrator_epoch = int(recal_model.get("epoch", 1) or 1)
             gates_run.append("pooled_isotonic_recalibration")
 
     verdict = compose_decision(
@@ -505,6 +559,9 @@ def run_v2_recipe(
         cell_id=cell_id,
     )
     verdict["recalibrated"] = recalibrated
+    verdict["calibrator_epoch"] = calibrator_epoch
+    verdict["raw_question_probs"] = raw_recorded_qprobs
+    verdict["raw_governing_prob"] = raw_governing_prob
     verdict["confidence_drift_codes"] = _collect_confidence_drift_codes(raw_res["answers"])
     if verdict["confidence_drift_codes"]:
         verdict["reasons"] = list(verdict["reasons"]) + ["CONFIDENCE_DRIFT_DETECTED"]
@@ -515,7 +572,10 @@ def run_v2_recipe(
         noul_vals = [
             float(a["noul"])
             for qid, a in answers_for_compose.items()
-            if not qid.startswith("_sentinel_") and isinstance(a, Mapping) and isinstance(a.get("noul"), (int, float))
+            if not str(qid).startswith("_sentinel_")
+            and not str(qid).startswith("__sentinel_")
+            and isinstance(a, Mapping)
+            and isinstance(a.get("noul"), (int, float))
         ]
         verdict["governing_prob"] = max(noul_vals) if noul_vals else None
     verdict["sentinel_failed"] = any(
@@ -628,6 +688,9 @@ def run_v2_recipe(
             verdict["reasons"] = list(verdict["reasons"]) + [prov["reason"]]
 
     # 8. Hash-chained adl.receipt.v2
+    eff_contract = verification_contract if isinstance(verification_contract, Mapping) else (
+        recipe.get("verification_contract") if isinstance(recipe.get("verification_contract"), Mapping) else None
+    )
     if calibration_ledger is not None:
         receipt = calibration_ledger.append_receipt(
             recipe_id=compiled["recipe_id"],
@@ -641,6 +704,7 @@ def run_v2_recipe(
             elapsed_ms=raw_res.get("elapsed_ms"),
             data_classification=data_classification,
             language=language,
+            verification_contract=eff_contract,
         )
     else:
         receipt = build_receipt_v2(
@@ -656,6 +720,7 @@ def run_v2_recipe(
             elapsed_ms=raw_res.get("elapsed_ms"),
             data_classification=data_classification,
             language=language,
+            verification_contract=eff_contract,
         )
 
     return {
