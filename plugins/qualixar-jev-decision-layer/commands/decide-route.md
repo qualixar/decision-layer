@@ -1,10 +1,10 @@
 ---
-description: Ask Jev to pick one option from a closed candidate list, with a confidence score
+description: Ask the Decision Layer to pick one option from a closed candidate list, with a confidence score
 argument-hint: '<what you are choosing between, or the task to route>'
 allowed-tools: Bash(pwd), Read, Glob, Grep
 ---
 
-Use `decide_route` (default v2 MCP tool; `jev_route` under `legacy` profile) to choose among a closed list of candidates.
+Use `decide_route` (the v2 MCP tool) to choose among a closed list of candidates.
 
 Arguments: `$ARGUMENTS`
 

@@ -136,8 +136,7 @@ class UnenrolledGuidanceTests(_Isolated):
     def test_an_unenrolled_session_gets_one_line_that_forbids_self_enrollment(self):
         text = handle(self.event("SessionStart", self.parent))
         self.assertIn("no active grant", text)
-        self.assertIn("/jev-setup", text)
-        self.assertIn("parent folder", text)
+        self.assertIn("/decide-setup", text)
         self.assertIn("every harness", text)
         self.assertIn("Do not", text)
         self.assertEqual(text.count("\n"), 0)

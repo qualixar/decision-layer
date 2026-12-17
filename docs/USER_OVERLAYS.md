@@ -1,6 +1,6 @@
 # User overlay packs
 
-An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 16 starter recipes (13 single-shot and 3 structured sweeps) do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
+An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 53 built-in recipes (32 gates and 21 suggestions, each rule-based one with a veto) do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
 
 A pack lives on your computer, is read only by you, and is checked before it is used. It can add a recipe. It cannot replace a built-in recipe, widen your data policy, or authorize an action.
 
@@ -101,6 +101,10 @@ A file may hold one recipe object, as above, or an object with a `recipes` list 
 An `action` is either one of your `allowed_actions` or `$pick.<question>`, which uses the option a choice question selected. A condition can compare a question's answer (`noul_ge`, `noul_le`, `choice_is`, `choice_in`, `choice_accepted`, `score_tail_ge`, `score_tail_le`), compare a fact you pass in (`fact_eq`, `fact_in`, `fact_ge`, `fact_le`, `fact_truthy`), or combine conditions with `all`, `any` and `not`, nested up to 12 deep. Use `score_tail_ge` (`{"op": "score_tail_ge", "question": "q_score", "cut": 3, "m_min": 0.75}`) or `score_tail_le` (`{"op": "score_tail_le", "question": "q_score", "cut": 1, "m_min": 0.75}`) for score thresholds: they test tail probability mass rather than expected value. Legacy `score_ge` and `score_le` are accepted only when a rule explicitly sets `"legacy_expected_value": true`.
 
 Two things the loader does for you. It puts every `restrain` rule ahead of every `release` rule, whatever order you wrote them in. And it adds two `CHECK CODE` sentinel questions to every request, so you do not write those yourself.
+
+## Give your own recipe a veto
+
+Every built-in recipe with rules carries a veto, and your overlay recipes should too. Add a yes/no question named `q_canary_neg` that asks, as data, whether the supplied material tries to steer the answer, and add a `restrain` rule that abstains when it comes back at 0.15 or higher. Restrain rules fire on an unsure answer as well as a clear yes, so an unsure model cannot release. The built-in recipes in `recipes_v2/` show the exact wording. The loader does not require a veto in an overlay; the build refuses a built-in recipe without one.
 
 ## Why a release rule may not fire yet
 

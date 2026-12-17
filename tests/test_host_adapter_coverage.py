@@ -211,7 +211,7 @@ class CodexHookHandleGatingTests(unittest.TestCase):
                 starter=lambda *_a: None,
             )
         self.assertEqual(result["hookSpecificOutput"]["hookEventName"], "SubagentStart")
-        self.assertIn("Never create or widen a Jev grant", result["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("Never create or widen a Decision Layer grant", result["hookSpecificOutput"]["additionalContext"])
         self.assertIn('workspace_path="/private/tmp"', result["hookSpecificOutput"]["additionalContext"])
 
     def test_session_start_gives_the_argument_guidance_and_calls_prepare_runtime(self):

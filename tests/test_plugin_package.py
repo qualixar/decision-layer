@@ -38,9 +38,9 @@ def _runtime_package_files(runtime: Path) -> set[str]:
 
 class PluginPackageTests(unittest.TestCase):
     def test_browser_skill_uses_selective_host_agnostic_jev_routing(self):
-        skill = (PLUGIN / "skills/jev-browser-choice/SKILL.md").read_text()
+        skill = (PLUGIN / "skills/decision-browser-choice/SKILL.md").read_text()
         self.assertIn("jev_route", skill)
-        self.assertIn("No Jev call", skill)
+        self.assertIn("No Decision Layer call", skill)
         self.assertIn("observed", skill)
         self.assertIn("re-observe", skill)
         self.assertNotIn("loadConfig", skill)
@@ -144,7 +144,7 @@ class PluginPackageTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("qualixar_jev_hermes_plugin", PLUGIN / "__init__.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        guidance = "Qualixar Jev decision (advisory):\nReceipt: " + "a" * 64 + "\n- skill:skills/review/SKILL.md"
+        guidance = "Qualixar Decision Layer decision (advisory):\nReceipt: " + "a" * 64 + "\n- skill:skills/review/SKILL.md"
         result = module.prepare_context(
             "Please review and test the synthetic routing implementation for this project.",
             runner=lambda _payload: {"context": guidance},
@@ -175,7 +175,7 @@ class PluginPackageTests(unittest.TestCase):
         module.register(context)
         self.assertTrue({"jev_auto_status", "jev_route", "jev_recipe_catalog", "jev_recipe_try", "jev_review_diff"}
                         <= {tool["name"] for tool in context.tools})
-        self.assertEqual({name for name, _ in context.skills}, {"jev-decision-guide", "jev-browser-choice", "jev-use-cases"})
+        self.assertEqual({name for name, _ in context.skills}, {"decision-layer-guide", "decision-browser-choice", "decision-recipes"})
         self.assertEqual(context.hooks, ["pre_llm_call"])
 
     def test_identity_and_runtime_hashes(self):

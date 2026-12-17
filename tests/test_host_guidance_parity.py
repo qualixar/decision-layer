@@ -63,7 +63,7 @@ class ParityTests(_Enrolled):
                 self.assertIn("workspace_path=" + json.dumps(str(workspace(self.repo))), text)
                 self.assertIn('data_classification="public"', text)
                 self.assertIn("jev_route", text)
-                self.assertIn("Never create or widen a Jev grant yourself", text)
+                self.assertIn("Never create or widen a Decision Layer grant yourself", text)
 
     def test_antigravity_names_the_exact_arguments_and_stays_advisory(self):
         self.enroll()

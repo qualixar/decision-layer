@@ -93,6 +93,12 @@ class UserPolicyCoverageTests(unittest.TestCase):
         check, _document = doctor._policy(self.workspace)
         self.assertEqual(check, {"id": "workspace_policy", "status": "ACTION_REQUIRED", "code": "NOT_ENROLLED"})
 
+    def test_a_folder_with_its_own_grant_is_not_reported_as_user_policy(self) -> None:
+        """A v1 per-folder grant wins over the user policy, so it is not 'user' coverage."""
+        own_grant = {"scope": "exact", "policy": {"provider": "typesafe"}, "workspace": self.workspace}
+        with patch("jev_auto.v2.user_policy.resolve_effective_policy", return_value=own_grant):
+            self.assertEqual(doctor.user_policy_coverage(self.workspace), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()

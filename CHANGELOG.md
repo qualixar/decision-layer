@@ -2,6 +2,27 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-17
+
+One product, one catalog, three decision engines. The decision maths, calibration and thresholds are unchanged.
+
+### Added
+- **Three decision engines.** Gemini Decision 2 (the default), Jev (TypeSafe System One, pinned to the long-term-support model `jev-1.16.0`, text only) and Laya (on your Mac). Setup asks which engine to use; the policy stores `default_engine` and `cascade_escalation_engine`, so you also choose which cloud engine takes over when Laya is unsure. Restricted data still goes to Laya only and media still goes to Gemini Decision 2. Each engine is billed at its own rate in the spend ledger and has its own calibration track record.
+- **Decision Console engine controls.** A "Decision engine" card, a "When Laya is unsure, ask" choice, "Engines allowed to run", a first-run prompt until you have saved an engine, and a key slot for each engine.
+- **53 built-in recipes in one catalog** (32 gates and 21 suggestions). Sixteen new gates cover engineering (injection triage, patch review, failure triage, retry decision, dependency and security review, acceptance check), docs (documentation drift), research (context sieve, citation and source check, summary faithfulness, next-evidence ranking), memory admission and content (publication gate, translation fidelity, comment moderation, repurpose and freshness). Each ships with a normal, an unsure and an adversarial test case. Twenty-one 1.x recipes became suggestions: they route, rank or triage and can never recommend a high-impact action.
+- **A veto on every rule-based recipe.** A canary question (`q_canary_neg`) at 0.15 or higher forces an abstain. `tools/recipe_contract_v2.py` refuses a recipe without it. The one exception is `slm.answer-sufficiency`, whose calibration is keyed to its original shape.
+- **Private-recipe leak guard.** A test fails the build if a private overlay recipe or pack name appears anywhere in the repository.
+
+### Changed
+- **Commands and skills are named for the product.** `/decide-status`, `/decide-route`, `/decide-recipes`, `/decide-review`, `/decide-selftest` and `/decide-vscode` replace the `/jev-*` commands, and `/jev-setup` is gone: `/decide-setup` covers every folder with one policy. The skills are now `decision-layer-guide`, `decision-recipes` and `decision-browser-choice`. Agent-facing hook messages say "Decision Layer"; "Jev" names only the TypeSafe engine. The plugin identifier, MCP server name, marketplace name, `jev` alias and state folders are unchanged.
+- `qdecide status` and `qdecide doctor` report your user-wide policy, and no longer ask you to approve a folder the policy already covers.
+- The README, getting-started guide, hosts guide and use-case docs describe the user-wide policy and the engine choice instead of the per-folder approval flow. The 165 synthetic fixtures of the 1.x catalog remain available under the `legacy` profile.
+
+### Fixed
+- **False gate cues in Claude Code.** A completed Claude Code Bash result carries no exit code, so a passing test run was never counted. The loop watch now recognises it, and `node --test`, `tox`, `nox` and `ci-gate` as verification, and a clean run clears the "publish without a fresh receipt" cue.
+- **"Rewritten back and forth" cue.** It now fires only on a real revert (A to B to A), not on distinct sequential edits to one file.
+- **Comment moderation.** An unsure answer can no longer trigger a public report of a commenter; it hides the comment and leaves reporting to you.
+
 ## [2.0.1] - 2026-12-17
 
 ### Added

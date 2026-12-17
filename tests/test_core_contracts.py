@@ -532,7 +532,7 @@ class CoreContractTests(unittest.TestCase):
                 starter=lambda _path: None,
                 caller=lambda _path, _request, _timeout: {"selected": ["file:src/invoices.py"]},
             )
-        self.assertEqual(result, {"context": "Qualixar Jev local shortlist (advisory):\n- file:src/invoices.py"})
+        self.assertEqual(result, {"context": "Qualixar Decision Layer local shortlist (advisory):\n- file:src/invoices.py"})
 
     def test_hermes_hook_preserves_a_real_jev_receipt_when_auto_guidance_runs(self):
         from jev_auto.hermes_hook import handle

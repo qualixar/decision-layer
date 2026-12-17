@@ -114,7 +114,7 @@ class AgyPretoolGapTests(unittest.TestCase):
         self.assertEqual(set(enabled), {"injectSteps"})
         self.assertEqual(len(enabled["injectSteps"]), 1)
         message = enabled["injectSteps"][0]["ephemeralMessage"]
-        self.assertIn("Jev", message)
+        self.assertIn("Decision Layer", message)
         self.assertIn("advisory", message.lower())
         self.assertIn("native permissions", message)
         lowered = message.lower()

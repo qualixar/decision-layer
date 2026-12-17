@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,mkdir,writeFile,chmod,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
-import {availableActions,originOf,parseState,createSession,run,ipc,loadConfig} from '../plugins/qualixar-jev-decision-layer/skills/jev-browser-choice/bridge.mjs';
+import {availableActions,originOf,parseState,createSession,run,ipc,loadConfig} from '../plugins/qualixar-jev-decision-layer/skills/decision-browser-choice/bridge.mjs';
 const snapshot=(label='Next',origin='https://example.org',extra='')=>`Browser tab: Demo URL: "${origin}/page".\n1 link ${label}\n2 text field Query\n${extra}`;
 function tab(states=[snapshot()]) {
  let n=0;const calls=[];

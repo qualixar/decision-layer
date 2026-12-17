@@ -1,10 +1,10 @@
 ---
-description: Triage a diff with Jev to suggest review focus and risk areas
+description: Triage a diff with the Decision Layer to suggest review focus and risk areas
 argument-hint: '[base ref, defaults to the unstaged working tree]'
 allowed-tools: Bash(git diff:*), Bash(git status:*), Bash(pwd), Read
 ---
 
-Use `decide_run` with recipe `engineering.diff-blast-and-test-selector` (or `jev_review_diff` under `legacy` profile) to triage diff blast radius and test focus.
+Use `decide_run` with recipe `engineering.diff-blast-and-test-selector` to triage diff blast radius and test focus.
 
 Arguments: `$ARGUMENTS`
 

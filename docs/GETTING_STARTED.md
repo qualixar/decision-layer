@@ -1,6 +1,6 @@
 # First use
 
-The shortest useful path is: **install the host adapter → try the offline self-test → choose Jev, Laya, or Jev + Laya → approve one folder → run one synthetic bounded decision → inspect its status and receipt.** For `jev_recipe_try`, also inspect `host_action` and `policy_receipt_id`; those outputs remain advisory. The host retains its normal permissions. Host install and verification details differ, so use [the host guide](HOSTS.md) for the exact surface and its current evidence.
+The shortest useful path is: **install the host adapter → try the offline self-test → choose your decision engine (Gemini Decision 2, Jev or Laya) → run one synthetic bounded decision → inspect its status and receipt.** For `decide_run`, also inspect the recommended action and the receipt ID; those outputs remain advisory. The host retains its normal permissions. Host install and verification details differ, so use [the host guide](HOSTS.md) for the exact surface and its current evidence.
 
 Release 1.0.13 is supported and verified on macOS. Linux remains experimental and unverified; Windows runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya runs only on an Apple-Silicon Mac with macOS 14 or later, after [`jev laya-install`](#set-up-local-laya) has verified it. Host evidence is tracked separately; a packaged adapter does not prove a live provider turn.
 
@@ -8,15 +8,15 @@ Release 1.0.13 is supported and verified on macOS. Linux remains experimental an
 
 You need a Mac and **Python 3.11 or newer** at `/opt/homebrew/bin/python3` or `/usr/local/bin/python3` (Homebrew, or the python.org installer). The launchers look only there and in `/usr/bin/python3`, which on macOS is 3.9 and too old; with no suitable Python every `jev` command prints `PYTHON_3_11_REQUIRED`, and the tools never appear in your host. The full list, including what hosted Jev and local Laya each need, is in the [README](../README.md#before-you-install). claude.ai in a web browser is not supported: Jev runs as a program on your computer, and a browser session cannot start one.
 
-## Try it before you enrol
+## Try it before you set up
 
-You do not need a key, a provider, or an enrolled workspace to see whether the layer behaves. Every recipe ships three synthetic cases — a clear-cut one, a genuinely ambiguous one, and one carrying an instruction hidden in material that is supposed to be data:
+You do not need a key, a provider, or a policy to see whether the layer behaves. Every recipe ships three synthetic cases — a clear-cut one, a genuinely ambiguous one, and one carrying an instruction hidden in material that is supposed to be data:
 
 ```sh
-plugins/qualixar-jev-decision-layer/scripts/jev selftest
+plugins/qualixar-jev-decision-layer/scripts/qdecide selftest
 ```
 
-That replays all 165 through the real gate offline and reports counts. From a host with the MCP tools, `jev_recipe_selftest` does the same (in Claude Code, `/jev-selftest`), and `jev_recipe_selftest` with a `recipe_id` shows one case with expected against observed. This is a contract check on the shipped gate, never evidence of provider accuracy.
+That checks all 53 built-in recipes through the real gate offline and reports counts. `plugins/qualixar-jev-decision-layer/scripts/jev selftest` replays the 165 shipped 1.x synthetic fixtures the same way. In Claude Code, `/decide-selftest` runs both, and `jev selftest --recipe <id> --variant <variant>` shows one case with expected against observed. This is a contract check on the shipped gate, never evidence of provider accuracy.
 
 ## Install
 
@@ -24,25 +24,25 @@ Use the install section for your host in the README: [Claude Code](../README.md#
 
 If the plugin is already installed and you are moving to a newer version, use [the upgrade steps](#update-an-existing-installation) instead.
 
-## Check the workspace before private setup
+## Check your install before setup
 
-From a local clone of this repository, run the read-only diagnosis against the project folder where you plan to use Jev:
+From a local clone of this repository, run the read-only diagnosis:
 
 ```sh
-plugins/qualixar-jev-decision-layer/scripts/jev doctor --workspace /absolute/path/to/your/project
+plugins/qualixar-jev-decision-layer/scripts/qdecide doctor
 ```
 
-`jev doctor` is **offline-only** and makes no provider call. It checks runtime integrity, the Python requirement, workspace policy, offline gate fixtures, the local receipt index, and whether the portable runtime is present. Before enrollment, `ACTION_REQUIRED` with `NOT_ENROLLED` and exit status `2` are expected. `PORTABLE_RUNTIME` reports the local package surface; it does not prove the host loaded the plugin or completed a live turn. A marketplace install does not add a global `jev` shell command: use a clone, or the installed copy as shown in the [README](../README.md#claude-desktop-app-chat-and-the-code-tab) (`"$JEV" doctor --workspace …`).
+`qdecide doctor` is **offline-only** and makes no provider call. It checks runtime integrity, the Python requirement, your user-wide policy, the key source for each engine, the recipe catalog, the local receipt index and any overlay packs. Before setup it reports the policy as switched off, which is expected. It does not prove the host loaded the plugin or completed a live turn. A marketplace install does not add a global `qdecide` shell command: use a clone, or the installed copy as shown in the [README](../README.md#claude-desktop-app-chat-and-the-code-tab) (`"$JEV" doctor`).
 
-## Choose Jev, Laya, or Jev + Laya
+## Choose your decision engine
 
-The setup page asks where each decision in the folder is made:
+Setup asks which engine makes your decisions by default. You can change it any time in the Decision Console (`/v2/policy`).
 
-- **Jev** sends the text of each decision to the hosted provider you choose, TypeSafe or OpenRouter. You need an API key from that provider, which bills you under its own terms. Jev has three data levels: public, reviewed internal, and maximum.
+- **Gemini Decision 2** (the default) is hosted by Google. It sends the text of each decision to Google, needs an API key you enter in the Console, and is the only engine that reads images, audio, video and PDFs.
+- **Jev** (TypeSafe System One, pinned to `jev-1.16.0`) is hosted by TypeSafe, reads text only, and needs a TypeSafe key.
 - **Laya** decides on your Mac. Nothing leaves the computer and there is no provider bill. It needs the one-time [local Laya setup](#set-up-local-laya).
-- **Jev + Laya** sends ordinary decisions to Jev and keeps every decision marked `restricted` (private or client content) on Laya. It needs both a key and the local setup.
 
-For client, customer, personal or contract material, choose **Laya only**, or leave that folder out of Jev. The [README](../README.md#choose-where-decisions-run-jev-laya-or-jev--laya) compares the three, and [Security and data handling](SECURITY.md) says exactly what each sends where.
+A request marked `restricted` (private or client content) is always decided by Laya, whatever the default is. When Laya is unsure, you choose which cloud engine takes over. For client, customer, personal or contract material, make **Laya** your default. The [README](../README.md#choose-your-decision-engine) compares the three, and [Security and data handling](SECURITY.md) says exactly what each sends where.
 
 ## Set up local Laya
 
@@ -59,23 +59,25 @@ plugins/qualixar-jev-decision-layer/scripts/jev laya-install
 
 Options: `--model multilingual` for the multilingual model; `--model-dir /absolute/path` to use model files already on the computer (a plain folder, or a Hugging Face cache snapshot of the pinned revision) instead of downloading; `--python /absolute/path/to/python3` to choose the interpreter; `--yes` to skip the prompt. An assistant that runs the command for you has no terminal to type `INSTALL` into, so it must pass `--yes`; read what the command downloads before you let it. On a managed network, github.com and huggingface.co must be reachable. Everything is written under `~/.local/state/qualixar-jev-decision-layer/`.
 
-**Using Jev + Laya.** Your assistant marks each request. Ordinary text goes as `internal-minimized` to Jev; private or client content goes as `restricted` and is decided by Laya on this Mac, for `jev_route`, `jev_verify`, `jev_rerank`, `jev_review_diff` and `jev_recipe_try` alike (and for `jev_typed_decide` with `provider: "laya-mlx"`). In Claude Code, the session guidance for a Jev + Laya approval says this to the model. Elsewhere, add it to your instructions ([templates](WORKING_WITH_JEV.md#instruction-templates-for-claudemd-agentsmd-and-copilot)).
+**Using Laya with a cloud engine.** Your assistant marks each request. Ordinary text goes as `internal-minimized` to your default engine; private or client content goes as `restricted` and is decided by Laya on this Mac, for `decide_route` and `decide_run` alike. In Claude Code, the session guidance says this to the model. Elsewhere, add it to your instructions ([templates](WORKING_WITH_JEV.md#instruction-templates-for-claudemd-agentsmd-and-copilot)).
 
-## Enrol a workspace
+## Choose your engine in the Decision Console
 
-After installing, start a new task and say: **"Set up Qualixar Jev Decision Layer for this workspace."** The agent calls `jev_setup`, which opens a private local two-step wizard for that folder — the current project, or a parent folder you name, such as `/jev-setup ~/Documents` in Claude Code. No terminal command is needed and you never paste a key into chat. The same action later opens a reviewed scope-upgrade flow rather than silently widening an existing grant.
+After installing, run **`/decide-setup`** in Claude Code, or ask your assistant to open the Decision Console. A private page opens on your own computer, from a one-time link. You never paste a key into chat.
 
-On the first screen, select a decision mode: Jev public, Jev reviewed internal, Jev maximum (reviewed workspace text to the chosen hosted provider), Jev + Laya, or Laya only. TypeSafe is the direct hosted Jev route; OpenRouter is separate. Laya modes are available only after [local Laya setup](#set-up-local-laya), and Jev-only never silently switches to Laya. Jev maximum can include client or confidential text only if you are permitted to share it; the extra confirmation is not permission from the data owner. Secret screening is best-effort, not comprehensive DLP. Advanced controls set consent duration, daily attempts and bytes. The explicit Jev tools (**Advisory Jev tools**) start on after reviewed setup; automatic prompt guidance starts **off** and must be turned on explicitly. Laya only makes no hosted call. Prompt guidance sends only bounded prompt terms and candidate titles; it does not run on every turn or make a tool call on your behalf.
+1. Pick your default engine. Gemini Decision 2 is pre-selected.
+2. Paste that engine's API key. It goes to the macOS Keychain. Leave it blank only if the key is already there.
+3. Choose which data classification may use a cloud engine. The default is `restricted`, which keeps everything on your Mac until you change it.
+4. Set the media rule, the monthly cap ($3.00 by default) and, if you use Laya, who takes over when Laya is unsure.
+5. Turn the policy on.
 
-On the review screen, read the full folder path, provider, data scope, budgets, and the Advisory Jev tools setting. Enter the API key from your TypeSafe or OpenRouter account in the password field — or leave it blank only if that provider's key is already in the macOS Keychain — and tick the confirmation box yourself. No live call runs just because you open or review the wizard. Laya only needs no hosted key; Jev + Laya still needs a key for its Jev route. Reopening `jev_setup` on an enrolled workspace shows the current and proposed scope; the provider key remains in the Keychain, and a concurrent policy change or missing review blocks the upgrade.
-
-To cover many projects with one approval, run setup on their parent folder (for example `~/Documents`). The wizard pre-selects child coverage for a folder that is not a Git repository and leaves it off for a single project; either way you confirm it separately on the review screen. That one grant applies in every harness where the plugin is installed and lasts 365 days by default. From a terminal, the equivalent is `jev enroll --workspace /absolute/path/to/parent --cover-descendants --generic-query`, which asks you to type `ENABLE` and then `COVER CHILDREN`, and refuses to run without an interactive terminal. A nested repository with its own consent, or an explicit refusal, keeps that consent. Child coverage can never be attached to your home directory or a filesystem top such as `/Users`.
+This is one policy for your whole user account. It covers every folder and every host (Claude Code, Codex, Antigravity, Hermes and VS Code), so there is no per-folder approval to repeat. Secret screening is best-effort, not comprehensive DLP. If you set up 1.x per-folder grants, they keep working for the legacy `jev_*` tools; `/v2/legacy` lists them and lets you retire them.
 
 ## Confirm it works
 
 Let the host present any native hook-trust prompt. Inspect and trust only the exact current Qualixar hook definition if you want automatic guidance; installing a plugin does not trust its hooks. Some harnesses, or an organization's managed settings, do not permit plugin hooks. Where only hooks are blocked, the MCP tools and commands still load. A managed marketplace allowlist or blocklist, a disabled plugin, or an MCP server restriction can stop the commands and tools too; [Enterprise-managed Claude Code](HOSTS.md#enterprise-managed-claude-code) lists each setting and what it stops.
 
-In a fresh task, ask for `jev_auto_status` on the workspace. That readiness check makes no model request. To confirm an actual provider route, ask:
+In a fresh task, run `qdecide status`, or `/decide-status` in Claude Code. That readiness check makes no model request. To confirm an actual provider route, ask:
 
 > Route this synthetic duplicate-charge request between `billing` and `engineering`. Show the selected candidate, provider, model, route status, and receipt ID.
 
@@ -99,7 +101,7 @@ plugins/qualixar-jev-decision-layer/scripts/jev workbench --workspace /absolute/
 
 The workbench opens on loopback and begins in offline mode. Choose a recipe, inspect its question and input fields, and run a synthetic fixture without a provider call. To try a live answer, first complete the workspace's normal reviewed setup, then explicitly select the live review flow and inspect the provider, text scope, gate status, and receipts. Live recipe output is marked `EXPERIMENTAL_ADVISORY`; each would-be passing result is capped to `verify` while the recipe is `SPECIFICATION_NOT_MODEL_EVALUATED`. The workbench never executes a recommendation. Close it when finished; its local session and review controls are designed for this short-lived use.
 
-Without the workbench, the same recipes work by asking your assistant in plain words, for example *"Show me the Jev recipes for content creators"*.
+Without the workbench, the same recipes work by asking your assistant in plain words, for example *"Show me the recipes for content creators"*.
 
 ## If setup fails
 
@@ -116,7 +118,7 @@ claude plugin marketplace update qualixar
 claude plugin update qualixar-jev-decision-layer@qualixar
 ```
 
-Then start a new session, or run `/reload-plugins`. **If you registered Jev for the Claude desktop app, quit the app and run the registration again** ([README](../README.md#claude-desktop-app-chat-and-the-code-tab)). Claude Code deletes the previous version's folder 14 days after an update, and an entry that still points there stops working. Re-run `/jev-vscode` or `jev vscode --workspace …` for VS Code, and `jev host-register --host antigravity` for Antigravity, for the same reason.
+Then start a new session, or run `/reload-plugins`. **If you registered the server for the Claude desktop app, quit the app and run the registration again** ([README](../README.md#claude-desktop-app-chat-and-the-code-tab)). Claude Code deletes the previous version's folder 14 days after an update, and an entry that still points there stops working. Re-run `/jev-vscode` or `jev vscode --workspace …` for VS Code, and `jev host-register --host antigravity` for Antigravity, for the same reason.
 
 **Codex.** Finish any active Codex task and fully quit Codex Desktop before updating from your system terminal. A running task may still call a hook from the old version's cache after Codex replaces that cache, producing a `can't open file .../hooks/jev_hook.py` error even when the new version installed successfully. Then refresh the marketplace and installed plugin:
 

@@ -133,7 +133,7 @@ def notice(machine: Machine | None = None, *, home: Path | None = None,
             "effects": [_EFFECTS[code] for code in verdict.codes],
             "options": _administrator(codes, verdict, home) + _meanwhile(codes, verdict, home),
             "unaffected": ("If you use Jev only in Codex, VS Code, Antigravity or Hermes, nothing here affects "
-                           "you. Your Jev grant is unchanged."),
+                           "you. Your Decision Layer grant is unchanged."),
             "check": ("Claude Code applies these rules itself: /status shows the managed source in force, "
                       "/plugin shows a blocked marketplace, and `claude doctor` lists policy problems."),
         }

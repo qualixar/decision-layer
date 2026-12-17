@@ -4,7 +4,7 @@ argument-hint: '[workspace path, defaults to the current directory]'
 allowed-tools: Bash(pwd), Read
 ---
 
-Set up the VS Code host adapter for the Qualixar Jev Decision Layer.
+Set up the VS Code host adapter for the Qualixar Decision Layer.
 
 Arguments: `$ARGUMENTS`
 
@@ -22,4 +22,4 @@ A file that already exists is merged, never replaced: exactly one `qualixar-jev`
 
 VS Code keys servers under a top-level `servers` object, not `mcpServers`. Do not "correct" it to match another host's format; the wrong key produces no error and no server.
 
-The entry points at this plugin's versioned folder, so tell the user to run `/jev-vscode` again after each plugin upgrade. Restart VS Code after writing, then confirm the server appears in its MCP list. Copilot has no hooks, so suggest adding the Copilot instructions section from the project's `docs/WORKING_WITH_JEV.md` so Copilot knows which `data_classification` to pass.
+The entry points at this plugin's versioned folder, so tell the user to run `/decide-vscode` again after each plugin upgrade. Restart VS Code after writing, then confirm the server appears in its MCP list. Copilot has no hooks, so suggest adding the Copilot instructions section from the project's `docs/WORKING_WITH_JEV.md` so Copilot knows which `data_classification` to pass.

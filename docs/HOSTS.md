@@ -49,7 +49,7 @@ Install from this repository's **Qualixar Jev Layer** marketplace, then start a 
 
 Install and upgrade: [README → Claude Code](../README.md#claude-code). Upgrade with `claude plugin update`, not `claude plugin install`, which leaves an installed plugin unchanged.
 
-Adds seven commands — `/jev-setup`, `/jev-status`, `/jev-route`, `/jev-recipes`, `/jev-review`, `/jev-selftest`, `/jev-vscode` — plus the shared skills and the `qualixar-jev` MCP server.
+Adds eight commands — `/decide-setup`, `/decide-approvals`, `/decide-status`, `/decide-route`, `/decide-recipes`, `/decide-review`, `/decide-selftest`, `/decide-vscode` — plus the shared skills and the `qualixar-jev` MCP server.
 
 **Hooks.** The plugin registers `SessionStart`, `UserPromptSubmit` and `SubagentStart`; none of them can grant or deny a tool call, and `PreToolUse` is not registered. In an enrolled workspace the guidance names the exact `workspace_path`, `data_classification` and `provider` the grant accepts, and lists the typed tools only when the grant enables generic typed queries. `SubagentStart` returns the same guidance as `hookSpecificOutput.additionalContext`, because a subagent does not inherit SessionStart context. A folder with no active grant, including one whose grant expired, gets one line at session start that says so and tells the model not to enroll it. A folder you revoked or refused stays silent.
 
@@ -120,7 +120,7 @@ When the plugin cannot load at all, none of these run inside Claude Code. The sy
   },
   "enabledPlugins": { "qualixar-jev-decision-layer@qualixar": true },
   "allowedMcpServers": [
-    { "serverCommand": ["${HOME}/.claude/plugins/cache/qualixar/qualixar-jev-decision-layer/2.0.1/scripts/launch-jev"] }
+    { "serverCommand": ["${HOME}/.claude/plugins/cache/qualixar/qualixar-jev-decision-layer/2.0.2/scripts/launch-jev"] }
   ]
 }
 ```

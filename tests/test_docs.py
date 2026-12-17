@@ -97,7 +97,7 @@ class DocumentedCommands(unittest.TestCase):
 class Honesty(unittest.TestCase):
     def test_portable_use_case_skill_matches_the_shipped_fixture_count(self):
         skill = (ROOT / "plugins" / "qualixar-jev-decision-layer" / "skills" /
-                 "jev-use-cases" / "SKILL.md").read_text()
+                 "decision-recipes" / "SKILL.md").read_text()
         catalog = json.loads((ROOT / "plugins" / "qualixar-jev-decision-layer" /
                               "runtime" / "recipe_catalog.json").read_text())
         total = sum(len(entry["cases"]) for entry in catalog["fixtures"])

@@ -1726,7 +1726,7 @@ class AgyHookHandleTests(unittest.TestCase):
             first = agy_handle(event, binding_loader=lambda _path: {"policy": {"enabled": True, "provider": "typesafe"}, "workspace": _path, "scope": "exact"})
             second = agy_handle({**event, "invocationNum": 1}, binding_loader=lambda _path: {"policy": {"enabled": True, "provider": "typesafe"}, "workspace": _path, "scope": "exact"})
         self.assertEqual(set(first), {"injectSteps"})
-        self.assertIn("Qualixar Jev", first["injectSteps"][0]["ephemeralMessage"])
+        self.assertIn("Qualixar Decision Layer", first["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(second, {})
 
     def test_malformed_or_unenrolled_events_are_all_silently_empty(self):

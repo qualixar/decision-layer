@@ -1494,7 +1494,7 @@ class ClaudeHookMainEntryTests(unittest.TestCase):
                 code, out = self._run_main(
                     json.dumps({"hook_event_name": "SessionStart", "cwd": str(workspace)}).encode())
         self.assertEqual(code, 0)
-        self.assertIn("Qualixar Jev Decision Layer is enrolled", out)
+        self.assertIn("Qualixar Decision Layer is enrolled", out)
 
     def test_log_helper_writes_when_the_env_var_is_set_and_never_raises_otherwise(self):
         from jev_auto.claude_hook import _log

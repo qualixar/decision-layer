@@ -182,7 +182,7 @@ class EveryHostIsCovered(unittest.TestCase):
             "plugins/qualixar-jev-codex/runtime/jev_auto/hermes_tool.py",
         ),
         "vscode": (
-            "plugins/qualixar-jev-decision-layer/commands/jev-vscode.md",
+            "plugins/qualixar-jev-decision-layer/commands/decide-vscode.md",
             "plugins/qualixar-jev-decision-layer/runtime/jev_auto/vscode_adapter.py",
             "plugins/qualixar-jev-codex/runtime/jev_auto/vscode_adapter.py",
         ),

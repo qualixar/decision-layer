@@ -3,7 +3,7 @@ description: Replay the shipped synthetic fixtures through the local gate — of
 argument-hint: '[recipe id and variant, e.g. qualixar.patch-review adversarial]'
 ---
 
-Check the Qualixar Jev decision gate without spending anything.
+Check the Qualixar Decision Layer gates without spending anything.
 
 Arguments: `$ARGUMENTS`
 
@@ -13,4 +13,4 @@ This is fully offline: no provider is contacted, no key is used, and the workspa
 
 Report what both return. If `ok` and `all_passed` are true, say so and give the counts. If any case failed, show its `expected` and `observed` blocks and the `reasons` — a failure means the shipped gate no longer matches its recorded contract, which is a defect in the layer, not in the caller's input.
 
-**This is a contract check, not a benchmark.** The fixtures are hand-authored synthetic cases. Never present a passing run as evidence of Jev's accuracy, or as a measured token, cost or time saving.
+**This is a contract check, not a benchmark.** The fixtures are hand-authored synthetic cases. Never present a passing run as evidence of the Decision Layer's accuracy, or as a measured token, cost or time saving.

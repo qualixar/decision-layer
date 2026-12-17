@@ -1,7 +1,7 @@
 {
   "name": "qualixar-jev-layer",
   "interface": {
-    "displayName": "Qualixar Jev Layer"
+    "displayName": "Qualixar Decision Layer"
   },
   "plugins": [
     {

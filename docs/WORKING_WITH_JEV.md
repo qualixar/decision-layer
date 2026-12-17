@@ -1,5 +1,7 @@
 # Working with Jev
 
+> **Recipe ids.** Where a recipe id below has a built-in match in the 53-recipe catalog, it is shown with its new id (`qdecide catalog` lists them all). Ids that still start with `qualixar.` come from the 1.x catalog, which stays available under the `legacy` MCP profile and with `jev selftest`.
+
 Jev answers one kind of question well: **a bounded choice over material you supply.** Pick one of these options. Place this on that scale. Is this true, yes or no. It answers in one typed call, and it does not write, fetch, run or approve anything. Use it when a wrong small choice would cost you a detour. Skip it when the answer is obvious, or when you cannot write the options down.
 
 This page is for you and for your assistant (the "host model"). It covers when to call which tool, how to phrase a request, a first-session playbook for each kind of user, the exact argument shapes, how to read an answer, and [instruction templates](#instruction-templates-for-claudemd-agentsmd-and-copilot) you can paste into `CLAUDE.md`, `AGENTS.md` or Copilot's instructions. Install and setup are in the [README](../README.md#install-and-upgrade); security and data handling are in [SECURITY.md](SECURITY.md).
@@ -50,7 +52,7 @@ Every recipe named here ships in this release. The field names are the exact inp
 
 | You want to know | Recipe | Fields | Notes |
 |---|---|---|---|
-| Does the draft meet the brief? | `qualixar.brief-fit` | `query` = the brief, `candidate` = the draft excerpt | A three-level score: does not, partly, or directly meets it |
+| Does the draft meet the brief? | `content.brief-fit` | `query` = the brief, `candidate` = the draft excerpt | A three-level score: does not, partly, or directly meets it |
 | Does it follow the style guide? | `qualixar.brand-tone` | `query` = one style rule, `candidate` = the excerpt | One rule at a time. Give it the rule, not a mood |
 | Which format suits it? | `qualixar.content-repurpose` | `source_asset_summary`, `audience`, `goal`, `production_constraints`, `rights_review_status` | Fixed options: `short_video`, `newsletter`, `carousel`, `short_post`. Unclear rights give `unknown` |
 | Which review does it need before publishing? | `qualixar.publication-review` | `draft`, `checklist` | Fixed options: `editor_review`, `evidence_review`, `privacy_review`, `disclosure_review` |
@@ -73,9 +75,9 @@ Every recipe named here ships in this release. The field names are the exact inp
 
 | You want | Recipe or tool | Fields |
 |---|---|---|
-| A consistent read on one work item against written priorities | `qualixar.work-item-priority` | `work_item`, `stated_priorities`, `known_constraints`, `decision_horizon` |
-| Is a handoff really ready? | `qualixar.handoff-readiness` | `requirement`, `artifact_evidence` |
-| Does a proposal cover a requirement? | `qualixar.proposal-requirements` | `requirement`, `proposal_excerpt` |
+| A consistent read on one work item against written priorities | `business.work-item-priority` | `work_item`, `stated_priorities`, `known_constraints`, `decision_horizon` |
+| Is a handoff really ready? | `business.handoff-readiness` | `requirement`, `artifact_evidence` |
+| Does a proposal cover a requirement? | `business.proposal-requirements` | `requirement`, `proposal_excerpt` |
 | Does the release evidence meet one stated requirement? | `qualixar.release-readiness` | `requirement`, `release_evidence` |
 | Which of **my** teams owns this action? | `jev_route` with your own list | *"Use Jev to route this action between Finance, Legal and Delivery: …"* |
 
@@ -89,10 +91,10 @@ Every recipe named here ships in this release. The field names are the exact inp
 
 **Your first session:**
 
-1. Install, then run `/jev-selftest` (Claude Code) or ask for the Jev self-test. Every case should pass, offline.
-2. `/jev-setup ~/code` with child coverage if your repositories live under one parent folder. Choose **Jev reviewed internal** and tick **Advisory Jev tools**. Leave **automatic prompt guidance** off until you have seen what it adds.
-3. Allow the three offline tools in `permissions.allow` (names in the [README](../README.md#claude-code)).
-4. *"Route this with Jev: tasks `investigate`, `implement`, `review`. Task: …"* Check `candidate_id`, `confidence` and `receipt_id`.
+1. Install, then run `/decide-selftest` (Claude Code) or ask for the Decision Layer self-test. Every case should pass, offline.
+2. Run `/decide-setup` once. Choose your default engine (Gemini Decision 2 is pre-selected), paste its key, and turn the policy on. It covers every folder, so there is nothing to repeat per project. Leave **automatic prompt guidance** off until you have seen what it adds.
+3. Allow `decide_record` in `permissions.allow` if you like (name in the [README](../README.md#claude-code)); leave `decide_route` and `decide_run` on "ask".
+4. *"Route this with the Decision Layer: tasks `investigate`, `implement`, `review`. Task: …"* Check `candidate_id`, `confidence` and `receipt_id`.
 
 | Moment | Call | Branch on |
 |---|---|---|
@@ -100,7 +102,7 @@ Every recipe named here ships in this release. The field names are the exact inp
 | Before trusting an LLM extraction (config values, parsed logs, invoice fields) | `jev_verify` | `trustworthy`, then `unknown_fields` |
 | Before answering from RAG or memory hits | `jev_rerank` with `[{"fact_id", "content", "score"}]` | `should_abstain` |
 | A long diff | `jev_review_diff` | Where to start reading |
-| A tool failed | recipe `qualixar.retry-decision` (`failure`, `attempts_so_far`, `available_actions`) | Stop retrying on `stop` or `escalate`. The options are fixed: `retry_unchanged`, `retry_with_change`, `stop`, `escalate` |
+| A tool failed | recipe `engineering.retry-decision` (`failure`, `attempts_so_far`, `available_actions`) | Stop retrying on `stop` or `escalate`. The options are fixed: `retry_unchanged`, `retry_with_change`, `stop`, `escalate` |
 | A long tool output | recipe `qualixar.output-relevance` (`goal`, `tool_output`) or `jev_reduce` | Whether it is relevant, not whether it is correct |
 | Did I really finish? | recipe `qualixar.completion-gate` (`criterion`, `implementation_evidence`) | It is evidence for you, not a pass |
 
@@ -141,7 +143,7 @@ Every workspace tool needs `workspace_path`, an **absolute** folder path covered
  "data_classification": "internal-minimized"}
 
 // jev_recipe_try: "input" holds exactly the recipe's fields (see jev_recipe_catalog)
-{"workspace_path": "/abs/path", "recipe_id": "qualixar.brief-fit",
+{"workspace_path": "/abs/path", "recipe_id": "content.brief-fit",
  "input": {"query": "the brief", "candidate": "the draft excerpt"},
  "data_classification": "public"}
 // A missing or extra field: RECIPE_INPUT_INVALID.

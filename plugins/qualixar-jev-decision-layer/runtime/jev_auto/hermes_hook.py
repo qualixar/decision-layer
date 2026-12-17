@@ -14,8 +14,8 @@ from .settings import governing_workspace, load_policy
 
 
 _ELIGIBLE = re.compile(r"(?i)\b(fix|implement|refactor|debug|research|browser|review|test|build)\b")
-_PREFIX = "Qualixar Jev local shortlist (advisory):"
-_JEV_PREFIX = "Qualixar Jev decision (advisory):"
+_PREFIX = "Qualixar Decision Layer local shortlist (advisory):"
+_JEV_PREFIX = "Qualixar Decision Layer decision (advisory):"
 _RECEIPT = re.compile(r"[a-f0-9]{64}\Z")
 MAX_BROKER_SECONDS = 20
 

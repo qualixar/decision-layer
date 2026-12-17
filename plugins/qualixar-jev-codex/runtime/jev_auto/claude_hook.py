@@ -71,14 +71,14 @@ _LOCAL_TOOLS = (
 _ADVISORY = (
     "Gate on the returned confidence, not the top probability. Every answer is "
     "ADVISORY: it never replaces your judgment, the native permission prompt, or "
-    "a completion check. Never create or widen a Jev grant yourself."
+    "a completion check. Never create or widen a Decision Layer grant yourself."
 )
 _UNENROLLED = (
-    "Qualixar Jev Decision Layer is installed, but no active grant covers this "
-    "folder, so its workspace tools will return WORKSPACE_NOT_ENROLLED here. Do "
-    "not call them and do not try to enroll the folder. If the user wants Jev "
-    "here, they can run /jev-setup themselves; `/jev-setup <parent folder>` with "
-    "child coverage ticked covers every project under that folder once, for every harness."
+    "Qualixar Decision Layer is installed, but no active grant covers this "
+    "folder, so its old per-folder tools will return WORKSPACE_NOT_ENROLLED here. Do "
+    "not call them and do not try to enroll the folder. Decisions use the user-wide "
+    "policy instead: if the user has not picked a decision engine yet, they can run "
+    "/decide-setup themselves, which covers every folder and every harness at once."
 )
 
 
@@ -125,12 +125,12 @@ def _guidance(event_name: str, binding: dict[str, Any], here: Path) -> str:
         # Jev + Laya: only a restricted decision stays local, so say how to ask for one.
         arguments += (' For private or client content pass data_classification="restricted" instead'
                       ' (and provider="laya-mlx" for jev_typed_decide): it is decided by Laya on this Mac'
-                      ' and never sent to Jev.')
+                      ' and never sent to a cloud engine.')
 
     if event_name not in _FULL_GUIDANCE_EVENTS:
-        use = ("For a bounded decision (routing, ranking, triage, claim verification) use the Jev MCP tools"
-               if typed else "Jev can shortlist files (`jev_prepare`) or reduce long text (`jev_reduce`)")
-        return f"Qualixar Jev is enrolled for this workspace. {use}. {arguments} Ignore this if it does not apply."
+        use = ("For a bounded decision (routing, ranking, triage, claim verification) use the Decision Layer MCP tools"
+               if typed else "Decision Layer can shortlist files (`jev_prepare`) or reduce long text (`jev_reduce`)")
+        return f"Qualixar Decision Layer is enrolled for this workspace. {use}. {arguments} Ignore this if it does not apply."
 
     if typed:
         body = (
@@ -144,7 +144,7 @@ def _guidance(event_name: str, binding: dict[str, Any], here: Path) -> str:
             f"GENERIC_QUERY_NOT_ENROLLED; do not call them. Available: {_LOCAL_TOOLS}."
         )
     return (
-        f"Qualixar Jev Decision Layer is enrolled for this workspace.{coverage} {body} "
+        f"Qualixar Decision Layer is enrolled for this workspace.{coverage} {body} "
         f"{arguments} Put relative paths, not absolute home paths, inside content fields: "
         f"the secret screen rejects those. {_ADVISORY}"
     )
