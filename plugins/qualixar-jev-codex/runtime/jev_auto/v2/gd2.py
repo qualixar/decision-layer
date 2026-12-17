@@ -1,0 +1,303 @@
+"""Gemini Decision 2 stdlib HTTPS adapter. One attempt, no silent retry.
+
+The public decision endpoint is fixed. The caller-supplied transport is only
+for tests; production posts once over HTTPS and never repeats a call that may
+already have been billed or that returned a malformed answer.
+"""
+
+from __future__ import annotations
+
+import http.client
+import os
+import re
+import socket
+import ssl
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from ..common import AutoError, canonical, decode, number, require_clean
+
+GD2_HOST = "generativelanguage.googleapis.com"
+GD2_PATH = "/v1beta/decisions"
+GD2_MODEL = "gemini-decision-2"
+GD2_MAX_INPUT_TOKENS_INTERACTIVE = 32_000
+GD2_MAX_INPUT_TOKENS_OFFLINE = 240_000
+
+_KEY_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+_KEY_LINE = re.compile(
+    r"^\s*(?:export\s+)?(GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*(.*?)\s*$"
+)
+_SECRETS_READ_LIMIT = 1_048_576
+_RESPONSE_READ_LIMIT = 1_000_000
+
+
+def resolve_gd2_api_key(
+    env: Mapping[str, str] | None = None,
+    secrets_file: Path | None = None,
+) -> str:
+    """Return the first configured key. Never include the key in an error."""
+    source = os.environ if env is None else env
+    found = _key_from_mapping(source)
+    if found:
+        return found
+    if secrets_file is not None:
+        found = _key_from_secrets_file(Path(secrets_file))
+        if found:
+            return found
+    raise AutoError("GD2_API_KEY_MISSING")
+
+
+def validate_gd2_response(raw: Any, questions: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate one decision payload. A missing model field is allowed."""
+    if not isinstance(raw, dict):
+        raise AutoError("GD2_RESPONSE_SHAPE")
+    model_served = raw.get("model") if isinstance(raw.get("model"), str) else None
+    answers = raw.get("answers")
+    if not isinstance(answers, dict) or set(answers) != set(questions):
+        raise AutoError("ANSWER_IDS")
+    validated: dict[str, Any] = {}
+    for key, question in questions.items():
+        validated[key] = _validate_answer(answers[key], question)
+    return {
+        "model_requested": GD2_MODEL,
+        "model_served": model_served,
+        "answers": validated,
+        "usage": _usage(raw.get("usage")),
+    }
+
+
+class GD2Client:
+    """Single-shot client. Transport errors and bad answers are not retried."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        api_key: str | None = None,
+        transport: Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]] | None = None,
+    ) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._api_key = api_key
+        self._transport = transport
+
+    def build_payload(
+        self,
+        state: Any,
+        questions: Mapping[str, Any],
+        *,
+        media_parts: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        text = state if isinstance(state, str) else canonical(state).decode("utf-8")
+        blocks: list[Any] = [{"type": "text", "text": text}]
+        if media_parts:
+            for part in media_parts:
+                if not isinstance(part, Mapping):
+                    raise AutoError("MEDIA_PART")
+                blocks.append(dict(part))
+        return {"model": GD2_MODEL, "input": blocks, "questions": dict(questions)}
+
+    def evaluate(
+        self,
+        state: Any,
+        questions: Mapping[str, Any],
+        *,
+        media_parts: Sequence[Mapping[str, Any]] | None = None,
+        allow_context: bool = False,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        key = self._api_key if isinstance(self._api_key, str) and self._api_key else resolve_gd2_api_key()
+        payload = self.build_payload(state, questions, media_parts=media_parts)
+        require_clean(payload, (key,), allow_context=allow_context)
+        body = canonical(payload)
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        url = f"https://{GD2_HOST}{GD2_PATH}"
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        started = time.monotonic()
+        status, raw_body = self._exchange(url, headers, body, float(timeout))
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if status != 200:
+            raise AutoError(f"GD2_HTTP_{status}")
+        validated = validate_gd2_response(decode(raw_body, _RESPONSE_READ_LIMIT), questions)
+        result = {**validated, "provider": "gemini-decision-2", "elapsed_ms": elapsed_ms}
+        require_clean(result, (key,), allow_context=allow_context)
+        return result
+
+    def _exchange(self, url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+        try:
+            if self._transport is not None:
+                status, payload = self._transport(url, headers, body, timeout)
+            else:
+                status, payload = _https_post(headers, body, timeout)
+        except AutoError:
+            raise
+        except TimeoutError:
+            raise AutoError("GD2_TIMEOUT") from None
+        except Exception:
+            raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY") from None
+        if isinstance(status, bool) or not isinstance(status, int) or not isinstance(payload, (bytes, bytearray)):
+            raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY")
+        return status, bytes(payload)
+
+
+def _key_from_mapping(source: Mapping[str, str]) -> str:
+    for name in _KEY_NAMES:
+        value = source.get(name)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _key_from_secrets_file(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        return ""
+    try:
+        size = path.stat().st_size
+        if size > _SECRETS_READ_LIMIT:
+            return ""
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise AutoError("GD2_API_KEY_MISSING") from None
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = _KEY_LINE.match(line)
+        if match is None:
+            continue
+        value = _unquote(match.group(2).strip())
+        if value and match.group(1) not in found:
+            found[match.group(1)] = value
+    return _key_from_mapping(found)
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def _validate_answer(answer: Any, question: Any) -> dict[str, Any]:
+    if not isinstance(question, dict):
+        raise AutoError("QUESTION_SHAPE")
+    kind = question.get("type")
+    if isinstance(answer, dict) and "type" in answer and answer.get("type") != kind:
+        raise AutoError("ANSWER_TYPE")
+    if kind == "noul":
+        return _validate_noul(answer)
+    if kind == "choice":
+        return _validate_choice(answer, question)
+    if kind == "score":
+        return _validate_score(answer, question)
+    raise AutoError("ANSWER_TYPE")
+
+
+def _validate_noul(answer: Any) -> dict[str, Any]:
+    value = answer.get("noul") if isinstance(answer, dict) else answer
+    if not number(value):
+        raise AutoError("NOUL_RANGE")
+    return {"type": "noul", "noul": value}
+
+
+def _validate_choice(answer: Any, question: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(answer, dict):
+        raise AutoError("ANSWER_TYPE")
+    labels = _choice_labels(question.get("criteria"))
+    probabilities = _probabilities(answer.get("probabilities"), labels)
+    _check_sum(probabilities, len(labels))
+    choice = answer.get("choice")
+    if choice not in labels or probabilities[choice] < max(probabilities.values()) - 1e-4:
+        raise AutoError("CHOICE_ARGMAX")
+    out: dict[str, Any] = {"type": "choice", "choice": choice, "probabilities": probabilities}
+    if "confidence" in answer:
+        out["confidence"] = _confidence(answer.get("confidence"))
+    return out
+
+
+def _validate_score(answer: Any, question: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(answer, dict):
+        raise AutoError("ANSWER_TYPE")
+    criteria = question.get("criteria")
+    if not isinstance(criteria, (list, tuple)) or len(criteria) < 2:
+        raise AutoError("SCORE_LEVELS")
+    levels = len(criteria)
+    labels = {str(index) for index in range(levels)}
+    probabilities = _probabilities(answer.get("probabilities"), labels)
+    _check_sum(probabilities, levels)
+    score = answer.get("score")
+    if not number(score, 0, levels - 1):
+        raise AutoError("SCORE_EXPECTATION")
+    expected = sum(int(key) * float(value) for key, value in probabilities.items())
+    if abs(float(score) - expected) > 0.01 + 1e-9:
+        raise AutoError("SCORE_EXPECTATION")
+    if "confidence" not in answer:
+        raise AutoError("CONFIDENCE_RANGE")
+    return {
+        "type": "score",
+        "score": score,
+        "probabilities": probabilities,
+        "confidence": _confidence(answer.get("confidence")),
+    }
+
+
+def _choice_labels(criteria: Any) -> set[Any]:
+    if isinstance(criteria, (dict, list, tuple, set)) and criteria:
+        return set(criteria)
+    raise AutoError("CHOICE_OPTIONS")
+
+
+def _probabilities(raw: Any, labels: set[Any]) -> dict[Any, Any]:
+    if not isinstance(raw, dict) or set(raw) != labels or not all(number(value) for value in raw.values()):
+        raise AutoError("PROBABILITIES")
+    return dict(raw)
+
+
+def _check_sum(probabilities: Mapping[Any, Any], count: int) -> None:
+    total = sum(float(value) for value in probabilities.values())
+    if abs(total - 1.0) > max(1e-4, count * 1e-5):
+        raise AutoError("PROBABILITY_SUM")
+
+
+def _confidence(value: Any) -> Any:
+    if not number(value):
+        raise AutoError("CONFIDENCE_RANGE")
+    return value
+
+
+def _usage(raw: Any) -> dict[str, int | None]:
+    if raw is None:
+        return {"input_tokens": None, "output_tokens": None}
+    if not isinstance(raw, dict):
+        raise AutoError("USAGE_SHAPE")
+    return {
+        "input_tokens": _usage_int(raw, ("total_input_tokens", "input_tokens")),
+        "output_tokens": _usage_int(raw, ("output_tokens", "total_output_tokens")),
+    }
+
+
+def _usage_int(raw: Mapping[str, Any], names: tuple[str, ...]) -> int | None:
+    for name in names:
+        if name not in raw or raw[name] is None:
+            continue
+        value = raw[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise AutoError("USAGE_VALUE")
+        return value
+    return None
+
+
+def _https_post(headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, bytes]:
+    connection = http.client.HTTPSConnection(
+        GD2_HOST, timeout=timeout, context=ssl.create_default_context()
+    )
+    try:
+        connection.request("POST", GD2_PATH, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read(_RESPONSE_READ_LIMIT + 1)
+    except TimeoutError:
+        raise AutoError("GD2_TIMEOUT") from None
+    except (http.client.HTTPException, socket.timeout, ssl.SSLError, OSError):
+        raise AutoError("GD2_TRANSPORT_FAILURE_NO_RETRY") from None
+    finally:
+        connection.close()

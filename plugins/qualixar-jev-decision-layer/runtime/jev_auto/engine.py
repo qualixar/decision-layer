@@ -279,6 +279,33 @@ class Engine:
                 'receipt_id':result['receipt_id'],'calibration_status':result['calibration_status'],
                 'required_followup':['run_changed_tests','independent_code_review'],
                 'execution_authorized':False}
+    def evaluate_v2(self,req):
+        """Run an adl.recipe.v2 pack inside the broker before any payload compaction."""
+        from .v2.ledger import SpendLedger
+        from .v2.receipt import CalibrationLedger
+        from .v2.runner import run_v2_recipe
+
+        base=self.base or home_root()
+        spend=SpendLedger(base/'v2_spend.sqlite3')
+        cal=CalibrationLedger(base/'v2_calibration.sqlite3')
+        return run_v2_recipe(
+            req.get('recipe'),
+            req.get('state'),
+            facts=req.get('facts'),
+            media_parts=req.get('media_parts'),
+            media_metadata=req.get('media_metadata'),
+            dynamic_candidates=req.get('dynamic_candidates'),
+            data_classification=req.get('data_classification','restricted'),
+            provider=req.get('provider','gemini-decision-2'),
+            workspace_path=self.workspace,
+            base=self.base,
+            spend_ledger=spend,
+            calibration_ledger=cal,
+            category=req.get('category','engineering_critical'),
+            untrusted_content=req.get('untrusted_content'),
+            trusted_state_only=req.get('trusted_state_only'),
+            language=req.get('language','en'),
+        )
     def recall(self,key,start=1,end=120):
         if not isinstance(start,int) or isinstance(start,bool) or not isinstance(end,int) or isinstance(end,bool) or start<1 or end<start or end-start>=300:raise AutoError('RECALL_RANGE')
         obj=self.store.get(key)
@@ -349,6 +376,7 @@ class Engine:
         if op=='verify':return self.verify_extraction(req)
         if op=='rerank':return self.rerank_memories(req)
         if op=='recipe_try':return self.try_recipe(req)
+        if op=='v2_recipe':return self.evaluate_v2(req)
         if op=='review_diff':return self.review_diff(req)
         if op=='browser':return self.browser(req)
         if op=='sieve':

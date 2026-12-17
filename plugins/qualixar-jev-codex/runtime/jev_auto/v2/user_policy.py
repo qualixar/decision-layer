@@ -1,0 +1,317 @@
+"""User-global safe-by-default and user-configurable policy (`scope: "user"`).
+
+Preserves all v1 workspace and descendant invariants (`settings.descendant_root_allowed`
+is untouched and workspace revocations/refusals strictly override user-global fallback).
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Mapping
+
+from ..common import (
+    AutoError,
+    canonical,
+    home_root,
+    on_disk,
+    read_private,
+    write_private,
+)
+from ..settings import enrollment_binding
+
+USER_POLICY_SCHEMA_VERSION = 2
+MEDIA_EGRESS_MODES = ("deny", "ask", "allow_paid_cloud")
+DATA_CLASSIFICATIONS = ("public", "internal-minimized", "restricted")
+VALID_PROVIDERS = ("gemini-decision-2", "typesafe", "openrouter", "laya-mlx")
+DEFAULT_SECRET_GLOBS = (
+    ".env",
+    ".env.*",
+    "*.env",
+    "*secret*",
+    "*credential*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "*kubeconfig*",
+    "*token*",
+    "*.netrc",
+    ".aws/*",
+    ".ssh/*",
+)
+DEFAULT_OVERLAY_DIR_NAME = ".config/qualixar-decision-layer/packs"
+
+_MAX_USER_POLICY_BYTES = 32_000
+_MAX_PATH_LIST_ITEMS = 200
+
+
+def default_user_policy() -> dict[str, Any]:
+    """Return a safe-by-default user-global policy (`enabled: False`, `restricted`, `ask`)."""
+    return {
+        "schema_version": USER_POLICY_SCHEMA_VERSION,
+        "scope": "user",
+        "enabled": False,
+        "default_data_classification": "restricted",
+        "media_egress": "ask",
+        "cloud_providers_enabled": [],
+        "monthly_cap_usd": 5.0,
+        "soft_cap_ratio": 0.80,
+        "deny_globs": list(DEFAULT_SECRET_GLOBS),
+        "deny_paths": [],
+        "allow_paths": [],
+        "overlay_packs_dir": str(Path.home() / DEFAULT_OVERLAY_DIR_NAME),
+    }
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _is_valid_string_list(value: Any, *, max_items: int = _MAX_PATH_LIST_ITEMS) -> bool:
+    if not isinstance(value, list) or len(value) > max_items:
+        return False
+    return all(
+        isinstance(item, str) and bool(item.strip()) and "\x00" not in item
+        for item in value
+    )
+
+
+def validate_user_policy(policy: Any) -> dict[str, Any]:
+    """Validate exact schema v2 types and bounds; raise AutoError('USER_POLICY_INVALID') on failure."""
+    if not isinstance(policy, dict):
+        raise AutoError("USER_POLICY_INVALID")
+
+    schema_version = policy.get("schema_version")
+    if (
+        not isinstance(schema_version, int)
+        or isinstance(schema_version, bool)
+        or schema_version != USER_POLICY_SCHEMA_VERSION
+    ):
+        raise AutoError("USER_POLICY_INVALID")
+
+    if policy.get("scope") != "user" or not isinstance(policy.get("scope"), str):
+        raise AutoError("USER_POLICY_INVALID")
+
+    if not isinstance(policy.get("enabled"), bool):
+        raise AutoError("USER_POLICY_INVALID")
+
+    classification = policy.get("default_data_classification")
+    if not isinstance(classification, str) or classification not in DATA_CLASSIFICATIONS:
+        raise AutoError("USER_POLICY_INVALID")
+
+    egress = policy.get("media_egress")
+    if not isinstance(egress, str) or egress not in MEDIA_EGRESS_MODES:
+        raise AutoError("USER_POLICY_INVALID")
+
+    providers = policy.get("cloud_providers_enabled")
+    if not isinstance(providers, list) or not all(
+        isinstance(p, str) and p in VALID_PROVIDERS for p in providers
+    ):
+        raise AutoError("USER_POLICY_INVALID")
+
+    monthly_cap = policy.get("monthly_cap_usd")
+    if not _is_finite_number(monthly_cap) or not (0.0 <= float(monthly_cap) <= 1000.0):
+        raise AutoError("USER_POLICY_INVALID")
+
+    soft_cap = policy.get("soft_cap_ratio")
+    if not _is_finite_number(soft_cap) or not (0.0 < float(soft_cap) <= 1.0):
+        raise AutoError("USER_POLICY_INVALID")
+
+    for list_field in ("deny_globs", "deny_paths", "allow_paths"):
+        if not _is_valid_string_list(policy.get(list_field)):
+            raise AutoError("USER_POLICY_INVALID")
+
+    overlay_dir = policy.get("overlay_packs_dir")
+    if (
+        not isinstance(overlay_dir, str)
+        or not overlay_dir.strip()
+        or "\x00" in overlay_dir
+    ):
+        raise AutoError("USER_POLICY_INVALID")
+
+    try:
+        encoded = canonical(policy)
+    except AutoError:
+        raise AutoError("USER_POLICY_INVALID") from None
+    if len(encoded) > _MAX_USER_POLICY_BYTES:
+        raise AutoError("USER_POLICY_INVALID")
+
+    return dict(policy)
+
+
+def user_policy_path(base: Path | None = None) -> Path:
+    """Return the path to the private user-global policy JSON file."""
+    return (Path(base) if base is not None else home_root()) / "user_policy.json"
+
+
+def load_user_policy(base: Path | None = None) -> dict[str, Any] | None:
+    """Read and validate `user_policy.json` via private storage, or return None if absent."""
+    path = user_policy_path(base)
+    try:
+        raw = read_private(path, _MAX_USER_POLICY_BYTES)
+    except FileNotFoundError:
+        return None
+    return validate_user_policy(raw)
+
+
+def save_user_policy(policy: dict[str, Any], base: Path | None = None) -> Path:
+    """Validate and atomically write `user_policy.json` with 0600 permissions."""
+    validated = validate_user_policy(policy)
+    path = user_policy_path(base)
+    write_private(path, validated)
+    return path
+
+
+def _canonical_fs_path(raw: str | Path) -> Path:
+    """Resolve symlinks, `~`, and filesystem letter-case on case-insensitive volumes."""
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise AutoError("USER_POLICY_PATH_DENIED") from None
+    if resolved.exists():
+        return on_disk(resolved)
+    tail: list[str] = []
+    cur = resolved
+    while cur != cur.parent and not cur.exists():
+        tail.append(cur.name)
+        cur = cur.parent
+    anchor = on_disk(cur) if cur.exists() else cur
+    for part in reversed(tail):
+        anchor = anchor / part
+    return anchor
+
+
+def _is_equal_or_inside(target: Path, boundary: Path) -> bool:
+    try:
+        target.relative_to(boundary)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_effective_policy(
+    workspace_path: str | Path | None = None,
+    *,
+    base: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve active policy with strict precedence:
+
+    1. Explicit v1 workspace or ancestor descendant grant wins if enrolled.
+    2. Explicit workspace revocation/refusal (`AUTO_DISABLED_OR_EXPIRED`) ALWAYS wins
+       and never falls back to user-global policy.
+    3. Only on `WORKSPACE_NOT_ENROLLED` (or `workspace_path is None`), fall back to
+       enabled user-global policy subject to `deny_paths` and `allow_paths`.
+    """
+    has_workspace = workspace_path is not None
+    if has_workspace:
+        if isinstance(workspace_path, str) and (not workspace_path or "\x00" in workspace_path):
+            raise AutoError("WORKSPACE_REQUIRED")
+        try:
+            return enrollment_binding(workspace_path, base)
+        except AutoError as err:
+            if str(err) != "WORKSPACE_NOT_ENROLLED":
+                # Explicit revocation/refusal (`AUTO_DISABLED_OR_EXPIRED`) or unsafe
+                # symlink/workspace error must never be bypassed by user-global policy.
+                raise
+
+    user_policy = load_user_policy(base)
+    if user_policy is None or user_policy.get("enabled") is not True:
+        raise AutoError("WORKSPACE_NOT_ENROLLED")
+
+    resolved_workspace: Path | None = None
+    if has_workspace and workspace_path is not None:
+        canonical_target = _canonical_fs_path(workspace_path)
+        for denied_raw in user_policy["deny_paths"]:
+            denied_bound = _canonical_fs_path(denied_raw)
+            if _is_equal_or_inside(canonical_target, denied_bound):
+                raise AutoError("USER_POLICY_PATH_DENIED")
+
+        allow_list = user_policy["allow_paths"]
+        if allow_list:
+            allowed_any = any(
+                _is_equal_or_inside(canonical_target, _canonical_fs_path(allowed_raw))
+                for allowed_raw in allow_list
+            )
+            if not allowed_any:
+                raise AutoError("USER_POLICY_PATH_DENIED")
+
+        resolved_workspace = Path(workspace_path).expanduser().resolve()
+
+    return {
+        "scope": "user",
+        "workspace": resolved_workspace,
+        "policy": user_policy,
+    }
+
+
+def check_media_egress(
+    policy: Mapping[str, Any],
+    *,
+    data_classification: str,
+    provider: str,
+) -> dict[str, Any]:
+    """Evaluate Invariant I3 (Egress Precedes Model Selection)."""
+    if not isinstance(data_classification, str) or data_classification not in DATA_CLASSIFICATIONS:
+        return {
+            "allowed": False,
+            "action": "abstain",
+            "reason": "ABSTAIN_INVALID_DATA_CLASSIFICATION",
+        }
+
+    if data_classification == "restricted" and provider != "laya-mlx":
+        return {
+            "allowed": False,
+            "action": "abstain",
+            "reason": "ABSTAIN_RESTRICTED_CLOUD_BLOCKED",
+        }
+
+    if provider == "laya-mlx":
+        return {
+            "allowed": True,
+            "action": "allow",
+            "reason": "LOCAL_ONLY",
+        }
+
+    mode = policy.get("media_egress", "ask")
+    if mode == "deny":
+        return {
+            "allowed": False,
+            "action": "deny",
+            "reason": "MEDIA_EGRESS_DENIED",
+        }
+    if mode == "ask":
+        return {
+            "allowed": False,
+            "action": "ask",
+            "reason": "MEDIA_EGRESS_APPROVAL_REQUIRED",
+        }
+    if mode == "allow_paid_cloud":
+        enabled_providers = policy.get("cloud_providers_enabled", [])
+        if (
+            isinstance(enabled_providers, (list, tuple, set, frozenset))
+            and provider in VALID_PROVIDERS
+            and provider in enabled_providers
+        ):
+            return {
+                "allowed": True,
+                "action": "allow",
+                "reason": "MEDIA_EGRESS_ALLOWED",
+            }
+        return {
+            "allowed": False,
+            "action": "deny",
+            "reason": "PROVIDER_NOT_ENABLED",
+        }
+
+    return {
+        "allowed": False,
+        "action": "deny",
+        "reason": "MEDIA_EGRESS_DENIED",
+    }

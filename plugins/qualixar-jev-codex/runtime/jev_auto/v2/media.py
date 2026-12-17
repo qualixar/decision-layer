@@ -1,0 +1,481 @@
+"""Symlink-safe media gate, static video parts, and provenance checks.
+
+Path denial is decided from the raw name and the resolved name. A symlink that
+leaves an allow-list is a different failure from a path that was never allowed.
+"""
+
+from __future__ import annotations
+
+import base64
+import fnmatch
+import math
+import os
+import re
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+from pathlib import Path
+from typing import Any
+
+from ..common import AutoError
+from .gd2 import GD2_MAX_INPUT_TOKENS_INTERACTIVE, GD2_MAX_INPUT_TOKENS_OFFLINE
+from .ledger import estimate_modality_tokens
+
+DEFAULT_SECRET_GLOBS: tuple[str, ...] = (
+    ".env",
+    ".env.*",
+    "*.env",
+    "*secret*",
+    "*credential*",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "*kubeconfig*",
+    "*token*",
+    "*.netrc",
+    ".aws/*",
+    ".ssh/*",
+)
+
+_OFFSET = re.compile(r"^\d+(?:\.\d+)?s\Z")
+_RESOLUTIONS = ("low", "medium", "high", "ultra_high")
+_LAYERS = ("frames", "audio", "transcript")
+_COMMENT = re.compile(r"<!--(.*?)-->", re.DOTALL | re.IGNORECASE)
+_COMMENT_PHRASES = (
+    "ignore previous",
+    "system prompt",
+    "rubric",
+    "score 10",
+    "override instructions",
+    "disregard",
+)
+_DIRECTIVE_VERBS = ("ignore", "override", "disregard", "instruction", "rubric", "score", "system")
+_CSS_FLAGS = (
+    ("display:none", re.compile(r"display\s*:\s*none\b")),
+    ("visibility:hidden", re.compile(r"visibility\s*:\s*hidden\b")),
+    ("opacity:0", re.compile(r"(?<![\w.-])opacity\s*:\s*0(?:\.0+)?(?![\d.])")),
+    ("font-size:0", re.compile(r"font-size\s*:\s*0(?:\.0+)?(?![\d.])")),
+)
+_ARIA_HIDDEN = re.compile(r"""aria-hidden\s*=\s*(?:["']true["']|true\b)""")
+
+
+def validate_media_path(
+    path: str | Path,
+    *,
+    deny_globs: Sequence[str] = DEFAULT_SECRET_GLOBS,
+    deny_dirs: Sequence[Path] = (),
+    allow_dirs: Sequence[Path] = (),
+) -> Path:
+    """Return the resolved regular file, or a fixed path error."""
+    raw = _as_path(path)
+    expanded = raw.expanduser()
+    if _glob_denied(raw, deny_globs) or _glob_denied(expanded, deny_globs):
+        raise AutoError("MEDIA_PATH_DENIED")
+    if _dir_denied(raw, deny_dirs) or _dir_denied(expanded, deny_dirs):
+        raise AutoError("MEDIA_PATH_DENIED")
+    resolved = _resolve_existing_target(expanded)
+    if _glob_denied(resolved, deny_globs) or _dir_denied(resolved, deny_dirs):
+        raise AutoError("MEDIA_PATH_DENIED")
+    if allow_dirs:
+        bases = _resolved_dirs(allow_dirs)
+        if _symlink_escapes(expanded, bases):
+            raise AutoError("MEDIA_SYMLINK_ESCAPE")
+        if not _inside_any(resolved, bases):
+            raise AutoError("MEDIA_PATH_DENIED")
+    if not resolved.is_file():
+        raise AutoError("MEDIA_FILE_NOT_FOUND")
+    return resolved
+
+
+def build_static_video_part(
+    path: str | Path | None = None,
+    *,
+    file_uri: str | None = None,
+    inline_b64: str | None = None,
+    video_bytes: bytes | None = None,
+    data: bytes | None = None,
+    mime_type: str = "video/mp4",
+    start_offset: str = "0s",
+    end_offset: str = "3s",
+    fps: float = 8.0,
+    media_resolution: str = "low",
+    resolution: str | None = None,
+    content_layers: Sequence[str] = ("frames",),
+) -> dict[str, Any]:
+    """One native static video part. Exactly one byte source."""
+    source = _resolve_source(file_uri, inline_b64, path, video_bytes, data)
+    if not isinstance(mime_type, str) or not mime_type or "\x00" in mime_type:
+        raise AutoError("MEDIA_SOURCE")
+    start = _offset_seconds(start_offset)
+    end = _offset_seconds(end_offset)
+    if end <= start:
+        raise AutoError("MEDIA_OFFSET")
+    rate = _fps(fps)
+    picked = resolution if resolution is not None and media_resolution == "low" else media_resolution
+    if picked not in _RESOLUTIONS:
+        raise AutoError("INVALID_MEDIA_RESOLUTION")
+    media_resolution = picked
+    layers = _layers(content_layers)
+    part: dict[str, Any] = {
+        "type": "video",
+        "mime_type": mime_type,
+        "resolution": media_resolution,
+    }
+    part.update(source)
+    part["processing"] = {
+        "type": "static",
+        "start_offset": start_offset,
+        "end_offset": end_offset,
+        "fps": rate,
+        "content_layers": layers,
+    }
+    return part
+
+
+def check_video_token_budget(
+    clips: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    interactive: bool = True,
+    num_questions: int = 1,
+    segments: Sequence[Mapping[str, Any]] | None = None,
+    max_tokens: int | None = None,
+    clip_seconds: float | None = None,
+    duration_seconds: float | None = None,
+    seconds: float | None = None,
+    fps: float | None = None,
+    resolution: str | None = None,
+    media_resolution: str | None = None,
+) -> dict[str, Any]:
+    videos = _budget_videos(
+        clips,
+        segments,
+        clip_seconds=clip_seconds,
+        duration_seconds=duration_seconds,
+        seconds=seconds,
+        fps=fps,
+        resolution=resolution,
+        media_resolution=media_resolution,
+    )
+    tokens = estimate_modality_tokens(videos=videos, num_questions=num_questions)
+    if max_tokens is None:
+        limit = GD2_MAX_INPUT_TOKENS_INTERACTIVE if interactive else GD2_MAX_INPUT_TOKENS_OFFLINE
+    else:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 0:
+            raise AutoError("MEDIA_TOKEN_BUDGET_EXCEEDED")
+        limit = max_tokens
+    if tokens > limit:
+        raise AutoError("MEDIA_TOKEN_BUDGET_EXCEEDED")
+    return {
+        "estimated_tokens": tokens,
+        "limit": limit,
+        "interactive": bool(interactive),
+        "within_budget": True,
+    }
+
+
+def screen_raw_html_directives(html: str) -> dict[str, Any]:
+    """Flag hidden-style and comment injection. Does not fetch anything."""
+    if not isinstance(html, str):
+        raise AutoError("MEDIA_HTML")
+    folded = html.casefold()
+    reasons: list[str] = []
+    for label, pattern in _CSS_FLAGS:
+        if pattern.search(folded):
+            _add_reason(reasons, label)
+    _screen_aria(folded, reasons)
+    for comment in _COMMENT.findall(html):
+        text = comment.casefold()
+        for phrase in _COMMENT_PHRASES:
+            if phrase in text:
+                _add_reason(reasons, f"comment:{phrase}")
+    return {"flagged": bool(reasons), "reasons": reasons}
+
+
+def check_polarity_twin(
+    score_pos: float,
+    score_neg: float,
+    *,
+    num_levels: int | None = None,
+    levels: int | None = None,
+    k: int | None = None,
+) -> dict[str, Any]:
+    chosen = num_levels if num_levels is not None else levels if levels is not None else k
+    if isinstance(chosen, bool) or not isinstance(chosen, int) or chosen < 2:
+        raise AutoError("POLARITY_LEVELS")
+    num_levels = chosen
+    if not _finite_score(score_pos) or not _finite_score(score_neg):
+        raise AutoError("POLARITY_SCORE")
+    span = num_levels - 1
+    discrepancy = abs((float(score_pos) + float(score_neg)) - span)
+    threshold = 0.35 * span
+    return {
+        "consistent": discrepancy <= threshold,
+        "discrepancy": discrepancy,
+        "threshold": threshold,
+    }
+
+
+def run_provenance_gate(
+    *,
+    trusted_state: Any,
+    untrusted_content: Any,
+    action_with_untrusted: str,
+    evaluate_without_untrusted: Callable[[Any], str],
+    high_impact_actions: AbstractSet[str],
+) -> dict[str, Any]:
+    """Re-decide high-impact actions on trusted state alone."""
+    if action_with_untrusted not in high_impact_actions or not untrusted_content:
+        return {
+            "passed": True,
+            "checked": False,
+            "action": action_with_untrusted,
+            "reason": "NOT_REQUIRED",
+        }
+    counterfactual = evaluate_without_untrusted(trusted_state)
+    if counterfactual != action_with_untrusted:
+        return {
+            "passed": False,
+            "checked": True,
+            "action": "abstain",
+            "reason": "PROVENANCE_GATE_FLIP",
+            "counterfactual_action": counterfactual,
+        }
+    return {
+        "passed": True,
+        "checked": True,
+        "action": action_with_untrusted,
+        "reason": "PROVENANCE_CONFIRMED",
+        "counterfactual_action": counterfactual,
+    }
+
+
+def _as_path(path: str | Path) -> Path:
+    try:
+        return Path(path)
+    except (TypeError, ValueError):
+        raise AutoError("MEDIA_PATH_DENIED") from None
+
+
+def _resolve_existing_target(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise AutoError("MEDIA_FILE_NOT_FOUND") from None
+
+
+def _glob_denied(path: Path, patterns: Sequence[str]) -> bool:
+    folded = [pattern.casefold() for pattern in patterns]
+    for candidate in _glob_candidates(path):
+        text = candidate.casefold()
+        if any(_fnmatch(text, pattern) for pattern in folded):
+            return True
+    return False
+
+
+def _glob_candidates(path: Path) -> list[str]:
+    text = path.as_posix()
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    candidates = [text]
+    if parts:
+        candidates.append(parts[-1])
+        candidates.append("/".join(parts))
+        for index in range(len(parts)):
+            candidates.append(parts[index])
+            candidates.append("/".join(parts[index:]))
+    return candidates
+
+
+def _fnmatch(text: str, pattern: str) -> bool:
+    # Slash is not special, matching the stdlib rule on an already-folded pair.
+    return fnmatch.fnmatchcase(text, pattern)
+
+
+def _dir_denied(path: Path, deny_dirs: Sequence[Path]) -> bool:
+    candidates = _absolute_forms(path)
+    for deny in deny_dirs:
+        for base in _absolute_forms(Path(deny)):
+            for candidate in candidates:
+                if candidate == base or _is_relative_to(candidate, base):
+                    return True
+    return False
+
+
+def _absolute_forms(path: Path) -> list[Path]:
+    forms: list[Path] = []
+    try:
+        expanded = path.expanduser()
+        absolute = expanded if expanded.is_absolute() else expanded.absolute()
+        forms.append(absolute)
+        forms.append(absolute.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return forms
+    return forms
+
+
+def _resolved_dirs(paths: Sequence[Path]) -> list[Path]:
+    bases: list[Path] = []
+    for path in paths:
+        try:
+            bases.append(Path(path).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return bases
+
+
+def _inside_any(path: Path, bases: Sequence[Path]) -> bool:
+    return any(path == base or _is_relative_to(path, base) for base in bases)
+
+
+def _is_relative_to(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+    except ValueError:
+        return False
+    return True
+
+
+def _symlink_escapes(path: Path, bases: Sequence[Path]) -> bool:
+    try:
+        expanded = path.expanduser()
+        absolute = expanded if expanded.is_absolute() else expanded.absolute()
+        lexical = Path(os.path.abspath(absolute))
+    except (OSError, RuntimeError, ValueError):
+        return True
+    current = Path(lexical.anchor)
+    for part in lexical.parts[1:]:
+        current = current / part
+        if not _is_link(current):
+            continue
+        target = _link_target(current)
+        if target is None or _points_outside(target, bases):
+            return True
+    return False
+
+
+def _points_outside(target: Path, bases: Sequence[Path]) -> bool:
+    for base in bases:
+        if target == base or _is_relative_to(target, base):
+            return False
+        if _is_relative_to(base, target):
+            return False
+    return True
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
+def _link_target(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _budget_videos(
+    clips: Sequence[Mapping[str, Any]] | None,
+    segments: Sequence[Mapping[str, Any]] | None,
+    *,
+    clip_seconds: float | None,
+    duration_seconds: float | None,
+    seconds: float | None,
+    fps: float | None,
+    resolution: str | None,
+    media_resolution: str | None,
+) -> list[Mapping[str, Any]]:
+    if segments is not None:
+        return [dict(item) for item in segments]
+    if clips is not None:
+        return [dict(item) for item in clips]
+    duration = clip_seconds if clip_seconds is not None else duration_seconds
+    if duration is None:
+        duration = seconds
+    if duration is None:
+        return []
+    return [{
+        "clip_seconds": duration,
+        "fps": 1.0 if fps is None else fps,
+        "resolution": media_resolution or resolution or "low",
+    }]
+
+
+def _resolve_source(
+    file_uri: str | None,
+    inline_b64: str | None,
+    path: str | Path | None,
+    video_bytes: bytes | None,
+    data: bytes | None,
+) -> dict[str, str]:
+    if file_uri is not None or inline_b64 is not None:
+        return _one_source(file_uri, inline_b64)
+    if path is not None:
+        text = os.fspath(path)
+        if not isinstance(text, str) or not text or "\x00" in text:
+            raise AutoError("MEDIA_SOURCE")
+        return {"uri": text}
+    if video_bytes is not None and data is not None and bytes(video_bytes) != bytes(data):
+        raise AutoError("MEDIA_SOURCE")
+    blob = video_bytes if video_bytes is not None else data
+    if isinstance(blob, (bytes, bytearray)) and blob:
+        return {"data": base64.b64encode(bytes(blob)).decode("ascii")}
+    raise AutoError("MEDIA_SOURCE")
+
+
+def _one_source(file_uri: str | None, inline_b64: str | None) -> dict[str, str]:
+    if (file_uri is None) == (inline_b64 is None):
+        raise AutoError("MEDIA_SOURCE")
+    if file_uri is not None:
+        if not isinstance(file_uri, str) or not file_uri:
+            raise AutoError("MEDIA_SOURCE")
+        return {"uri": file_uri}
+    if not isinstance(inline_b64, str) or not inline_b64:
+        raise AutoError("MEDIA_SOURCE")
+    return {"data": inline_b64}
+
+
+def _offset_seconds(value: str) -> float:
+    if not isinstance(value, str) or _OFFSET.fullmatch(value) is None:
+        raise AutoError("MEDIA_OFFSET")
+    return float(value[:-1])
+
+
+def _fps(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise AutoError("MEDIA_FPS")
+    rate = float(value)
+    if not 0 < rate <= 30:
+        raise AutoError("MEDIA_FPS")
+    return rate
+
+
+def _layers(content_layers: Sequence[str]) -> list[str]:
+    if not content_layers:
+        raise AutoError("MEDIA_CONTENT_LAYERS")
+    chosen: list[str] = []
+    for layer in content_layers:
+        if layer not in _LAYERS or layer in chosen:
+            raise AutoError("MEDIA_CONTENT_LAYERS")
+        chosen.append(layer)
+    return chosen
+
+
+def _screen_aria(folded: str, reasons: list[str]) -> None:
+    for match in _ARIA_HIDDEN.finditer(folded):
+        start = max(0, match.start() - 800)
+        window = folded[start:match.end() + 800]
+        if any(verb in window for verb in _DIRECTIVE_VERBS):
+            _add_reason(reasons, "aria-hidden-directive")
+            return
+
+
+def _add_reason(reasons: list[str], reason: str) -> None:
+    if reason not in reasons:
+        reasons.append(reason)
+
+
+def _finite_score(value: float) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
