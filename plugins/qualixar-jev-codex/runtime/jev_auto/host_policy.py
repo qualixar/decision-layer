@@ -20,7 +20,7 @@ from .host_mcp import in_protected_folder
 from .policy_rules import PLUGIN_ID, PLUGIN_ROOT, PUBLIC_SOURCE, SERVER_NAME, Verdict, judge
 from .policy_sources import Machine, discover
 
-GUIDE = "https://github.com/qualixar/jev-decision-layer/blob/main/docs/HOSTS.md#enterprise-managed-claude-code"
+GUIDE = "https://github.com/qualixar/decision-layer/blob/main/docs/HOSTS.md#enterprise-managed-claude-code"
 
 _EFFECTS = {
     "POLICY_COMPUTED_AT_RUNTIME": ("Your organization computes the Claude Code policy with a helper program, "

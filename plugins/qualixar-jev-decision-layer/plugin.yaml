@@ -1,6 +1,6 @@
 name: qualixar-jev-decision-layer
 version: 2.0.0
-description: "Bounded Jev decisions and optional local Laya for enrolled Hermes workspaces."
+description: "Bounded Decision Layer v2.0 (Gemini Decision 2 + local Laya) for Hermes workspaces."
 author: "Qualixar / Varun Pratap Bhardwaj"
 manifest_version: 1
 api_version: 1
@@ -8,6 +8,9 @@ license: MIT
 tags: [jev, laya, decisions, agents]
 python_dependencies: []
 provides_tools:
+  - decide_route
+  - decide_run
+  - decide_record
   - jev_auto_status
   - jev_prepare
   - jev_recall

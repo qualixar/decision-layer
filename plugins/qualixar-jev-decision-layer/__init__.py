@@ -228,7 +228,71 @@ _CLASSIFICATION = {"type": "string", "enum": ["public", "internal-minimized", "r
 _MCP_WORKSPACE = {"type": "string", "minLength": 1, "maxLength": 4096}
 _MCP_GOAL = {"type": "string", "minLength": 1, "maxLength": MAX_CONTEXT_GOAL_CHARS}
 _GOAL = {"type": "string", "minLength": 1, "maxLength": 4000}
+_V2_CANDIDATE = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "name": {"type": "string", "minLength": 1, "maxLength": 160},
+        "description": {"type": "string", "minLength": 1, "maxLength": 300},
+        "required_args": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}},
+        "companion_ids": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "args_schema": {"type": "object"},
+        "action_class": {"type": "string", "maxLength": 64},
+        "risk_level": {"type": "string", "maxLength": 32},
+        "side_effects": {"type": "array", "items": {"type": "string", "maxLength": 64}},
+    },
+    "required": ["id", "description"],
+    "additionalProperties": False,
+}
 _TOOL_SCHEMAS = (
+    _tool_schema(
+        "decide_route",
+        "Route a user need across candidate tools or skills using Stage 0 SkillSight plus Stage 1 Frozen 16Q checks. Advisory only; never executes tools.",
+        {
+            "need": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "candidates": {"type": "array", "minItems": 1, "maxItems": 250, "items": _V2_CANDIDATE},
+            "workspace_path": _WORKSPACE,
+            "provided_args": {"type": "object"},
+            "context_summary": {"type": "string", "maxLength": 1200},
+            "data_classification": _CLASSIFICATION,
+            "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
+        },
+        ["need", "candidates"],
+    ),
+    _tool_schema(
+        "decide_run",
+        "Evaluate one built-in or user-overlay adl.recipe.v2 decision recipe through the fail-closed broker. Advisory only: execution_authorized is always false.",
+        {
+            "recipe": {"type": "string", "minLength": 2, "maxLength": 128},
+            "input": {"type": ["string", "object", "array"]},
+            "facts": {"type": "object"},
+            "files": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 4096}},
+            "media_uri": {"type": "string", "minLength": 8, "maxLength": 4096},
+            "items": {"type": "array", "minItems": 1, "maxItems": 100},
+            "data_classification": _CLASSIFICATION,
+            "workspace_path": _WORKSPACE,
+            "untrusted_content": {"type": ["string", "object", "array"]},
+            "trusted_state_only": {"type": ["string", "object", "array"]},
+            "verification_contract_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+            "interactive_only": {"type": "boolean"},
+            "cascade": {"type": "boolean"},
+            "approval_id": {"type": "string", "minLength": 8, "maxLength": 64},
+        },
+        ["recipe", "input"],
+    ),
+    _tool_schema(
+        "decide_record",
+        "Record a ground-truth outcome for an earlier receipt in the local Calibration Ledger with attestation. Local write only.",
+        {
+            "receipt": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            "outcome": {"type": "string", "minLength": 1, "maxLength": 512},
+            "correct": {"type": "boolean"},
+            "label_source": {"type": "string", "enum": ["deferred_metric", "deterministic_test", "host_completion", "human_selection", "human_ui"]},
+            "attestation": {"type": "object"},
+            "workspace_path": _WORKSPACE,
+        },
+        ["receipt", "outcome", "correct", "label_source"],
+    ),
     _tool_schema("jev_setup", "Open the private local Jev setup or scope-review wizard; never put a key in chat.",
                  {"workspace_path": _WORKSPACE}, ["workspace_path"]),
     _tool_schema("jev_auto_status", "Read Jev provider readiness and local budget counters without a model call.",

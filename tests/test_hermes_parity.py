@@ -286,6 +286,10 @@ class HermesParityTests(unittest.TestCase):
             if "enum" in spec:
                 return spec["enum"][0]
             kind = spec.get("type")
+            if isinstance(kind, list) and kind:
+                kind = kind[0]
+            if kind == "boolean":
+                return True
             if kind == "string":
                 if spec.get("pattern") == "^[a-f0-9]{64}$":
                     return "a" * 64

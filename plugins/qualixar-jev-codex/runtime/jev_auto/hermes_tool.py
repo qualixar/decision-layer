@@ -11,7 +11,9 @@ from typing import Any, Callable
 
 from .common import AutoError, canonical, decode
 
+_V2_TOOLS = frozenset({"decide_route", "decide_run", "decide_record"})
 ALLOWED = frozenset({
+    "decide_route", "decide_run", "decide_record",
     "jev_setup", "jev_auto_status", "jev_prepare", "jev_reduce", "jev_recall",
     "jev_route", "jev_recipe_catalog", "jev_recipe_try", "jev_review_diff",
     "jev_verify", "jev_rerank",
@@ -91,6 +93,10 @@ def _valid_context_arguments(name: str, arguments: dict[str, Any]) -> bool:
 
 
 def _dispatch(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name in _V2_TOOLS:
+        from .v2.mcp_v2 import dispatch_v2
+
+        return dispatch_v2(name, arguments)
     from jevkit import mcp_server
     from .mcp import dispatch
 
