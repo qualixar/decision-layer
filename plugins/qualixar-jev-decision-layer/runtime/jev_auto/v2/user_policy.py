@@ -27,7 +27,13 @@ CLASSIFICATION_RANK = {"public": 0, "internal-minimized": 1, "restricted": 2}
 VALID_PROVIDERS = ("gemini-decision-2", "typesafe", "openrouter", "laya-mlx")
 # Providers with a working v2 adapter. A v1 workspace grant for any other provider
 # never silently enables a v2 cloud call.
-V2_SUPPORTED_PROVIDERS = ("gemini-decision-2", "laya-mlx")
+V2_SUPPORTED_PROVIDERS = ("gemini-decision-2", "typesafe", "laya-mlx")
+# The three engines a user can choose. `typesafe` is the engine named Jev.
+DECISION_ENGINES = V2_SUPPORTED_PROVIDERS
+DEFAULT_ENGINE = "gemini-decision-2"
+# Where the Laya-first cascade sends an unsure answer: the user's default cloud engine,
+# or a named cloud engine.
+CASCADE_ESCALATION_CHOICES = ("default", "gemini-decision-2", "typesafe")
 DEFAULT_MONTHLY_CAP_USD = 3.0
 DEFAULT_SOFT_CAP_RATIO = 0.80
 DEFAULT_SECRET_GLOBS = (
@@ -63,6 +69,8 @@ def default_user_policy() -> dict[str, Any]:
         "default_data_classification": "restricted",
         "media_egress": "ask",
         "cloud_providers_enabled": [],
+        "default_engine": DEFAULT_ENGINE,
+        "cascade_escalation_engine": "default",
         "monthly_cap_usd": DEFAULT_MONTHLY_CAP_USD,
         "soft_cap_ratio": DEFAULT_SOFT_CAP_RATIO,
         "deny_globs": list(DEFAULT_SECRET_GLOBS),
@@ -151,6 +159,13 @@ def validate_user_policy(policy: Any) -> dict[str, Any]:
 
     console_saved_at = policy.get("console_saved_at")
     if console_saved_at is not None and not _is_finite_number(console_saved_at):
+        raise AutoError("USER_POLICY_INVALID")
+
+    # Optional: a policy saved before 2.0.2 has neither field and keeps its old behaviour.
+    if "default_engine" in policy and policy["default_engine"] not in DECISION_ENGINES:
+        raise AutoError("USER_POLICY_INVALID")
+    if ("cascade_escalation_engine" in policy
+            and policy["cascade_escalation_engine"] not in CASCADE_ESCALATION_CHOICES):
         raise AutoError("USER_POLICY_INVALID")
 
     overlay_dir = policy.get("overlay_packs_dir")

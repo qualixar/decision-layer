@@ -30,6 +30,7 @@ from urllib.parse import parse_qs
 from jev_auto.common import AutoError, decode, home_root, private_dir
 from jev_auto.v2.approvals import ALLOWED_DECISIONS_BY_KIND, DECISION_KINDS, ApprovalStore, resolve_approvals_db_path
 from jev_auto.v2.gd2 import GD2_MODEL, inspect_gd2_key_source
+from jev_auto.v2.jev_v2 import JEV_PROVIDER, inspect_jev_key_source
 from jev_auto.v2.ledger import SpendLedger, resolve_spend_db_path
 from jev_auto.v2.mcp_v2 import default_catalog_v2_path, load_v2_catalog_and_overlays
 from jev_auto.v2.presence import presence_status
@@ -42,6 +43,9 @@ from jev_auto.v2.user_policy import (
     DATA_CLASSIFICATIONS,
     DEFAULT_MONTHLY_CAP_USD,
     MEDIA_EGRESS_MODES,
+    CASCADE_ESCALATION_CHOICES,
+    DECISION_ENGINES,
+    DEFAULT_ENGINE,
     V2_SUPPORTED_PROVIDERS,
     default_user_policy,
     load_user_policy,
@@ -78,6 +82,18 @@ _V2_NAV = (
     ("/v2/receipts", "Receipts"),
     ("/setup", "v1 Setup"),
 )
+
+
+ENGINE_LABELS = {
+    "gemini-decision-2": ("Gemini Decision 2", "Google cloud. Reads text, images and video. The default."),
+    "typesafe": ("Jev", "TypeSafe cloud, model jev-1.16.0. Fast and low-cost. Text only."),
+    "laya-mlx": ("Laya", "Runs on this Mac. No cost, nothing leaves the machine. Text only; the only engine allowed for restricted data."),
+}
+KEY_ENGINES = {"gemini-decision-2": "Gemini Decision 2", "typesafe": "Jev"}
+
+
+def _engine_label(engine: str) -> str:
+    return ENGINE_LABELS.get(engine, (engine, ""))[0]
 
 
 def _esc(val: object) -> str:
@@ -347,6 +363,7 @@ class DecisionConsole:
         pending = self._approval_store().list_pending()
         chain = self._cal_ledger().verify_chain()
         key_src = inspect_gd2_key_source(credential_store=self.credential_store)
+        jev_key_src = inspect_jev_key_source(credential_store=self.credential_store, env={})
         spent_usd = float(spend.get("spent_nano_usd", 0)) / 1e9
         cap_usd = float(spend.get("monthly_cap_nano_usd", int(DEFAULT_MONTHLY_CAP_USD * 1e9))) / 1e9
         pres = presence_status(self.base)
@@ -357,6 +374,13 @@ class DecisionConsole:
                 "<p role='alert'><span class='badge bad'>CONSENT MODE</span> "
                 "OS presence verification is not active. Approvals, labels, and policy resist MCP-only agents "
                 "and accidental egress, but an agent with an unrestricted shell on your user account can forge local files.</p></div>"
+            )
+        if "default_engine" not in pol or pol.get("console_saved_at") is None:
+            banners += (
+                "<div class='card' style='border-color:#2563eb'>"
+                "<p><strong>Choose your decision engine.</strong> Gemini Decision 2 is selected until you choose. "
+                "Jev is faster and cheaper for text; Laya keeps everything on this Mac. "
+                "<a href='/v2/policy'>Choose on the Policy page</a>.</p></div>"
             )
         pol_path = user_policy_path(self.base)
         if pol_path.is_file():
@@ -378,7 +402,8 @@ class DecisionConsole:
             f"<p>User-global policy: <strong>{'Enabled' if pol.get('enabled') else 'Disabled'}</strong> · "
             f"Classification: <code>{_esc(pol.get('default_data_classification'))}</code> · "
             f"Media egress: <code>{_esc(pol.get('media_egress'))}</code></p>"
-            f"<p>GD2 API key source: <code>{_esc(key_src)}</code> · "
+            f"<p>Default engine: <strong>{_esc(_engine_label(pol.get('default_engine', DEFAULT_ENGINE)))}</strong> · "
+            f"Gemini Decision 2 key: <code>{_esc(key_src)}</code> · Jev key: <code>{_esc(jev_key_src)}</code> · "
             f"Pending approvals: <strong>{len(pending)}</strong> · "
             f"Month spend: <strong>${spent_usd:.4f} / ${cap_usd:.2f}</strong></p>"
             f"<p>Receipt chain: <strong>{'VALID' if chain['valid'] else 'BROKEN'}</strong> ({chain['count']} receipts)</p>"
@@ -404,8 +429,22 @@ class DecisionConsole:
         )
         provider_boxes = "".join(
             f"<label><input type='checkbox' name='providers' value='{_esc(p)}'"
-            f"{' checked' if p in enabled_providers else ''}> {_esc(p)}</label>"
+            f"{' checked' if p in enabled_providers else ''}> <strong>{_esc(_engine_label(p))}</strong> "
+            f"<span class='hint'>{_esc(ENGINE_LABELS[p][1])}</span></label>"
             for p in V2_SUPPORTED_PROVIDERS
+        )
+        current_engine = pol.get("default_engine", DEFAULT_ENGINE)
+        engine_radios = "".join(
+            f"<label><input type='radio' name='default_engine' value='{_esc(e)}'"
+            f"{' checked' if e == current_engine else ''}> <strong>{_esc(_engine_label(e))}</strong> "
+            f"<span class='hint'>{_esc(ENGINE_LABELS[e][1])}</span></label>"
+            for e in DECISION_ENGINES
+        )
+        current_escalation = pol.get("cascade_escalation_engine", "default")
+        escalation_opts = "".join(
+            f"<option value='{_esc(c)}'{' selected' if c == current_escalation else ''}>"
+            f"{_esc('My default engine' if c == 'default' else _engine_label(c))}</option>"
+            for c in CASCADE_ESCALATION_CHOICES
         )
         deny_paths_text = "\n".join(pol.get("deny_paths") or ())
         allow_paths_text = "\n".join(pol.get("allow_paths") or ())
@@ -424,7 +463,13 @@ class DecisionConsole:
             "Allow agents to downgrade data classification below this default "
             "<span class='hint'>(WARNING: weakens the restricted-local-only floor; leave unchecked unless needed)</span></label>"
             "</div>"
-            "<div class='card'><h2>Text Cloud Providers</h2>"
+            "<div class='card'><h2>Decision engine</h2>"
+            "<p class='hint'>Which engine answers your decisions. Restricted data always stays on Laya, "
+            "and images or video always go to Gemini Decision 2, whatever you choose here.</p>"
+            f"{engine_radios}"
+            "<label>When Laya is unsure, ask <select name='cascade_escalation_engine'>"
+            f"{escalation_opts}</select></label></div>"
+            "<div class='card'><h2>Engines allowed to run</h2>"
             f"{provider_boxes}</div>"
             "<div class='card'><h2>Media Egress Policy (Images / Video / Audio / PDF)</h2>"
             f"{media_radios}"
@@ -455,7 +500,14 @@ class DecisionConsole:
         cur["allow_agent_classification_downgrade"] = self._first(form, "allow_agent_classification_downgrade") == "yes"
         cur["console_saved_at"] = time.time()
         providers = [p for p in form.get("providers", []) if p in V2_SUPPORTED_PROVIDERS]
-        cur["cloud_providers_enabled"] = list(dict.fromkeys(providers))
+        engine = self._first(form, "default_engine", cur.get("default_engine", DEFAULT_ENGINE))
+        escalation = self._first(form, "cascade_escalation_engine", cur.get("cascade_escalation_engine", "default"))
+        if engine not in DECISION_ENGINES or escalation not in CASCADE_ESCALATION_CHOICES:
+            raise AutoError("USER_POLICY_INVALID")
+        cur["default_engine"] = engine
+        cur["cascade_escalation_engine"] = escalation
+        # Choosing an engine as the default also allows it to run.
+        cur["cloud_providers_enabled"] = list(dict.fromkeys([*providers, engine]))
         try:
             cur["monthly_cap_usd"] = float(self._first(form, "monthly_cap_usd", str(cur["monthly_cap_usd"])))
             cur["soft_cap_ratio"] = float(self._first(form, "soft_cap_ratio", str(cur["soft_cap_ratio"])))
@@ -477,49 +529,64 @@ class DecisionConsole:
     # /v2/keys
     # ------------------------------------------------------------------
     def _render_keys(self, csrf: str, *, notice: str = "") -> bytes:
-        source = inspect_gd2_key_source(credential_store=self.credential_store)
-        body = (
-            "<div class='card'><h2>Gemini Decision 2 Credential</h2>"
-            f"<p>Current key source: <span class='badge {'ok' if source != 'missing' else 'warn'}'>{_esc(source)}</span></p>"
-            "<p class='hint'>Keys are stored directly in your OS credential store "
-            "(macOS Keychain service <code>ai.qualixar.adl.gemini-decision-2</code>). "
-            "Keys are never echoed back to the browser, disk logs, or MCP tools.</p>"
-            "<form method='post' action='/v2/keys' autocomplete='off'>"
-            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
-            "<input type='hidden' name='op' value='save'>"
-            "<label>Gemini API Key <input name='api_key' type='password' autocomplete='new-password' required></label>"
-            "<button type='submit'>Store in Keychain</button></form>"
-            "<form method='post' action='/v2/keys' style='margin-top:.75rem'>"
-            f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
-            "<input type='hidden' name='op' value='delete'>"
-            "<button type='submit' class='danger'>Remove from Keychain</button></form>"
-            "</div>"
-            "<div class='card'><h2>Paid Tier 1 Cost Preview</h2>"
-            "<p>Gemini Decision 2 billing: <strong>$0.10 per 1,000,000 input tokens</strong> (~$0.0001 per typical 1,000-token decision).</p>"
-            "</div>"
-        )
-        return _console_page("Provider Keys", "/v2/keys", body, notice=notice)
+        sources = {
+            GD2_MODEL: inspect_gd2_key_source(credential_store=self.credential_store),
+            JEV_PROVIDER: inspect_jev_key_source(credential_store=self.credential_store, env={}),
+        }
+        prices = {
+            GD2_MODEL: "$0.10 per 1,000,000 input tokens (about $0.0001 for a 1,000-token decision).",
+            JEV_PROVIDER: "$0.042 per 1,000,000 input tokens; output tokens are free (TypeSafe standard rate).",
+        }
+        cards = ""
+        for engine, name in KEY_ENGINES.items():
+            source = sources[engine]
+            cards += (
+                f"<div class='card'><h2>{_esc(name)} key</h2>"
+                f"<p>Current key source: <span class='badge {'ok' if source != 'missing' else 'warn'}'>{_esc(source)}</span></p>"
+                f"<p class='hint'>Stored in your OS credential store (macOS Keychain service "
+                f"<code>ai.qualixar.adl.{_esc(engine)}</code>). Never shown again in the browser, logs or MCP tools. "
+                f"Price: {_esc(prices[engine])}</p>"
+                "<form method='post' action='/v2/keys' autocomplete='off'>"
+                f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+                "<input type='hidden' name='op' value='save'>"
+                f"<input type='hidden' name='engine' value='{_esc(engine)}'>"
+                f"<label>{_esc(name)} API key <input name='api_key' type='password' autocomplete='new-password' required></label>"
+                "<button type='submit'>Store in Keychain</button></form>"
+                "<form method='post' action='/v2/keys' style='margin-top:.75rem'>"
+                f"<input type='hidden' name='csrf' value='{_esc(csrf)}'>"
+                "<input type='hidden' name='op' value='delete'>"
+                f"<input type='hidden' name='engine' value='{_esc(engine)}'>"
+                "<button type='submit' class='danger'>Remove from Keychain</button></form>"
+                "</div>"
+            )
+        cards += ("<div class='card'><h2>Laya</h2><p>Runs on this Mac and needs no key. "
+                  "Set it up on the <a href='/v2/laya'>Laya page</a>.</p></div>")
+        return _console_page("Engine Keys", "/v2/keys", cards, notice=notice)
 
     def _post_keys(self, form: Mapping[str, list[str]], csrf: str) -> tuple[int, bytes]:
         op = self._first(form, "op", "save")
+        engine = self._first(form, "engine", GD2_MODEL)
+        if engine not in KEY_ENGINES:
+            raise AutoError("ENGINE_INVALID")
+        name = KEY_ENGINES[engine]
         store = self.credential_store
         if store is None:
             from .credential_store import credential_store_for_platform
             store = credential_store_for_platform(interactive=True)
         if op == "delete":
             try:
-                store.delete(GD2_MODEL)
+                store.delete(engine)
             except Exception:
                 raise AutoError("KEYCHAIN_DELETE_FAILED") from None
-            return 200, self._render_keys(csrf, notice="Removed gemini-decision-2 key from Keychain.")
+            return 200, self._render_keys(csrf, notice=f"Removed the {name} key from Keychain.")
         key = self._first(form, "api_key", "").strip()
         if not key or len(key) < 8:
             raise AutoError("CREDENTIAL_INVALID")
         try:
-            store.put(GD2_MODEL, key)
+            store.put(engine, key)
         except Exception:
             raise AutoError("KEYCHAIN_WRITE_FAILED") from None
-        return 200, self._render_keys(csrf, notice="Stored gemini-decision-2 key in OS Keychain (masked).")
+        return 200, self._render_keys(csrf, notice=f"Stored the {name} key in OS Keychain (masked).")
 
     # ------------------------------------------------------------------
     # /v2/approvals

@@ -24,14 +24,15 @@ from .calibration import apply_pooled_isotonic
 from .compose import compose_decision, verify_sentinels
 from .decision_cache import DecisionCache, build_decision_cache_key
 from .gd2 import GD2_MODEL, GD2Client
-from .ledger import SpendLedger, estimate_modality_breakdown, estimate_modality_tokens
+from .jev_v2 import JEV_MODEL, JEV_NANO_USD_PER_INPUT_TOKEN, JEV_PROVIDER, JevV2Client
+from .ledger import GD2_NANO_USD_PER_INPUT_TOKEN, SpendLedger, estimate_modality_breakdown, estimate_modality_tokens
 from .media import (
     delete_file_from_gemini_files_api,
     run_provenance_gate,
     screen_raw_html_directives,
 )
 from .pack_glue import apply_trust_partitioning, post_process_verdict, recipe_requires_media
-from .providers_v2 import LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
+from .providers_v2 import CLOUD_ENGINES, LAYA_PROVIDER, LayaV2Adapter, select_provider as _select_provider_v2
 from .receipt import (
     GENESIS_HASH,
     CalibrationLedger,
@@ -51,6 +52,23 @@ from .user_policy import _canonical_fs_path, check_media_egress, resolve_effecti
 
 _HTTP_STATUS_RE = re.compile(r"^GD2_HTTP_(\d{3})\Z")
 
+
+
+def _model_for(provider: str) -> str:
+    """The pinned model id an engine is asked for; part of every calibration cell id."""
+    return {GD2_MODEL: GD2_MODEL, JEV_PROVIDER: JEV_MODEL}.get(provider, provider)
+
+
+def _rate_for(provider: str) -> int:
+    """Nano-USD per input token, so a reservation and its settlement use one rate."""
+    return JEV_NANO_USD_PER_INPUT_TOKEN if provider == JEV_PROVIDER else GD2_NANO_USD_PER_INPUT_TOKEN
+
+
+def _cloud_client(provider: str, gd2_client: Any | None, jev_client: Any | None) -> Any:
+    """The client for a cloud engine; tests inject either one."""
+    if provider == JEV_PROVIDER:
+        return jev_client or JevV2Client()
+    return gd2_client or GD2Client()
 
 def _conservative_question_token_bytes(compiled_questions: Mapping[str, Any]) -> int:
     """Estimate conservative byte-equivalent tokens for structured recipe questions.
@@ -208,6 +226,7 @@ def run_v2_recipe(
     workspace_path: str | Path | None = None,
     base: Path | None = None,
     gd2_client: GD2Client | None = None,
+    jev_client: JevV2Client | None = None,
     spend_ledger: SpendLedger | None = None,
     calibration_ledger: CalibrationLedger | None = None,
     policy_override: Mapping[str, Any] | None = None,
@@ -471,7 +490,7 @@ def run_v2_recipe(
         compiled["version"],
         compiled["shape_sha256"],
         provider,
-        GD2_MODEL if provider == GD2_MODEL else provider,
+        _model_for(provider),
         language=language,
     )
     cal_status = (
@@ -497,7 +516,7 @@ def run_v2_recipe(
             input_state=effective_state,
             facts=facts,
             media_sha256s=media_hashes,
-            model_requested=GD2_MODEL if provider == GD2_MODEL else provider,
+            model_requested=_model_for(provider),
             policy_fingerprint=policy_fp,
         )
         cached_res = decision_cache.get(cache_key, data_classification=data_classification)
@@ -530,7 +549,7 @@ def run_v2_recipe(
             st_c.consume_approval(aid_c, rdig_c)
     else:
         # STRAT-06: Optional Laya-first local cascade for <=512-token text-only recipes
-        if cascade and not has_media and est_tokens <= 512 and provider == GD2_MODEL:
+        if cascade and not has_media and est_tokens <= 512 and provider in CLOUD_ENGINES:
             try:
                 laya_client = LayaV2Adapter(socket_path=laya_socket_path, base=base)
                 laya_res = laya_client.evaluate(
@@ -555,7 +574,7 @@ def run_v2_recipe(
             raw_res = None  # type: ignore[assignment]
 
         if raw_res is None:
-            if spend_ledger is not None and provider == GD2_MODEL:
+            if spend_ledger is not None and provider in CLOUD_ENGINES:
                 req_id = digest({
                     "recipe": compiled["recipe_id"],
                     "shape": compiled["shape_sha256"],
@@ -566,6 +585,7 @@ def run_v2_recipe(
                     estimated_tokens=est_tokens,
                     category=category,
                     reserved_by_modality=est_breakdown,
+                    rate_nano_per_token=_rate_for(provider),
                 )
                 reservation_id = res["reservation_id"]
 
@@ -578,13 +598,14 @@ def run_v2_recipe(
                             reservation_id,
                             actual_input_tokens=None,
                             http_sent=bool(getattr(err, "http_sent", False)),
+                            rate_nano_per_token=_rate_for(provider),
                         )
                     raise
 
             if provider == LAYA_PROVIDER:
                 client: Any = LayaV2Adapter(socket_path=laya_socket_path, base=base)
             else:
-                client = gd2_client or GD2Client()
+                client = _cloud_client(provider, gd2_client, jev_client)
             allow_context = data_classification != "public"
             try:
                 eval_kwargs: dict[str, Any] = {
@@ -652,7 +673,7 @@ def run_v2_recipe(
                         )
                     if reservation_id is not None:
                         http_sent = bool(getattr(err, "http_sent", False))
-                        spend_ledger.settle_with_retry(reservation_id, actual_input_tokens=None, http_sent=http_sent)
+                        spend_ledger.settle_with_retry(reservation_id, actual_input_tokens=None, http_sent=http_sent, rate_nano_per_token=_rate_for(provider))
                 raise
             finally:
                 # F-022: Always DELETE temporary Gemini Files API uploads after decision completes
@@ -668,6 +689,7 @@ def run_v2_recipe(
                     actual_input_tokens=actual_in,
                     http_sent=True,
                     by_modality=by_mod,
+                    rate_nano_per_token=_rate_for(provider),
                 )
                 if isinstance(s_out, Mapping) and s_out.get("deferred"):
                     settle_deferred = True
@@ -715,7 +737,7 @@ def run_v2_recipe(
         )
         cf_est = cf_breakdown["total"]
         cf_res_id: str | None = None
-        if spend_ledger is not None and provider == GD2_MODEL:
+        if spend_ledger is not None and provider in CLOUD_ENGINES:
             cf_req_id = digest({
                 "recipe": cf_compiled["recipe_id"],
                 "shape": cf_compiled["shape_sha256"],
@@ -727,8 +749,9 @@ def run_v2_recipe(
                 estimated_tokens=cf_est,
                 category=category,
                 reserved_by_modality=cf_breakdown,
+                rate_nano_per_token=_rate_for(provider),
             )["reservation_id"]
-        cf_client = LayaV2Adapter(socket_path=laya_socket_path, base=base) if provider == LAYA_PROVIDER else (gd2_client or GD2Client())
+        cf_client = LayaV2Adapter(socket_path=laya_socket_path, base=base) if provider == LAYA_PROVIDER else _cloud_client(provider, gd2_client, jev_client)
         try:
             cf_res = cf_client.evaluate(
                 cf_compiled["compiled_state"],
@@ -749,6 +772,7 @@ def run_v2_recipe(
                         cf_res_id,
                         actual_input_tokens=None,
                         http_sent=bool(getattr(err, "http_sent", False)),
+                        rate_nano_per_token=_rate_for(provider),
                     )
             raise
         if spend_ledger is not None and cf_res_id is not None:
@@ -757,6 +781,7 @@ def run_v2_recipe(
                 actual_input_tokens=cf_res.get("usage", {}).get("input_tokens"),
                 http_sent=True,
                 by_modality=cf_res.get("usage", {}).get("by_modality"),
+                rate_nano_per_token=_rate_for(provider),
             )
         cached_trusted_pass = {"compiled": cf_compiled, "res": cf_res}
         return cached_trusted_pass
@@ -997,6 +1022,7 @@ def run_v2_multi_item(
     workspace_path: str | Path | None = None,
     base: Path | None = None,
     gd2_client: GD2Client | None = None,
+    jev_client: JevV2Client | None = None,
     spend_ledger: SpendLedger | None = None,
     calibration_ledger: CalibrationLedger | None = None,
     policy_override: Mapping[str, Any] | None = None,
@@ -1058,7 +1084,7 @@ def run_v2_multi_item(
     enforce_envelope(compiled, est_tokens_with_media=est_tokens, interactive=False)
 
     reservation_id: str | None = None
-    if spend_ledger is not None and provider == GD2_MODEL:
+    if spend_ledger is not None and provider in CLOUD_ENGINES:
         req_id = digest({
             "recipe": compiled["recipe_id"],
             "shape": compiled["shape_sha256"],
@@ -1069,9 +1095,10 @@ def run_v2_multi_item(
             request_id=req_id,
             estimated_tokens=est_tokens,
             category=category,
+            rate_nano_per_token=_rate_for(provider),
         )["reservation_id"]
 
-    client = gd2_client or GD2Client()
+    client = _cloud_client(provider, gd2_client, jev_client)
     allow_context = data_classification != "public"
     try:
         raw_res = client.evaluate(
@@ -1092,6 +1119,7 @@ def run_v2_multi_item(
                     reservation_id,
                     actual_input_tokens=None,
                     http_sent=bool(getattr(err, "http_sent", False)),
+                    rate_nano_per_token=_rate_for(provider),
                 )
         raise
 
@@ -1102,6 +1130,7 @@ def run_v2_multi_item(
             actual_input_tokens=raw_res.get("usage", {}).get("input_tokens"),
             http_sent=True,
             by_modality=raw_res.get("usage", {}).get("by_modality"),
+            rate_nano_per_token=_rate_for(provider),
         )
         if isinstance(s_out, Mapping) and s_out.get("deferred"):
             settle_deferred = True
@@ -1195,6 +1224,7 @@ def run_v2_sweep(
     workspace_path: str | Path | None = None,
     base: Path | None = None,
     gd2_client: GD2Client | None = None,
+    jev_client: JevV2Client | None = None,
     spend_ledger: SpendLedger | None = None,
     calibration_ledger: CalibrationLedger | None = None,
     policy_override: Mapping[str, Any] | None = None,
@@ -1232,15 +1262,16 @@ def run_v2_sweep(
     )
     est_tokens = est_breakdown["total"]
     reservation_id: str | None = None
-    if spend_ledger is not None and provider == GD2_MODEL:
+    if spend_ledger is not None and provider in CLOUD_ENGINES:
         req_id = digest({"recipe": compiled["recipe_id"], "shape": compiled["shape_sha256"], "code": compiled["check_code"]})[:24]
         reservation_id = spend_ledger.reserve(
             request_id=req_id,
             estimated_tokens=est_tokens,
             category=category,
             reserved_by_modality=est_breakdown,
+            rate_nano_per_token=_rate_for(provider),
         )["reservation_id"]
-    client = gd2_client or GD2Client()
+    client = _cloud_client(provider, gd2_client, jev_client)
     try:
         raw_res = client.evaluate(
             compiled["compiled_state"],
@@ -1254,6 +1285,7 @@ def run_v2_sweep(
                 reservation_id,
                 actual_input_tokens=None,
                 http_sent=bool(getattr(err, "http_sent", False)),
+                rate_nano_per_token=_rate_for(provider),
             )
         raise
     if spend_ledger is not None and reservation_id is not None:
@@ -1262,6 +1294,7 @@ def run_v2_sweep(
             actual_input_tokens=raw_res.get("usage", {}).get("input_tokens"),
             http_sent=True,
             by_modality=raw_res.get("usage", {}).get("by_modality"),
+            rate_nano_per_token=_rate_for(provider),
         )
     sent = verify_sentinels(raw_res["answers"])
     agg = aggregate_sweep_answers(compiled, raw_res["answers"]) if sent["passed"] else None

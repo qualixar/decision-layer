@@ -23,9 +23,25 @@ from .laya_worker import (
     check_local_capacity,
     default_laya_socket_path,
 )
-from .user_policy import normalize_policy
+from .jev_v2 import JEV_PROVIDER
+from .user_policy import DEFAULT_ENGINE, normalize_policy
 
 LAYA_PROVIDER = "laya-mlx"
+CLOUD_ENGINES = (GD2_MODEL, JEV_PROVIDER)
+
+
+def resolve_escalation_engine(policy: Mapping[str, Any]) -> str:
+    """The cloud engine the Laya-first cascade escalates to, as the user chose.
+
+    `default` means the user's default engine when that is a cloud engine; Laya
+    cannot escalate to itself, so a Laya default escalates to Gemini Decision 2.
+    """
+    pol = normalize_policy(policy)
+    choice = pol.get("cascade_escalation_engine", "default")
+    if choice in CLOUD_ENGINES:
+        return choice
+    default = pol.get("default_engine", DEFAULT_ENGINE)
+    return default if default in CLOUD_ENGINES else GD2_MODEL
 
 
 def select_provider(
@@ -73,6 +89,12 @@ def select_provider(
         # Legacy workspace grants never silently enable GD2; keep GD2 selected so
         # check_cloud_egress emits PROVIDER_NOT_APPROVED_FOR_FOLDER + ASK_HUMAN.
         return GD2_MODEL
+    if media_present:
+        # Gemini Decision 2 is the only engine that reads images and video.
+        return GD2_MODEL
+    default = pol.get("default_engine", DEFAULT_ENGINE)
+    if default in enabled and (default != LAYA_PROVIDER or pack_tokens <= MAX_LAYA_TOKENS):
+        return default
     if GD2_MODEL in enabled:
         return GD2_MODEL
     if LAYA_PROVIDER in enabled and not media_present and pack_tokens <= MAX_LAYA_TOKENS:

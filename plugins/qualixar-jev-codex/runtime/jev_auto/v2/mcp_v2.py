@@ -40,7 +40,7 @@ from .ledger import SpendLedger
 from .media import validate_media_path
 from .outcomes import HumanSelectionResolver, record_resolved_outcome
 from .pack_glue import prepare_recipe_inputs, recipe_requires_media
-from .providers_v2 import select_provider
+from .providers_v2 import CLOUD_ENGINES, resolve_escalation_engine, select_provider
 from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, CalibrationLedger, resolve_cal_db_path
 from .router import FROZEN_16Q_SHAPE_SHA256, build_route_approval_extra, decide_route
 from .runner import run_v2_multi_item, run_v2_recipe, run_v2_sweep
@@ -841,6 +841,10 @@ def dispatch_v2(
         base=base,
         laya_socket_path=laya_socket_path,
     )
+    if bool(clean.get("cascade", False)) and not has_any_media and selected_provider in CLOUD_ENGINES:
+        # Laya answers first; an unsure answer escalates to the cloud engine the user chose.
+        # The egress gate below checks that engine before anything leaves the machine.
+        selected_provider = resolve_escalation_engine(eff_policy)
 
     # Egress is decided before any media upload or provider call; compute canonical snapshot
     # binding shape_sha256, input, facts, trusted_state_only, untrusted_content, media SHA-256s,
@@ -882,7 +886,9 @@ def dispatch_v2(
         pdfs=meta_snap.get("pdfs", ()),
         num_questions=1,
     )
-    est_cost_nano = tokens_to_nano_usd(est_tokens) if selected_provider == "gemini-decision-2" else 0
+    from .runner import _rate_for
+    est_cost_nano = (tokens_to_nano_usd(est_tokens, rate_nano_per_token=_rate_for(selected_provider))
+                     if selected_provider in CLOUD_ENGINES else 0)
     policy_fp = digest({
         "enabled": eff_policy.get("enabled"),
         "media_egress": eff_policy.get("media_egress"),

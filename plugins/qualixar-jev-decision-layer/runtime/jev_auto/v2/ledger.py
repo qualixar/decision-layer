@@ -300,12 +300,13 @@ class SpendLedger:
         reserved_by_modality: Mapping[str, Any] | None = None,
         raw_estimate_by_modality: Mapping[str, int] | None = None,
         now: float | None = None,
+        rate_nano_per_token: int = GD2_NANO_USD_PER_INPUT_TOKEN,
     ) -> dict[str, Any]:
         if not isinstance(request_id, str) or not request_id or "\x00" in request_id:
             raise AutoError("LEDGER_REQUEST")
         if category not in SHEDDING_ORDER:
             raise AutoError("LEDGER_CATEGORY")
-        needed = tokens_to_nano_usd(estimated_tokens)
+        needed = tokens_to_nano_usd(estimated_tokens, rate_nano_per_token=rate_nano_per_token)
         eff_raw = raw_estimate_by_modality
         if eff_raw is None and isinstance(reserved_by_modality, Mapping) and isinstance(reserved_by_modality.get("raw_by_modality"), Mapping):
             eff_raw = reserved_by_modality["raw_by_modality"]
@@ -354,11 +355,13 @@ class SpendLedger:
         http_sent: bool | None = None,
         by_modality: Mapping[str, int] | None = None,
         now: float | None = None,
+        rate_nano_per_token: int = GD2_NANO_USD_PER_INPUT_TOKEN,
     ) -> dict[str, Any]:
         if not isinstance(reservation_id, str) or not reservation_id:
             raise AutoError("RESERVATION_NOT_FOUND")
         _, stamp = _clock(now)
-        settled_nano = None if actual_input_tokens is None else tokens_to_nano_usd(actual_input_tokens)
+        settled_nano = (None if actual_input_tokens is None
+                        else tokens_to_nano_usd(actual_input_tokens, rate_nano_per_token=rate_nano_per_token))
         mod_json = _serialize_by_modality(by_modality)
         with self._immediate() as conn:
             row = conn.execute(
@@ -429,6 +432,7 @@ class SpendLedger:
         now: float | None = None,
         attempts: int = 6,
         base_delay_s: float = 0.05,
+        rate_nano_per_token: int = GD2_NANO_USD_PER_INPUT_TOKEN,
     ) -> dict[str, Any]:
         """Post-call settle with bounded backoff so busy ledger never discards a paid answer (F-036)."""
         import random
@@ -444,6 +448,7 @@ class SpendLedger:
                     http_sent=http_sent,
                     by_modality=by_modality,
                     now=now,
+                    rate_nano_per_token=rate_nano_per_token,
                 )
             except AutoError as err:
                 if str(err) != "ABSTAIN_LEDGER_BUSY":

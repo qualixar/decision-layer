@@ -388,7 +388,8 @@ class UserPolicyTests(unittest.TestCase):
         )
 
     def test_text_only_cloud_egress_is_independent_of_media_egress(self) -> None:
-        self.assertEqual(V2_SUPPORTED_PROVIDERS, ("gemini-decision-2", "laya-mlx"))
+        # 2.0.2: three engines (Gemini Decision 2, Jev, Laya). OpenRouter stays a v1-only route.
+        self.assertEqual(V2_SUPPORTED_PROVIDERS, ("gemini-decision-2", "typesafe", "laya-mlx"))
         ask_gd2 = {
             **default_user_policy(),
             "enabled": True,
@@ -432,9 +433,9 @@ class UserPolicyTests(unittest.TestCase):
         # Enabled provider without a v2 adapter is refused; a disabled one is refused.
         self.assertEqual(
             check_cloud_egress(
-                {**ask_gd2, "cloud_providers_enabled": ["typesafe"]},
+                {**ask_gd2, "cloud_providers_enabled": ["openrouter"]},
                 data_classification="public",
-                provider="typesafe",
+                provider="openrouter",
             )["reason"],
             "PROVIDER_ADAPTER_UNAVAILABLE",
         )
