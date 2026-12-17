@@ -87,13 +87,13 @@ class _StubGlitchGD2:
                 probs = {str(i): (0.95 if i == 0 else 0.05 / max(1, levels - 1)) for i in range(levels)}
                 score = sum(int(k) * v for k, v in probs.items())
                 answers[qid] = {"type": "score", "score": score, "probabilities": probs, "confidence": 0.95}
-        # Simulate realistic billed tokens (~75% of reservation -> ratio ~1.33 in [1.05, 2.0])
+        # Realistic billed tokens matching live GD2 breakdown (~3,329 tokens for 3s 8fps low-res reel)
         return {
             "provider": GD2_MODEL,
             "model_requested": GD2_MODEL,
             "model_served": None,
             "answers": answers,
-            "usage": {"input_tokens": 5800, "output_tokens": 0, "by_modality": {"video": 4800, "audio": 216, "text": 784}},
+            "usage": {"input_tokens": 3329, "output_tokens": 0, "by_modality": {"image": 1584, "audio": 319, "text": 1426}},
             "elapsed_ms": 18,
         }
 

@@ -997,11 +997,12 @@ def decide_route(
         check_code=check_code,
     )
 
-    # Enforce 3D operational envelope strictly before reservation and HTTP
+    # Enforce 3D operational envelope strictly before reservation and HTTP.
+    # `text_bytes` already serializes `compiled_questions`, so pass `num_questions=1`.
     text_bytes = len(canonical({"state": packet["compiled_state"], "questions": packet["compiled_questions"]}))
     est_tokens = estimate_modality_tokens(
         text_bytes=text_bytes,
-        num_questions=len(packet["compiled_questions"]),
+        num_questions=1,
     )
     env_check = enforce_envelope(packet, est_tokens_with_media=est_tokens, interactive=True)
 

@@ -188,6 +188,43 @@ def validate_gd2_response(raw: Any, questions: Mapping[str, Any]) -> dict[str, A
     }
 
 
+_BINARY_MEDIA_TYPES = frozenset({"image", "video", "audio", "document"})
+_BINARY_MIME_PREFIXES = ("image/", "video/", "audio/", "application/pdf")
+
+
+def _screen_gd2_payload(payload: Mapping[str, Any], key: str, *, allow_context: bool) -> None:
+    """Screen text, questions, and media metadata for secrets without false-blocking binary base64.
+
+    Compressed image/video/audio/PDF base64 payloads contain pseudo-random ASCII bytes that
+    match short token regexes by chance. Binary media files are already screened at the file
+    gate (`media_file_gate`); here we screen all text blocks, questions, and media metadata
+    via `require_clean`, and verify the active API key (raw or base64) is absent from `data`.
+    """
+    import base64
+
+    key_b64 = base64.b64encode(key.encode("utf-8")).decode("ascii") if key else ""
+    screened_blocks: list[Any] = []
+    for block in payload.get("input", ()):
+        if (
+            isinstance(block, Mapping)
+            and block.get("type") in _BINARY_MEDIA_TYPES
+            and isinstance(block.get("mime_type"), str)
+            and block["mime_type"].startswith(_BINARY_MIME_PREFIXES)
+            and isinstance(block.get("data"), str)
+        ):
+            raw_b64 = block["data"]
+            if (key and key in raw_b64) or (key_b64 and key_b64 in raw_b64):
+                raise AutoError("SENSITIVE_PAYLOAD_NOT_SENT")
+            screened_blocks.append({k: v for k, v in block.items() if k != "data"})
+        else:
+            screened_blocks.append(block)
+    screened_payload = {
+        **payload,
+        "input": screened_blocks,
+    }
+    require_clean(screened_payload, (key,), allow_context=allow_context)
+
+
 class GD2Client:
     """Single-shot client. Transport errors and bad answers are not retried."""
 
@@ -236,7 +273,7 @@ class GD2Client:
                 else resolve_gd2_api_key(credential_store=self._credential_store)
             )
             payload = self.build_payload(state, questions, media_parts=media_parts)
-            require_clean(payload, (key,), allow_context=allow_context)
+            _screen_gd2_payload(payload, key, allow_context=allow_context)
             body = canonical(payload)
         except AutoError as err:
             if not hasattr(err, "http_sent"):

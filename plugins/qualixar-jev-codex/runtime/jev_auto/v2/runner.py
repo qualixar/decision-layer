@@ -220,6 +220,8 @@ def run_v2_recipe(
     meta = dict(media_metadata or {})
     if has_media and not _has_media_metadata(meta):
         raise AutoError("MEDIA_METADATA_REQUIRED")
+    # `text_bytes` already includes the serialized `compiled_questions`, so pass
+    # `num_questions=1` to avoid double-counting question text in the reservation.
     text_bytes = len(canonical({"state": compiled["compiled_state"], "questions": compiled["compiled_questions"]}))
     est_tokens = estimate_modality_tokens(
         text_bytes=text_bytes,
@@ -227,7 +229,7 @@ def run_v2_recipe(
         videos=meta.get("videos", ()),
         audio_seconds=meta.get("audio_seconds", ()),
         pdfs=meta.get("pdfs", ()),
-        num_questions=len(compiled["compiled_questions"]),
+        num_questions=1,
     )
     env_check = enforce_envelope(compiled, est_tokens_with_media=est_tokens)
 
@@ -356,7 +358,7 @@ def run_v2_recipe(
             )
             cf_est = estimate_modality_tokens(
                 text_bytes=cf_text_bytes,
-                num_questions=len(cf_compiled["compiled_questions"]),
+                num_questions=1,
             )
             cf_res_id: str | None = None
             if spend_ledger is not None and provider == GD2_MODEL:
