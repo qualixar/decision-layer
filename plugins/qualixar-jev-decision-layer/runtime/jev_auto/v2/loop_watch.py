@@ -51,7 +51,24 @@ _PUBLISH_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
 _VERIFY_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:pytest|unittest|vitest|jest|mocha|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|make\s+test)\b"),
     re.compile(r"\b(?:mypy|pyright|ruff|eslint|tsc|flake8|build_recipes|build_codex_package)\b"),
+    # Node's built-in runner, other native test runners, and repository CI gate scripts.
+    re.compile(r"\bnode\s+(?:[^|;&]*\s)?--test\b|\b(?:bun|deno|swift|xcodebuild|gradle|gradlew|mvn)\s+test\b"),
+    re.compile(r"\b(?:tox|nox)\b|\bci-gate(?:\.sh)?\b"),
 )
+
+# A completed Claude Code Bash call reports no exit code: PostToolUse fires only on
+# success, and a failure arrives as an error instead. These response fields mean the
+# command did not finish in the foreground, so its outcome is unknown.
+_UNFINISHED_BASH_FIELDS: tuple[str, ...] = ("interrupted", "backgroundTaskId", "hiddenRunFailure")
+
+
+def _completed_bash_exit_code(tool: str, tr: Mapping[str, Any], err_code: str) -> int | None:
+    """Return 0 for a Claude Code Bash result that completed in the foreground, else None."""
+    if tool != "Bash" or err_code or "stdout" not in tr:
+        return None
+    if any(tr.get(name) for name in _UNFINISHED_BASH_FIELDS):
+        return None
+    return 0
 
 DEFAULT_PROTECTED_GLOBS: tuple[str, ...] = (
     "**/RUNTIME_MANIFEST.json",
@@ -158,6 +175,7 @@ class WatchEvent:
     exit_code: int | None = None
     error_code: str = ""
     content_hash: str = ""
+    prior_hash: str = ""
     line_range: str = ""
     is_write: bool = False
     is_read: bool = False
@@ -234,6 +252,8 @@ class WatchEvent:
             or tr.get("error")
             or ("TOOL_ERROR" if tr.get("isError") is True else "")
         )
+        if exit_code is None:
+            exit_code = _completed_bash_exit_code(tool, tr, err_code)
 
         raw_ctx = data.get("context_pct")
         if raw_ctx is None:
@@ -259,6 +279,13 @@ class WatchEvent:
             raw_c = ti.get("Replacement") or ti.get("Content") or ti.get("new_string") or ti.get("content") or ti.get("Edits")
             if raw_c is not None and str(raw_c):
                 content_hash = hashlib.sha256(str(raw_c).encode("utf-8", errors="replace")).hexdigest()[:12]
+        # The text an edit replaced. An edit whose new text equals an earlier edit's
+        # replaced text on the same file undoes it: the A->B, B->A revert.
+        prior_hash = ""
+        if is_write and ti:
+            raw_old = ti.get("old_string") or ti.get("TargetContent")
+            if raw_old is not None and str(raw_old):
+                prior_hash = hashlib.sha256(str(raw_old).encode("utf-8", errors="replace")).hexdigest()[:12]
 
         line_range = str(data.get("line_range") or data.get("lineRange") or "")
         if not line_range and is_read and ti:
@@ -287,6 +314,7 @@ class WatchEvent:
             exit_code=exit_code,
             error_code=err_code,
             content_hash=content_hash,
+            prior_hash=prior_hash,
             line_range=line_range,
             is_write=is_write,
             is_read=is_read,
@@ -310,13 +338,16 @@ class LoopWatchState:
     break_count: int = 0
     last_failure_sig: str = ""
     failure_streak: int = 0
-    # Recent writes: list of [path, content_hash, step]
+    # Recent writes: list of [path, content_hash, step, prior_hash] (older state has 3 fields)
     recent_writes: list[list[Any]] = field(default_factory=list)
     # Distinct files edited in current turn
     edited_files_turn: list[str] = field(default_factory=list)
     # Pending code edits since last passing verification
     unverified_code_edits: int = 0
     unproven_stop_fired: bool = False
+    # A check passed and no code was edited after it. Unlike the per-turn counters this
+    # carries across turns: it is the observed receipt a later push or release relies on.
+    verified_clean: bool = False
     # Recent search queries since last new file opened: list of query strings
     recent_searches: list[str] = field(default_factory=list)
     opened_files_seen: list[str] = field(default_factory=list)
@@ -352,6 +383,7 @@ class LoopWatchState:
             "edited_files_turn": self.edited_files_turn[-MAX_HISTORY:],
             "unverified_code_edits": self.unverified_code_edits,
             "unproven_stop_fired": self.unproven_stop_fired,
+            "verified_clean": self.verified_clean,
             "recent_searches": self.recent_searches[-MAX_HISTORY:],
             "opened_files_seen": self.opened_files_seen[-MAX_HISTORY:],
             "recent_reads": self.recent_reads[-MAX_HISTORY:],
@@ -373,6 +405,7 @@ class LoopWatchState:
             edited_files_turn=list(data.get("edited_files_turn") or [])[-MAX_HISTORY:],
             unverified_code_edits=int(data.get("unverified_code_edits") or 0),
             unproven_stop_fired=bool(data.get("unproven_stop_fired", False)),
+            verified_clean=data.get("verified_clean") is True,
             recent_searches=list(data.get("recent_searches") or [])[-MAX_HISTORY:],
             opened_files_seen=list(data.get("opened_files_seen") or [])[-MAX_HISTORY:],
             recent_reads=list(data.get("recent_reads") or [])[-MAX_HISTORY:],
@@ -389,6 +422,22 @@ def detect_phase_oscillation(phases: Sequence[str]) -> bool:
         return False
     a, b, c, d = cleaned[-4:]
     return a == c and b == d and a != b
+
+
+def _is_revert(current_hash: str, same_file_window: Sequence[Sequence[Any]],
+               earlier_same_file: Sequence[Sequence[Any]]) -> bool:
+    """True when the newest write to a file undoes an earlier one.
+
+    Two shapes count: whole-content writes going A -> B -> A, and an edit whose
+    new text is exactly the text an earlier edit on the same file replaced.
+    """
+    if not current_hash:
+        return False
+    if len(same_file_window) >= 3:
+        h_prev2, h_prev1 = same_file_window[-3][1], same_file_window[-2][1]
+        if h_prev2 and h_prev1 and current_hash == h_prev2 and current_hash != h_prev1:
+            return True
+    return any(len(w) > 3 and w[3] and w[3] == current_hash for w in earlier_same_file)
 
 
 def _failure_signature(ev: WatchEvent) -> str:
@@ -471,7 +520,7 @@ class LoopWatch:
                 self.state.recent_phases = self.state.recent_phases[-MAX_HISTORY:]
 
         # T0-4: Publish/push/release command without fresh matching receipt (highest safety priority)
-        if ev.is_publish and not ev.has_fresh_receipt:
+        if ev.is_publish and not (ev.has_fresh_receipt or self.state.verified_clean):
             triggers.append("T0-4:PUBLISH_WITHOUT_FRESH_RECEIPT")
             recommended_action = "ask"
             recommended_recipe = "engineering.ship-readiness-gate"
@@ -500,6 +549,7 @@ class LoopWatch:
         if ev.is_verify_pass:
             self.state.unverified_code_edits = 0
             self.state.break_count = 0
+            self.state.verified_clean = True
 
         # T0-2 & T0-5: Write / edit tracking
         write_targets: list[str] = []
@@ -513,6 +563,7 @@ class LoopWatch:
         for target in write_targets:
             if is_code_path(target):
                 self.state.unverified_code_edits += 1
+                self.state.verified_clean = False
             if target not in self.state.edited_files_turn:
                 self.state.edited_files_turn.append(target)
 
@@ -522,23 +573,23 @@ class LoopWatch:
             ]
 
             # Record write for T0-2 rapid rewrite / A->B->A revert check
-            self.state.recent_writes.append([target, ev.content_hash, ev.step])
+            earlier_same_file = [w for w in self.state.recent_writes[-REWRITE_WINDOW_WRITES:] if w[0] == target]
+            self.state.recent_writes.append([target, ev.content_hash, ev.step, ev.prior_hash])
             if len(self.state.recent_writes) > MAX_HISTORY:
                 self.state.recent_writes = self.state.recent_writes[-MAX_HISTORY:]
 
             window = self.state.recent_writes[-REWRITE_WINDOW_WRITES:]
             same_file_in_window = [w for w in window if w[0] == target]
-            reverted = False
-            if ev.content_hash and len(same_file_in_window) >= 3:
-                h_prev2, h_prev1, h_curr = (
-                    same_file_in_window[-3][1],
-                    same_file_in_window[-2][1],
-                    same_file_in_window[-1][1],
-                )
-                if h_prev2 and h_prev1 and h_curr and h_curr == h_prev2 and h_curr != h_prev1:
-                    reverted = True
+            reverted = _is_revert(ev.content_hash, same_file_in_window, earlier_same_file)
+            # Several distinct edits to one file are ordinary work. Count alone is only a
+            # signal when the writes carry no content to compare.
+            blind_churn = (
+                not ev.content_hash
+                and len(same_file_in_window) >= REWRITE_COUNT_THRESHOLD
+                and not any(w[1] for w in same_file_in_window)
+            )
 
-            if len(same_file_in_window) >= REWRITE_COUNT_THRESHOLD or reverted:
+            if blind_churn or reverted:
                 if "T0-2:RAPID_REWRITE_OSCILLATION" not in triggers:
                     triggers.append("T0-2:RAPID_REWRITE_OSCILLATION")
                     loop_break_hit = True

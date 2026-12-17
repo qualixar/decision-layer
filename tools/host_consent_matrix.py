@@ -125,7 +125,8 @@ def _probe_antigravity_hook() -> dict[str, Any]:
                 "sessionId": "matrix-agy",
                 "workspacePath": td,
                 "toolName": "edit_file",
-                "toolInput": {"Path": f"{td}/main.py", "Replacement": f"v{i}"},
+                # A genuine A->B->A revert: distinct edits to one file no longer fire T0-2.
+                "toolInput": {"Path": f"{td}/main.py", "Replacement": ("v0", "v1", "v0")[i]},
                 "step": i + 1,
             })
             proc = subprocess.run([str(launcher)], input=payload, text=True, capture_output=True, env=env, timeout=15)

@@ -15,16 +15,16 @@ A contract makes a bounded decision explicit and returns a typed result for the 
 
 ## The sequence
 
-1. **`jev_catalog`** — the approved case IDs. Pick one before judging anything.
-2. **`jev_describe`** — required input fields, rubric and thresholds for that case. Read this before assembling input; a contract rejects unknown fields rather than ignoring them.
-3. **`jev_run_fixture`** — replay that case's synthetic fixture. Offline, no provider, no key. Use it to inspect the fixture result shape and local contract behavior; it is not a live provider answer and does not verify provider access.
-4. **`jev_evaluate`** — the live call. Needs a workspace-bound grant and reviewed, minimized input.
+1. **`qdecide catalog`** — the built-in and overlay recipe IDs. Pick one before judging anything.
+2. **`qdecide selftest`** — offline, no provider, no key. Run it once when adopting the layer, or when a result looks wrong, rather than debugging against paid calls.
+3. **`decide_run`** — the live call, with `recipe`, `input` and `workspace_path`. The v2 user policy (set in the Decision Console) covers every folder it does not deny; no per-folder enrolment is needed.
+4. **`decide_record`** — record the real outcome later, with a human or broker-observed attestation, so the recipe can be calibrated.
 
-`jev_recipe_selftest` replays all 165 shipped synthetic fixtures across the recipe catalog in one offline call. Run it once when adopting the layer, or when a gate result looks wrong, rather than debugging against paid calls.
+Under `DECISION_LAYER_MCP_PROFILE=legacy` the v1 sequence still works: `jev_catalog`, `jev_describe`, `jev_run_fixture`, then `jev_evaluate`, which needs a workspace-bound grant. `jev_recipe_selftest` there replays all 165 shipped synthetic fixtures in one offline call.
 
 ## Reading a live recipe result
 
-In this release, `jev_recipe_try` applies the packaged gate locally and returns an `EXPERIMENTAL_ADVISORY` result with `host_action` and `policy_receipt_id`. The policy receipt records the recipe status, provider receipt ID, provider/model, and gate outcome. It is a record of the gate result, not proof of provider accuracy.
+`decide_run` always returns `execution_authorized: false` and caps an uncertified recipe's release actions to `verify`. Under the legacy profile, `jev_recipe_try` applies the packaged gate locally and returns an `EXPERIMENTAL_ADVISORY` result with `host_action` and `policy_receipt_id`. The policy receipt records the recipe status, provider receipt ID, provider/model, and gate outcome. It is a record of the gate result, not proof of provider accuracy.
 
 Every shipped recipe is `SPECIFICATION_NOT_MODEL_EVALUATED`. Therefore, any recipe answer that would otherwise receive `act` is capped to `verify`. An explicit `unknown` choice may return `ignore`; other below-threshold or malformed answers return `verify`.
 

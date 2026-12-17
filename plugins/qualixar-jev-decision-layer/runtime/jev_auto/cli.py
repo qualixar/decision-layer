@@ -225,7 +225,12 @@ def main(argv=None):
                 p=load_policy(path);root=governing_workspace(path)
                 print(canonical({'enrolled':True,'provider':p['provider'],'routes':p.get('routes',{}),'expires_at':p['expires_at'],
                     'enrollment_scope':'exact' if root==workspace(path) else 'descendant','enrollment_root':str(root)}).decode())
-            except AutoError:print('{"enrolled":false}')
+            except AutoError:
+                from .doctor import user_policy_coverage
+                covered,refusal=user_policy_coverage(path)
+                if covered is not None:print(canonical({'enrolled':True,**covered}).decode())
+                elif refusal is not None:print(canonical({'enrolled':False,'user_policy':refusal}).decode())
+                else:print('{"enrolled":false}')
             return 0
         if args.command=='route':
             from .routing import compile_route

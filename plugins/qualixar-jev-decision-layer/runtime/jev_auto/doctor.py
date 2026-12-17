@@ -63,11 +63,43 @@ def _python() -> dict[str, Any]:
     return _check("python", "FAILED", code="PYTHON_3_11_REQUIRED")
 
 
+def user_policy_coverage(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Ask the resolver the hooks use whether the v2 user policy covers `path`.
+
+    Returns ``(summary, None)`` when it does, ``(None, code)`` when the user policy
+    itself refuses this path, and ``(None, None)`` otherwise: no enabled user policy,
+    or a folder whose v1 grant was revoked, which always wins over the user policy.
+    """
+    from .v2.user_policy import resolve_effective_policy
+
+    try:
+        binding = resolve_effective_policy(path)
+    except AutoError as error:
+        code = str(error)
+        return None, (code if code.startswith("USER_POLICY_") else None)
+    if binding.get("scope") != "user":
+        return None, None
+    policy = binding["policy"]
+    return {
+        "enrollment_scope": "user",
+        "policy_schema": policy["schema_version"],
+        "providers": sorted(policy["cloud_providers_enabled"]),
+        "default_data_classification": policy["default_data_classification"],
+    }, None
+
+
 def _policy(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
         policy = load_policy(path)
     except AutoError as error:
         code = str(error)
+        if code == "WORKSPACE_NOT_ENROLLED":
+            covered, refusal = user_policy_coverage(path)
+            if covered is not None:
+                return _check("workspace_policy", "PASS", enrollment_scope="user",
+                              policy_schema=covered["policy_schema"], providers=covered["providers"]), None
+            if refusal is not None:
+                return _check("workspace_policy", "ACTION_REQUIRED", code=refusal), None
         if code in {"WORKSPACE_NOT_ENROLLED", "AUTO_DISABLED_OR_EXPIRED"}:
             return _check("workspace_policy", "ACTION_REQUIRED", code=(
                 "NOT_ENROLLED" if code == "WORKSPACE_NOT_ENROLLED" else "POLICY_EXPIRED"
