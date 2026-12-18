@@ -90,6 +90,37 @@ def _sanitize_candidate(cid: str, name: str, desc: str) -> dict[str, Any] | None
     }
 
 
+#: The finder's own calibrated floor (arsenal ``SUGGEST_MIN_SCORE``): below it a hit is noise.
+MIN_FINDER_SCORE = 10.0
+_FLAG_CACHE: dict[tuple[str, str], bool] = {}
+
+
+def _finder_has_flag(finder: str, flag: str) -> bool:
+    """Whether ``<finder> find --help`` lists ``flag`` (asked once per process)."""
+    key = (finder, flag)
+    if key not in _FLAG_CACHE:
+        try:
+            done = subprocess.run([finder, "find", "--help"], capture_output=True, text=True,
+                                  timeout=3.0, check=False)
+            _FLAG_CACHE[key] = flag in (done.stdout or "")
+        except Exception:
+            _FLAG_CACHE[key] = False
+    return _FLAG_CACHE[key]
+
+
+#: Normalised floor (A8) used when the finder has ``--min-norm``; set from the calibration.
+MIN_FINDER_NORM = 0.35
+
+
+def _score_ok(item: dict[str, Any]) -> bool:
+    if "score" not in item:
+        return True  # a finder that reports no score cannot be judged by one
+    try:
+        return float(item.get("score", 0.0)) >= MIN_FINDER_SCORE
+    except (TypeError, ValueError):
+        return False
+
+
 def _discover_via_finder_cli(need: str, limit: int, timeout_s: float = 5.0) -> list[dict[str, Any]]:
     """Query an installed local skill finder CLI if present (fail-open)."""
     finder = os.environ.get("DECISION_LAYER_SKILL_FINDER", "").strip()
@@ -100,8 +131,10 @@ def _discover_via_finder_cli(need: str, limit: int, timeout_s: float = 5.0) -> l
     if not finder:
         return []
     try:
+        has_min_norm = _finder_has_flag(finder, "--min-norm")
         proc = subprocess.run(
-            [finder, "find", need[:500], "--json", "--limit", str(max(1, min(limit, 50)))],
+            [finder, "find", need[:500], "--json", "--limit", str(max(1, min(limit, 50))),
+             *(["--min-norm", str(MIN_FINDER_NORM)] if has_min_norm else [])],
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -120,6 +153,8 @@ def _discover_via_finder_cli(need: str, limit: int, timeout_s: float = 5.0) -> l
     for item in raw:
         if not isinstance(item, dict):
             continue
+        if not has_min_norm and not _score_ok(item):
+            continue  # below the finder's floor: noise (A9)
         cid = str(item.get("name") or item.get("id") or "").strip()
         desc = str(item.get("description") or "").strip()
         cand = _sanitize_candidate(cid, cid, desc)
@@ -199,10 +234,9 @@ def _discover_via_skill_dirs(need: str, limit: int) -> list[dict[str, Any]]:
             score = overlap * 3 + substr_bonus
             scored.append((score, cand))
     scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
-    top = [cand for sc, cand in scored if sc > 0][:limit]
-    if not top:
-        top = [cand for _, cand in scored[: min(limit, 12)]]
-    return top
+    # 2.0.4 (A9): no overlap means no candidates. The old fallback returned the first dozen skills
+    # in alphabetical order, so a prompt about nothing known "found" skills starting with "a".
+    return [cand for sc, cand in scored if sc > 0][:limit]
 
 
 def discover_skill_candidates(
@@ -263,42 +297,37 @@ def _match_overlay(overlay_ids: list[str], tokens: tuple[str, ...]) -> str | Non
     return None
 
 
+_LANE_TARGETS = {lane: (recipe, tokens) for lane, _kw, recipe, tokens in _INTENT_RULES}
+
+
 def detect_front_door_intent(
     prompt: str | None,
     *,
     overlay_dir: str | Path | None = None,
 ) -> dict[str, Any] | None:
-    """Fast (<5ms), zero-network front-door intent classifier for advisory hook cues.
+    """Fast, zero-network front-door lane for advisory hook cues (2.0.4: ``front_door.decide``).
 
-    Returns a compact dict `{"lane", "recipe", "intake_recipe"}` when a clear
-    workflow signal matches, or `None` for trivial/conversational prompts.
+    Returns ``{"lane", "recipe", "intake_recipe", "score", "margin"}`` when one lane is clearly
+    what the prompt asks now, else ``None`` (trivial, conversational, negated, past-tense or
+    ambiguous prompts). The keyword-substring counter of 2.0.3 is gone.
     """
     if not isinstance(prompt, str):
         return None
-    text = " ".join(prompt.lower().split())
-    if len(text) < 16:
-        return None
+    from .front_door import decide
 
+    decision = decide(prompt)
+    if decision.lane is None or decision.lane not in _LANE_TARGETS:
+        return None
     overlays = _installed_overlay_ids(overlay_dir)
     intake_recipe = (
         _match_overlay(overlays, _INTAKE_OVERLAY_TOKENS)
         or "engineering.request-intake-router"
     )
-
-    best_lane: str | None = None
-    best_hits = 0
-    best_recipe = intake_recipe
-    for lane, keywords, builtin_recipe, overlay_tokens in _INTENT_RULES:
-        hits = sum(1 for kw in keywords if kw in text)
-        if hits > best_hits:
-            best_hits = hits
-            best_lane = lane
-            best_recipe = _match_overlay(overlays, overlay_tokens) or builtin_recipe
-
-    if best_lane is None or best_hits == 0:
-        return None
+    builtin_recipe, overlay_tokens = _LANE_TARGETS[decision.lane]
     return {
-        "lane": best_lane,
-        "recipe": best_recipe,
+        "lane": decision.lane,
+        "recipe": _match_overlay(overlays, overlay_tokens) or builtin_recipe,
         "intake_recipe": intake_recipe,
+        "score": decision.score,
+        "margin": decision.margin,
     }

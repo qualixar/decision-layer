@@ -35,7 +35,7 @@ class FrontDoorAndSkillDiscoveryTests(unittest.TestCase):
             empty_ov = Path(td) / "empty_overlays"
             empty_ov.mkdir()
             hit_pub = skill_discovery.detect_front_door_intent(
-                "Please deploy and release v2.0.0 to PyPI and npm after checking tests",
+                "release the new version to PyPI and tag it",
                 overlay_dir=empty_ov,
             )
             self.assertIsNotNone(hit_pub)
@@ -52,7 +52,7 @@ class FrontDoorAndSkillDiscoveryTests(unittest.TestCase):
                 json.dumps({"id": "custom.front-door-request-and-workflow-router"}), encoding="utf-8"
             )
             hit_priv = skill_discovery.detect_front_door_intent(
-                "Please deploy and release v2.0.0 to PyPI and npm after checking tests",
+                "release the new version to PyPI and tag it",
                 overlay_dir=priv_ov,
             )
             self.assertEqual(hit_priv["recipe"], "custom.deployment-and-release-guard")
@@ -106,7 +106,7 @@ class FrontDoorAndSkillDiscoveryTests(unittest.TestCase):
                     {
                         "hook_event_name": "UserPromptSubmit",
                         "cwd": str(ws),
-                        "prompt": "Create a 9:16 instagram reel video with blender 3d and captions",
+                        "prompt": "make a reel from these clips and add captions",
                     }
                 )
                 self.assertIn("Qualixar Decision Layer v2 active globally", out_cc)
@@ -118,7 +118,7 @@ class FrontDoorAndSkillDiscoveryTests(unittest.TestCase):
                     {
                         "hook_event_name": "UserPromptSubmit",
                         "cwd": str(ws),
-                        "prompt": "Deploy and release package v2.0.0 to PyPI and npm",
+                        "prompt": "release the new version to PyPI and tag it",
                     }
                 )
                 self.assertIsInstance(out_cx, dict)
@@ -133,7 +133,7 @@ class FrontDoorAndSkillDiscoveryTests(unittest.TestCase):
                         "conversationId": "c-frontdoor",
                         "initialNumSteps": 0,
                         "workspacePaths": [str(ws)],
-                        "lastUserInput": "Analyze YouTube analytics retention cliff and monetization sprint",
+                        "lastUserInput": "check the retention and watch time of our last videos",
                     }
                 )
                 msg_ag = out_ag["injectSteps"][0]["systemMessage"]["systemMessage"]

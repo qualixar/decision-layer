@@ -23,3 +23,4 @@ MEMORY.md
 
 # coverage_gate.py working data
 .coverage-gate
+data/

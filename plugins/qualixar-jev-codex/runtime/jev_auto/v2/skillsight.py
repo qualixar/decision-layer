@@ -402,19 +402,19 @@ class SkillSightIndex:
 
     # -- queries -----------------------------------------------------------
 
-    def _query_vector(self, text: str) -> SparseVector:
-        """Return the known terms of a query whose full norm is 1.
-
-        Words the catalog has never seen stay in the norm. A query that is
-        mostly about something else therefore cannot look like a close match.
-        """
+    def _clause_counts(self, text: str) -> tuple[Counter, set[str]]:
+        """Term counts (words and catalog bigrams) and the distinct non-stopword words of one text."""
         words = _words(text, self.vocabulary)
         counts = Counter(word for word in words if word not in _STOPWORDS)
         counts.update(pair for pair in _bigrams(words) if pair in self.vocabulary)
+        return counts, {word for word in words if word not in _STOPWORDS}
+
+    def _vector_from_weights(self, weights: Mapping[str, float]) -> SparseVector:
+        """Unit-norm sparse vector from per-term weights; unseen words stay in the norm."""
         known: SparseVector = {}
         unseen = 0.0
-        for term in sorted(counts):
-            weight = 1.0 + math.log(counts[term])
+        for term in sorted(weights):
+            weight = weights[term]
             i = self.vocabulary.get(term)
             if i is None:
                 unseen += (weight * self._unseen_idf) ** 2
@@ -424,6 +424,37 @@ class SkillSightIndex:
         if norm == 0:
             return {}
         return {i: weight / norm for i, weight in known.items()}
+
+    def _query_vector(self, text: str) -> SparseVector:
+        """Return the known terms of a query whose full norm is 1.
+
+        Words the catalog has never seen stay in the norm. A query that is
+        mostly about something else therefore cannot look like a close match.
+        """
+        counts, _words_seen = self._clause_counts(text)
+        return self._vector_from_weights({t: 1.0 + math.log(c) for t, c in counts.items()})
+
+    def _weighted_inputs(self, clauses: Sequence[tuple[str, float]]) -> tuple[SparseVector, dict[str, float], str]:
+        """``(vector, word weights, joined text)`` of clauses ``(text, weight)``.
+
+        A term's weight is the sum over clauses of ``w * (1 + ln count)``; a word's lexical weight
+        is the largest ``w`` of the clauses that contain it. One clause with weight 1 gives
+        exactly what ``shortlist`` uses for the same text.
+        """
+        tf: dict[str, float] = {}
+        word_weight: dict[str, float] = {}
+        kept: list[str] = []
+        for raw, weight in clauses:
+            if not weight > 0:
+                continue
+            text = _normalize(raw[:MAX_QUERY_CHARS])
+            kept.append(text)
+            counts, words_seen = self._clause_counts(text)
+            for term, count in counts.items():
+                tf[term] = tf.get(term, 0.0) + weight * (1.0 + math.log(count))
+            for word in words_seen:
+                word_weight[word] = max(word_weight.get(word, 0.0), weight)
+        return self._vector_from_weights(tf), word_weight, " ".join(kept)
 
     def project_query(self, query: str) -> SparseVector:
         """Return q_perp over the index vocabulary, before its final scaling."""
@@ -454,17 +485,23 @@ class SkillSightIndex:
 
     def _lexical_scores(self, text: str) -> list[float]:
         """Share of the query's distinctive words that each tool contains."""
+        _counts, words_seen = self._clause_counts(text)
+        return self._lexical_scores_weighted({word: 1.0 for word in words_seen})
+
+    def _lexical_scores_weighted(self, word_weight: Mapping[str, float]) -> list[float]:
+        """As ``_lexical_scores``, each word counting by its clause weight."""
         scores = [0.0] * len(self.tools)
         total = 0.0
-        for word in sorted({word for word in _words(text, self.vocabulary) if word not in _STOPWORDS}):
+        for word in sorted(word_weight):
+            weight = word_weight[word]
             i = self.vocabulary.get(word)
             if i is None:
-                total += self._unseen_idf
+                total += weight * self._unseen_idf
                 continue
-            weight = self.evidence[i]
-            total += weight
+            evidence = self.evidence[i] * weight
+            total += evidence
             for position, credit in self._lexical_postings.get(i, ()):
-                scores[position] += weight * credit
+                scores[position] += evidence * credit
         # At least one full word of evidence: shared wording alone cannot score high.
         total = max(total, 1.0)
         return [score / total for score in scores]
@@ -519,6 +556,47 @@ class SkillSightIndex:
                 reason = "QUERY_TRUNCATED"
             elif _NEGATION.search(text.lower()) and _spelling(text) not in self._identifiers:
                 reason = "NEGATION_PRESENT"
+        dispatch = reason in ("EXACT_MATCH", "CLEAR_MARGIN")
+        return ShortlistResult(
+            short_circuit=dispatch,
+            mode="DISPATCH" if dispatch else "STAGE1_ROUTE",
+            selected_id=self.tools[ranked[0].position].id if dispatch else None,
+            candidates=tuple(self._candidate(item, item.position in exact) for item in ranked[:top_k]),
+            ambiguous=not dispatch,
+            reason=reason,
+            top_score=round(top, 6),
+            margin=round(margin, 6),
+        )
+
+    def shortlist_weighted(
+        self,
+        clauses: Sequence[tuple[str, float]],
+        *,
+        top_k: int = 12,
+        margin_threshold: float = 0.22,
+        score_threshold: float = 0.55,
+    ) -> ShortlistResult:
+        """``shortlist`` over clauses that count by weight (a past reference counts less).
+
+        ``shortlist_weighted([(q, 1.0)])`` gives the same ranking and scores as ``shortlist(q)``.
+        """
+        if type(top_k) is not int or top_k < 1:
+            raise AutoError("SKILLSIGHT_TOP_K_INVALID")
+        if not _valid_unit_interval(margin_threshold) or not _valid_unit_interval(score_threshold):
+            raise AutoError("SKILLSIGHT_THRESHOLD_INVALID")
+        if not all(isinstance(text, str) for text, _w in clauses):
+            raise AutoError("SKILLSIGHT_QUERY_INVALID")
+        vector, word_weight, text = self._weighted_inputs(clauses)
+        exact = self._exact_matches(text)
+        ranked = []
+        for position, (semantic, lexical) in enumerate(
+                zip(self._semantic_scores(vector), self._lexical_scores_weighted(word_weight))):
+            score = 1.0 if position in exact else SEMANTIC_WEIGHT * semantic + LEXICAL_WEIGHT * lexical
+            ranked.append(_Scored(score, semantic, lexical, position))
+        ranked.sort(key=lambda item: (-round(item.score, 12), self.tools[item.position].id))
+        top = ranked[0].score if ranked else 0.0
+        margin = top - (ranked[1].score if len(ranked) > 1 else 0.0)
+        reason = self._gate(ranked, exact, margin, margin_threshold, score_threshold)
         dispatch = reason in ("EXACT_MATCH", "CLEAR_MARGIN")
         return ShortlistResult(
             short_circuit=dispatch,

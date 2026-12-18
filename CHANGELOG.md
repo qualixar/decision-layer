@@ -2,6 +2,25 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] - 2026-12-18
+
+The front-door gate is rebuilt so a prompt is routed by what it asks now, not by keyword substrings. On a 64-prompt held-out set of real prompts the 2.0.3 gate fired on 49 and was right 31% of the time; the 2.0.4 gate stays silent unless one lane is clear (it fired on none of those 64: see Calibration).
+
+### Fixed
+- **A1/A2 Lane exemplars and a lane-level gate.** `jev_auto/v2/front_door.py` scores each lane by its best exemplar (SkillSight, 0.65 cosine + 0.35 keyword coverage) and compares distinct lanes, so near-copies of one lane cannot fake a margin. `tau` and `delta` live in `front_door_lanes.json`. `detect_front_door_intent` keeps its return shape and adds `score` and `margin`.
+- **A3/A4 Clause weights and negation.** A past reference counts 0.3, an aside 0.5, an order or the first and last clause 1.0, any other clause 0.7; a negated clause counts 0. New `SkillSightIndex.shortlist_weighted`; one clause with weight 1.0 gives exactly the scores of `shortlist`.
+- **A5 Clean before scoring.** Pasted blocks and code fences no longer decide the lane.
+- **A7 Product names.** `slm`, `jev`, `claude`, `codex` and similar names are removed before scoring.
+- **A9 No alphabetical fallback.** A request with no overlap now returns no candidates; finder hits under the finder's calibrated floor are dropped (`--min-norm` when the finder has it).
+- **A10 Banner on a lane change.** The Antigravity hook shows the banner when a conversation's lane changes, not on every turn; no lane, no banner. State: the newest 200 conversations.
+- **A11 Two copies.** `tests/test_front_door_copies.py` checks the Codex package carries byte-identical front-door files.
+
+### Calibration (A6)
+`tools/calibrate_front_door.py` on 314 labelled real prompts (labels by an LLM, human review pending; the file stays private and is not shipped). No `tau`/`delta` point reaches precision 0.90, with either lane aggregation (best exemplar, mean of the top two). The shipped `tau=0.40`, `delta=0.10` favour silence: on the 64-row test split the old gate fired on 49 prompts with precision 0.31 [0.20, 0.45]; the new gate fired on 0. Lanes with few labelled prompts: code_architecture 9, memory_research 9, youtube_analytics 12.
+
+### Changed
+- The Antigravity hook no longer shows a generic "Decision Layer active" banner on every conversation start; it shows the lane banner only.
+
 ## [2.0.3] - 2026-12-17
 
 Local Laya sentinel reliability for restricted data, test-suite isolation, and enforced v2 module coverage floors. Cloud decision maths (`gemini-decision-2` and `typesafe`) and plugin/marketplace IDs are unchanged so existing installs upgrade without breakage.

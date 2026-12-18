@@ -520,7 +520,7 @@ class AgyHookV2Tests(unittest.TestCase):
                 "conversationId": "conv-multi-turn-1",
                 "invocationNum": 0,
                 "initialNumSteps": 0,
-                "lastUserInput": "Inspect module architecture",
+                "lastUserInput": "fix the failing pytest in the retrieval module please",
                 "workspacePaths": [str(ws_dir)],
                 "artifactDirectoryPath": str(artifact_dir),
             }
@@ -557,7 +557,7 @@ class AgyHookV2Tests(unittest.TestCase):
                 **turn1,
                 "invocationNum": 0,
                 "initialNumSteps": 10,
-                "lastUserInput": "Run verification suite",
+                "lastUserInput": "make a reel from these clips and add captions",
             }
             out2 = handle_pre_invocation(turn2, policy_resolver=resolver)
             self.assertIn("injectSteps", out2)
@@ -566,10 +566,13 @@ class AgyHookV2Tests(unittest.TestCase):
             # Duplicate Turn 2 is deduped
             self.assertEqual(handle_pre_invocation(turn2, policy_resolver=resolver), {})
 
-            # Turn 3 with identical prompt text but advanced initialNumSteps FIRES cleanly
+            # Turn 3: same lane again (2.0.4, A10: the banner shows when the lane CHANGES) is silent
             turn3 = {**turn2, "initialNumSteps": 18}
-            out3 = handle_pre_invocation(turn3, policy_resolver=resolver)
-            self.assertIn("injectSteps", out3)
+            self.assertEqual(handle_pre_invocation(turn3, policy_resolver=resolver), {})
+            # ... and a switch back to the first lane fires again
+            turn4 = {**turn3, "initialNumSteps": 25,
+                     "lastUserInput": "fix the failing pytest in the retrieval module please"}
+            self.assertIn("injectSteps", handle_pre_invocation(turn4, policy_resolver=resolver))
 
     def test_workspace_scope_and_graceful_diskless_or_disabled_fallback(self) -> None:
         ws_resolver = lambda _wp: {
@@ -587,8 +590,11 @@ class AgyHookV2Tests(unittest.TestCase):
             "invocationNum": 0,
             "initialNumSteps": 0,
             "workspacePaths": [],
+            "lastUserInput": "fix the failing pytest in the retrieval module please",
         }
-        res = handle_pre_invocation(event, policy_resolver=ws_resolver)
+        with tempfile.TemporaryDirectory() as fake_home, mock.patch.object(
+                Path, "home", classmethod(lambda cls: Path(fake_home))):
+            res = handle_pre_invocation(event, policy_resolver=ws_resolver)
         msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("scope=workspace", msg)
         self.assertIn("provider=typesafe", msg)
@@ -629,6 +635,7 @@ class AgyHookV2Tests(unittest.TestCase):
                 "invocationNum": 0,
                 "initialNumSteps": 3,
                 "promptHash": "hash-a",
+                "lastUserInput": "fix the failing pytest in the retrieval module please",
             }
             first = handle_pre_invocation(
                 event,

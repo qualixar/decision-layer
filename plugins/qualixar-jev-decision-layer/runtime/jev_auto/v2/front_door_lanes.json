@@ -1,0 +1,112 @@
+{
+ "version": 1,
+ "tau": 0.4,
+ "delta": 0.1,
+ "lanes": {
+  "publish_social": {
+   "description": "Publishing a post, thread, reel or announcement to a social channel such as LinkedIn, Instagram, X or YouTube.",
+   "exemplars": [
+    "publish this post to LinkedIn and Instagram",
+    "schedule the thread on X for tomorrow morning",
+    "post the carousel to Instagram and Facebook",
+    "upload the finished video to YouTube with the description",
+    "draft and publish the announcement on LinkedIn",
+    "cross-post the update to every social channel",
+    "share the reel on Instagram stories",
+    "send the newsletter and post the link on X",
+    "which channel should this post go to and when",
+    "write the caption and hashtags then publish"
+   ]
+  },
+  "deployment_release": {
+   "description": "Releasing, deploying or shipping software: version bump, tag, package publish, rollout, upgrade.",
+   "exemplars": [
+    "release the new version to PyPI and tag it",
+    "deploy the service to production",
+    "push the signed tag and create the GitHub release",
+    "ship the update and upgrade the installed plugin",
+    "bump the version and publish the package to npm",
+    "roll out the release candidate to users",
+    "merge to main and cut the release",
+    "check that CI is green before the release",
+    "publish the build and verify the installed version",
+    "rollback the deployment and redeploy the previous tag"
+   ]
+  },
+  "thumbnail_packaging": {
+   "description": "Packaging a video for clicks: thumbnail, title, cover, click through rate, A/B variants.",
+   "exemplars": [
+    "design a thumbnail for the next video",
+    "improve the title and thumbnail click through rate",
+    "compare two thumbnail variants for the same video",
+    "rewrite the video title to get more clicks",
+    "the thumbnail text is too small so fix the packaging",
+    "pick the best thumbnail from these options",
+    "make the thumbnail face bigger and the text bolder",
+    "test a new title and cover for the reel",
+    "why is the thumbnail not getting clicks",
+    "create three title ideas and matching thumbnails"
+   ]
+  },
+  "video_production": {
+   "description": "Making a video, reel or short: script, storyboard, footage, voiceover, captions, motion graphics, 3D, render.",
+   "exemplars": [
+    "make a reel from these clips with captions",
+    "render the video with the voiceover and music",
+    "write the script and storyboard for the next video",
+    "add motion graphics and captions to the short",
+    "build a 3D scene in Blender and render the animation",
+    "cut the footage and sync it with the voiceover",
+    "generate the scenes and assemble the final video",
+    "fix the audio sync in the render",
+    "export the short in vertical format",
+    "plan the shots for a sixty second explainer video"
+   ]
+  },
+  "youtube_analytics": {
+   "description": "Reading channel analytics: retention, watch time, views, subscribers, revenue, competitors, comments.",
+   "exemplars": [
+    "check the retention and watch time of our last videos",
+    "why are the views dropping on the channel",
+    "analyse subscriber growth and revenue this month",
+    "which videos have the best click through and retention",
+    "look at the studio analytics for the weekly report",
+    "compare competitor channels and their top videos",
+    "what do the comments say about demand for new topics",
+    "how is monetization going this week",
+    "find the retention cliff in the last video",
+    "report on impressions and average view duration"
+   ]
+  },
+  "code_architecture": {
+   "description": "Writing, fixing, reviewing or designing code: bugs, tests, refactors, architecture, security.",
+   "exemplars": [
+    "fix the failing pytest in the retrieval module",
+    "refactor this function and add unit tests",
+    "review the architecture of the service and find the bugs",
+    "implement the feature and run the test suite",
+    "debug the race condition in the worker",
+    "find the security hole in the code",
+    "explain why the build fails and fix it",
+    "design the module boundaries for the codebase",
+    "add type hints and clean the code",
+    "write an integration test for the API endpoint"
+   ]
+  },
+  "memory_research": {
+   "description": "Recalling past choices and notes, saving a fact for later, or researching a topic with sources.",
+   "exemplars": [
+    "what did we decide about this last week",
+    "recall what I told you about the project",
+    "research this topic and give me sources",
+    "search the knowledge base for earlier notes",
+    "remember this preference for later",
+    "find what we already know about the problem",
+    "do deep research on the competitors and summarise",
+    "what do my memories say about the release process",
+    "save this choice so we do not forget it",
+    "look up past conversations about this"
+   ]
+  }
+ }
+}

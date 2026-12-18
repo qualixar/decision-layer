@@ -107,6 +107,52 @@ def _save_seen_keys(state_dir: Path, state_file: Path, seen: list[str]) -> None:
                 pass
 
 
+_MAX_LANE_ENTRIES = 200
+FALLBACK_STATE_FILENAME = "front_door_state.json"
+
+
+def _load_lanes(state_file: Path) -> dict[str, str]:
+    """``{conversationId: last lane}`` (2.0.4, A10); empty when the file is absent or unreadable."""
+    try:
+        raw = state_file.read_bytes()
+        if len(raw) > _MAX_STATE_BYTES:
+            return {}
+        parsed = decode(raw, _MAX_STATE_BYTES)
+    except Exception:
+        return {}
+    lanes = parsed.get("lanes") if isinstance(parsed, dict) else None
+    if not isinstance(lanes, dict):
+        return {}
+    return {str(k): v for k, v in lanes.items() if isinstance(v, str)}
+
+
+def _save_lanes(state_dir: Path, state_file: Path, lanes: dict[str, str]) -> None:
+    """Write the lanes, keeping the newest ``_MAX_LANE_ENTRIES`` conversations."""
+    kept = dict(list(lanes.items())[-_MAX_LANE_ENTRIES:])
+    fd = -1
+    tmp_path = ""
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".qdecide-", dir=str(state_dir))
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(canonical({"lanes": kept}) + b"\n")
+        os.replace(tmp_path, state_file)
+        tmp_path = ""
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _extract_prompt_text(event: Mapping[str, Any]) -> str:
     for field in ("lastUserInput", "userPrompt", "prompt"):
         text = event.get(field)
@@ -177,7 +223,7 @@ def handle_pre_invocation(
     if not isinstance(event, dict):
         return {}
     if type(event.get("invocationNum")) is not int or event["invocationNum"] != 0:
-        return {}
+        return {}  # only the start of a turn; mid-turn tool loops (invocationNum > 0) are skipped
 
     workspace_path = _extract_workspace_path(event)
     resolver = policy_resolver if policy_resolver is not None else resolve_effective_policy
@@ -192,29 +238,39 @@ def handle_pre_invocation(
     if not isinstance(policy, Mapping) or policy.get("enabled") is not True:
         return {}
 
+    # 2.0.4 (A10): the banner appears when the conversation's lane CHANGES, not at every turn and
+    # not on a repeat of the same prompt. No lane (the gate abstained) means no banner.
+    prompt_text = _extract_prompt_text(event)
+    try:
+        from .skill_discovery import detect_front_door_intent
+
+        intent = detect_front_door_intent(prompt_text, overlay_dir=policy.get("overlay_packs_dir"))
+    except Exception:
+        intent = None
+    if intent is None:
+        return {}
+
     conv_id = event.get("conversationId")
     state_dir = _resolve_state_dir(event, state_dir_override)
-    dedup_key: str | None = None
-    seen: list[str] = []
-    state_file: Path | None = None
-
-    if isinstance(conv_id, str) and conv_id and state_dir is not None:
-        raw_steps = event.get("initialNumSteps")
-        steps_val: int | None = raw_steps if type(raw_steps) is int else None
-        prompt_hash = _compute_prompt_hash(event)
-        dedup_key = canonical([conv_id, steps_val, prompt_hash]).decode("ascii")
+    if state_dir is not None:
         state_file = state_dir / STATE_FILENAME
-        seen = _load_seen_keys(state_file)
-        if dedup_key in seen:
+    else:  # no artifact folder: one small file in the user's home, newest 200 conversations
+        state_dir = Path.home() / ".qualixar-jev"
+        state_file = state_dir / FALLBACK_STATE_FILENAME
+    lanes: dict[str, str] = {}
+    if isinstance(conv_id, str) and conv_id:
+        lanes = _load_lanes(state_file)
+        if lanes.get(conv_id) == intent["lane"]:
             return {}
 
-    message = _format_advisory_message(binding, policy, prompt_text=_extract_prompt_text(event))
+    message = _format_advisory_message(binding, policy, prompt_text=prompt_text)
     if not message:
         return {}
 
-    if dedup_key is not None and state_dir is not None and state_file is not None:
-        seen.append(dedup_key)
-        _save_seen_keys(state_dir, state_file, seen)
+    if isinstance(conv_id, str) and conv_id:
+        lanes.pop(conv_id, None)          # re-insert so the newest conversation is last
+        lanes[conv_id] = intent["lane"]
+        _save_lanes(state_dir, state_file, lanes)
 
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
 
