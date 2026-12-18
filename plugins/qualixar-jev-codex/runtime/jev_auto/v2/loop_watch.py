@@ -811,10 +811,10 @@ def normalize_transcript_records(record: Mapping[str, Any], step: int) -> list[W
         total = int(inp) + int(cache)
         model = str(record.get("model") or "").lower()
         if total > 0:
-            if "neon" in model:
-                limit = 512_000
-            elif "claude" in model or "sonnet" in model or "opus" in model or "helium" in model:
-                limit = 200_000  # Helium is a Sonnet-class Antigravity model (Hydrogen, expiring, keeps the default)
+            if "neon" in model or "helium" in model:
+                limit = 512_000  # Both Neon and Helium have 512K context windows (verified via antigravity.google/docs/models.md)
+            elif "claude" in model or "sonnet" in model or "opus" in model:
+                limit = 200_000
             else:
                 limit = 1_000_000
             pct = (100.0 * total) / limit

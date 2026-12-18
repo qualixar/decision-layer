@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.6] - 2026-12-19
+
+### Fixed
+- **Helium context window.** Updated `jev_auto/v2/loop_watch.py` to treat Gemini Helium as a `512K` context window (matching Gemini Neon, verified against `https://antigravity.google/docs/models.md`), replacing the `200K` assumption in `2.0.5`.
+- **GitHub Actions CI (`source-and-package`).** Installed `pytest==9.0.2` before `python3 -m unittest discover -s tests -q` in `.github/workflows/ci.yml` so `tests/v2` modules importing `pytest` run cleanly on fresh runners, guarded by `tests/test_ci_workflow_pytest.py`.
+
 ## [2.0.5] - 2026-12-18
 
 The front-door gate now has a trained second signal. In 2.0.4 the gate was correct but nearly silent: on 662 labelled real prompts (131 conversations) the exemplar score for a prompt that has a lane (median 0.11) was almost the same as for chatter (0.10), so lane prompts were rarely named. Doubling the exemplars did not change that; the scorer was the limit.

@@ -1,4 +1,4 @@
-"""Context limit per Antigravity model (2.0.5): Helium is Sonnet-class, so it gets the 200K limit."""
+"""Context limit per Antigravity model (2.0.6): Helium has a 512K window, matching Neon."""
 
 from __future__ import annotations
 
@@ -22,10 +22,12 @@ def _pct(model: str, tokens: int) -> float | None:
 
 
 class ModelContextLimitTests(unittest.TestCase):
-    def test_helium_is_treated_like_a_sonnet_class_model(self):
-        # 190K tokens is 95% of a 200K window: an escalation. On the 1M default it would be 19%.
-        self.assertAlmostEqual(_pct("gemini-helium-1", 190_000), 95.0, places=1)
-        self.assertAlmostEqual(_pct("Helium", 190_000), _pct("claude-sonnet", 190_000), places=6)
+    def test_helium_uses_verified_512k_window(self):
+        # Verified against antigravity.google/docs/models.md: Gemini Helium = 512K tokens (same as Neon).
+        # 500K tokens is 97.656% of 512K (escalation); 190K tokens is 37.1% (no escalation).
+        self.assertAlmostEqual(_pct("gemini-helium-high", 500_000), 100.0 * 500_000 / 512_000, places=3)
+        self.assertAlmostEqual(_pct("Helium", 500_000), _pct("antigravity-neon", 500_000), places=6)
+        self.assertIsNone(_pct("gemini-helium-high", 190_000))
 
     def test_the_other_limits_are_unchanged(self):
         self.assertAlmostEqual(_pct("antigravity-neon", 500_000), 100.0 * 500_000 / 512_000, places=3)
