@@ -813,8 +813,8 @@ def normalize_transcript_records(record: Mapping[str, Any], step: int) -> list[W
         if total > 0:
             if "neon" in model:
                 limit = 512_000
-            elif "claude" in model or "sonnet" in model or "opus" in model:
-                limit = 200_000
+            elif "claude" in model or "sonnet" in model or "opus" in model or "helium" in model:
+                limit = 200_000  # Helium is a Sonnet-class Antigravity model (Hydrogen, expiring, keeps the default)
             else:
                 limit = 1_000_000
             pct = (100.0 * total) / limit

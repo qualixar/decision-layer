@@ -8,7 +8,9 @@ The old gate counted keyword substrings in the raw prompt, so a pasted log, a pa
    an aside 0.5, an order or the first or last clause 1.0, any other 0.7;
 3. scores every lane by its best exemplar (SkillSight, 0.65 cosine + 0.35 keyword coverage) and
    compares DISTINCT lanes, so ten near-copies of one lane cannot make a false margin;
-4. abstains unless the best lane clears ``tau`` and leads the second lane by ``delta``.
+4. abstains unless the best lane clears ``tau`` and leads the second lane by ``delta``;
+5. (2.0.5) when that fails, asks the trained model (``front_door_model``): Naive Bayes and a
+   logistic regression must agree on a real lane with mean probability >= the model's ``tau``.
 
 ``tau`` and ``delta`` are read from ``front_door_lanes.json`` (calibrated by
 ``tools/calibrate_front_door.py``). Pure standard library plus SkillSight; no network.
@@ -22,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from . import front_door_model
 from .skillsight import SkillSightIndex, ToolDescriptor
 
 W_SEM = 0.65
@@ -152,7 +155,11 @@ def lane_scores(index: SkillSightIndex, clauses: Sequence[tuple[str, float]]) ->
 
 def decide(prompt: str, lanes: Mapping[str, Any] | None = None,
            index: SkillSightIndex | None = None) -> FrontDoorDecision:
-    """The lane a prompt is clearly about, or an abstention with its reason."""
+    """The lane a prompt is clearly about, or an abstention with its reason.
+
+    The trained model is asked only on the default call (no ``lanes`` or ``index`` given), so a
+    test or a caller with its own catalogue sees the exemplar rule alone."""
+    use_model = lanes is None and index is None
     if lanes is None or index is None:
         lanes, index = _load(LANES_FILE)
     cleaned = clean_prompt(prompt if isinstance(prompt, str) else "")
@@ -168,9 +175,17 @@ def decide(prompt: str, lanes: Mapping[str, Any] | None = None,
     second = ranked[1][1] if len(ranked) > 1 else 0.0
     margin = top - second
     if lex_top <= 0:
-        return _abstain("NO_LEXICAL_EVIDENCE", top, margin)
-    if top < float(lanes["tau"]):
-        return _abstain("LOW_SCORE", top, margin)
-    if margin < float(lanes["delta"]):
-        return _abstain("NARROW_MARGIN", top, margin)
-    return FrontDoorDecision(top_lane, round(top, 6), round(margin, 6), "CLEAR_MARGIN")
+        refusal = _abstain("NO_LEXICAL_EVIDENCE", top, margin)
+    elif top < float(lanes["tau"]):
+        refusal = _abstain("LOW_SCORE", top, margin)
+    elif margin < float(lanes["delta"]):
+        refusal = _abstain("NARROW_MARGIN", top, margin)
+    else:
+        return FrontDoorDecision(top_lane, round(top, 6), round(margin, 6), "CLEAR_MARGIN")
+    if use_model:
+        model = front_door_model.load()
+        if model is not None:
+            lane, mean, gap = front_door_model.pick(model, front_door_model.features(clauses))
+            if lane is not None:
+                return FrontDoorDecision(lane, round(mean, 6), round(gap, 6), "MODEL_AGREE")
+    return refusal

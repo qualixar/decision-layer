@@ -2,6 +2,21 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.5] - 2026-12-18
+
+The front-door gate now has a trained second signal. In 2.0.4 the gate was correct but nearly silent: on 662 labelled real prompts (131 conversations) the exemplar score for a prompt that has a lane (median 0.11) was almost the same as for chatter (0.10), so lane prompts were rarely named. Doubling the exemplars did not change that; the scorer was the limit.
+
+### Added
+- **Trained lane model (A6).** `jev_auto/v2/front_door_model.py` and `front_door_model.json`: a Naive Bayes and a softmax regression over words and word pairs. A lane is named only when both models pick the same real lane and their mean probability reaches `tau` (0.995). Five-fold cross-validation grouped by conversation (a model is scored on conversations it never saw): 41 emits, 37 correct, precision 0.90 [0.77, 0.96], coverage 0.12 of the lane prompts. The 2.0.4 gate named a wrong lane on 69% of its emits at 100% coverage (49 emits, precision 0.31) before its rewrite; the exemplar rule is kept and still decides first.
+- **Repeatable training.** `python3 tools/train_front_door.py --labels <labelled.jsonl> --seed 7 [--write]`. The labels stay private (git-ignored); the script prints no prompt text.
+- **Privacy of the model file.** It holds numbers for single words and word pairs seen in at least two conversations. Paths, URLs, e-mail addresses, digits, personal and internal names, model codenames and profanity never become features; profanity counts as one category feature (`expletive`), because a swearing prompt is chat.
+
+### Changed
+- **Helium.** The loop watch treats the Helium model as Sonnet-class (200K context window), so the context warning fires at the right point. Hydrogen keeps the default.
+
+### Known limit
+- Coverage is 12% at precision 0.90: most real prompts are mixed chat, and the gate stays silent on them by design. The YouTube analytics, memory and code lanes have 18, 18 and 13 labelled prompts; more labels move the coverage, so rerun the trainer when they grow.
+
 ## [2.0.4] - 2026-12-18
 
 The front-door gate is rebuilt so a prompt is routed by what it asks now, not by keyword substrings. On a 64-prompt held-out set of real prompts the 2.0.3 gate fired on 49 and was right 31% of the time; the 2.0.4 gate stays silent unless one lane is clear (it fired on none of those 64: see Calibration).
