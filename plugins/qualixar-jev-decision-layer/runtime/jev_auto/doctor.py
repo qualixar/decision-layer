@@ -93,7 +93,7 @@ def _policy(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
         policy = load_policy(path)
     except AutoError as error:
         code = str(error)
-        if code == "WORKSPACE_NOT_ENROLLED":
+        if code in {"WORKSPACE_NOT_ENROLLED", "AUTO_DISABLED_OR_EXPIRED"}:
             covered, refusal = user_policy_coverage(path)
             if covered is not None:
                 return _check("workspace_policy", "PASS", enrollment_scope="user",

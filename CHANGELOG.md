@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.7] - 2026-12-22
+
+### Fixed
+- **An expired folder approval no longer switches off your user-wide policy.** A 1.x folder approval that had run out made every decision tool answer `AUTO_DISABLED_OR_EXPIRED` in that folder, although the session note said the layer was active everywhere. The folder now uses the user-wide policy. The old approval's data classification still holds when it is stricter. A folder you revoked or refused, and everything inside it, stays off as before.
+- `jev doctor` reports the user-wide policy for such a folder instead of asking you to approve it again.
+
 ## [2.0.6] - 2026-12-19
 
 ### Fixed

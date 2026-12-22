@@ -310,6 +310,22 @@ def enrollment_binding(path, base=None):
     return {'scope': 'descendant', 'workspace': root, 'policy': _load_exact(root, base)}
 
 
+def expired_grant(path, base=None):
+    """The folder's own grant when it only ran out of time, else None.
+
+    None means the folder must stay as it is: its grant is live, revoked, refused
+    or unreadable, or a folder above it was withdrawn.
+    """
+    path = _containing_folder(path) or path
+    if not _expired_not_withdrawn(path, base):
+        return None
+    try:
+        _inherited_root(path, base)
+        return _read_exact_file(path, base)
+    except (AutoError, OSError, ValueError):
+        return None
+
+
 def enrollment_state(path, base=None):
     """Classify consent for advisory surfaces without changing any decision.
 

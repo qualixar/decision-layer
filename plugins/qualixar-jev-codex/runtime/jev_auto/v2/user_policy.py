@@ -18,7 +18,7 @@ from ..common import (
     read_private,
     write_private,
 )
-from ..settings import enrollment_binding
+from ..settings import enrollment_binding, expired_grant
 
 USER_POLICY_SCHEMA_VERSION = 2
 MEDIA_EGRESS_MODES = ("deny", "ask", "allow_paid_cloud")
@@ -289,6 +289,18 @@ def normalize_policy(policy: Mapping[str, Any]) -> Mapping[str, Any]:
     return policy
 
 
+def _with_classification_floor(policy: dict[str, Any], grant: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep an expired grant's stricter data classification on top of the user policy."""
+    floor = v1_grant_to_v2_policy(grant)["default_data_classification"]
+    if CLASSIFICATION_RANK[floor] <= CLASSIFICATION_RANK[policy["default_data_classification"]]:
+        return policy
+    return {
+        **policy,
+        "default_data_classification": floor,
+        "allow_agent_classification_downgrade": False,
+    }
+
+
 def resolve_effective_policy(
     workspace_path: str | Path | None = None,
     *,
@@ -299,9 +311,12 @@ def resolve_effective_policy(
     1. Explicit v1 workspace or ancestor descendant grant wins if enrolled.
     2. Explicit workspace revocation/refusal (`AUTO_DISABLED_OR_EXPIRED`) ALWAYS wins
        and never falls back to user-global policy.
-    3. Only on `WORKSPACE_NOT_ENROLLED` (or `workspace_path is None`), fall back to
+    3. On `WORKSPACE_NOT_ENROLLED` (or `workspace_path is None`), fall back to
        enabled user-global policy subject to `deny_paths` and `allow_paths`.
+    4. A folder grant that only expired falls back the same way. It is not a
+       withdrawal, and its stricter data classification still holds.
     """
+    expired: Mapping[str, Any] | None = None
     has_workspace = workspace_path is not None
     if has_workspace:
         if isinstance(workspace_path, str) and (not workspace_path or "\x00" in workspace_path):
@@ -314,14 +329,18 @@ def resolve_effective_policy(
                 binding["policy"] = v1_grant_to_v2_policy(raw_policy)
             return binding
         except AutoError as err:
-            if str(err) != "WORKSPACE_NOT_ENROLLED":
+            if str(err) == "AUTO_DISABLED_OR_EXPIRED":
+                expired = expired_grant(workspace_path, base)
+            if str(err) != "WORKSPACE_NOT_ENROLLED" and expired is None:
                 # Explicit revocation/refusal (`AUTO_DISABLED_OR_EXPIRED`) or unsafe
                 # symlink/workspace error must never be bypassed by user-global policy.
                 raise
 
     user_policy = load_user_policy(base)
     if user_policy is None or user_policy.get("enabled") is not True:
-        raise AutoError("WORKSPACE_NOT_ENROLLED")
+        raise AutoError("WORKSPACE_NOT_ENROLLED" if expired is None else "AUTO_DISABLED_OR_EXPIRED")
+    if expired is not None:
+        user_policy = _with_classification_floor(user_policy, expired)
 
     resolved_workspace: Path | None = None
     if has_workspace and workspace_path is not None:

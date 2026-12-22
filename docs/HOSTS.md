@@ -120,7 +120,7 @@ When the plugin cannot load at all, none of these run inside Claude Code. The sy
   },
   "enabledPlugins": { "qualixar-jev-decision-layer@qualixar": true },
   "allowedMcpServers": [
-    { "serverCommand": ["${HOME}/.claude/plugins/cache/qualixar/qualixar-jev-decision-layer/2.0.6/scripts/launch-jev"] }
+    { "serverCommand": ["${HOME}/.claude/plugins/cache/qualixar/qualixar-jev-decision-layer/2.0.7/scripts/launch-jev"] }
   ]
 }
 ```

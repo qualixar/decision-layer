@@ -1,5 +1,5 @@
 name: qualixar-jev-decision-layer
-version: 2.0.6
+version: 2.0.7
 description: "Bounded Decision Layer v2.0 (Gemini Decision 2 + local Laya) for Hermes workspaces."
 author: "Qualixar / Varun Pratap Bhardwaj"
 manifest_version: 1
