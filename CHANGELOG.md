@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.8] - 2026-12-29
+
+### Fixed
+- **Antigravity hook now falls back to your user-wide policy when a 1.x folder grant expires.** `2.0.7` fixed expired folder approvals for the MCP tools and `jev doctor`, but `jev_auto/agy_hook.py` still fell through to v2 only on `WORKSPACE_NOT_ENROLLED`, silencing the Antigravity PreInvocation advisory in folders with an expired 1.x grant. It now uses `expired_grant(path)` to fall through to `v2.agy_hook_v2.handle_pre_invocation` (preserving the expired grant's stricter classification), while revoked and refused folders stay off as before.
+- **Antigravity `hookEventName` recognition.** `jev_auto/agy_hook.py` now recognises Antigravity's documented camelCase `hookEventName` alongside `eventName` and `hook_event_name` when routing advisory LoopWatch events, with zero permission decision keys.
+
 ## [2.0.7] - 2026-12-22
 
 ### Fixed

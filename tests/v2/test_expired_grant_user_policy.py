@@ -22,7 +22,7 @@ RUNTIME = ROOT / "plugins" / "qualixar-jev-decision-layer" / "runtime"
 if str(RUNTIME) not in sys.path:
     sys.path.insert(0, str(RUNTIME))
 
-from jev_auto import doctor  # noqa: E402
+from jev_auto import agy_hook, doctor  # noqa: E402
 from jev_auto.common import AutoError, state_dir, write_private  # noqa: E402
 from jev_auto.settings import make_policy, revoke, save_policy_new  # noqa: E402
 from jev_auto.v2.user_policy import (  # noqa: E402
@@ -147,6 +147,47 @@ class ExpiredGrantUserPolicyTests(unittest.TestCase):
         revoke(self.folder)
         check, _ = doctor._policy(self.folder)
         self.assertEqual(check["status"], "ACTION_REQUIRED")
+
+    def test_agy_hook_uses_user_policy_for_expired_folder_and_keeps_revoked_off(self) -> None:
+        self._user_policy()
+        self._grant(self.folder, expires_at=time.time() - 5, data_classification="restricted")
+        art = self.root / "art"
+        art.mkdir()
+        event = {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": "expired-agy-hook-test",
+            "artifactDirectoryPath": str(art),
+            "workspacePaths": [str(self.folder)],
+            "lastUserInput": "publish this reel to instagram and linkedin",
+        }
+        out = agy_hook.handle(event)
+        self.assertIn("injectSteps", out)
+        self.assertEqual(len(out["injectSteps"]), 1)
+        msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("scope=user", msg)
+        self.assertIn("classification=restricted", msg)
+        self.assertIn("lane=publish_social", msg)
+
+        revoke(self.folder)
+        self.assertEqual(agy_hook.handle({**event, "conversationId": "revoked-agy-hook-test"}), {})
+
+    def test_agy_hook_refused_folder_stays_off_even_after_expiry(self) -> None:
+        self._user_policy()
+        self._grant(self.folder, expires_at=time.time() - 5, consent="refused")
+        event = {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": "refused-agy-hook-test",
+            "workspacePaths": [str(self.folder)],
+            "lastUserInput": "publish this reel to instagram and linkedin",
+        }
+        self.assertEqual(agy_hook.handle(event), {})
+
+    def test_agy_hook_recognises_camel_case_hook_event_name_for_loop_watch(self) -> None:
+        self.assertTrue(agy_hook._is_loop_watch_event({"hookEventName": "PreToolUse"}))
+        self.assertTrue(agy_hook._is_loop_watch_event({"hookEventName": "Stop"}))
+        self.assertFalse(agy_hook._is_loop_watch_event({"hookEventName": "PreInvocation", "invocationNum": 0}))
 
 
 if __name__ == "__main__":

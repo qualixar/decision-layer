@@ -14,13 +14,18 @@ from typing import Any, Callable
 
 from .claude_hook import guidance
 from .common import canonical, decode, workspace
-from .settings import enrollment_binding
+from .settings import enrollment_binding, expired_grant
 
 _ADVISORY = " Its answers are advisory and never replace native permissions or completion checks."
 
 
 def _is_loop_watch_event(event: dict[str, Any]) -> bool:
-    ev_name = event.get("hook_event_name") or event.get("eventName") or event.get("event_type")
+    ev_name = (
+        event.get("hookEventName")
+        or event.get("hook_event_name")
+        or event.get("eventName")
+        or event.get("event_type")
+    )
     if ev_name in ("PreToolUse", "PostToolUse", "Stop"):
         return True
     if any(k in event for k in ("tool_name", "toolName", "toolInput", "tool_input", "event_type", "loopWatchEvent")):
@@ -58,7 +63,9 @@ def handle(event: Any, *, binding_loader: Callable[[Path], dict[str, Any]] = enr
         # long for a one-step ephemeral message.
         hint = guidance("UserPromptSubmit", binding, path)
     except Exception as err:
-        if str(err) == "WORKSPACE_NOT_ENROLLED":
+        if str(err) == "WORKSPACE_NOT_ENROLLED" or (
+            str(err) == "AUTO_DISABLED_OR_EXPIRED" and expired_grant(path) is not None
+        ):
             try:
                 from .v2.agy_hook_v2 import handle_pre_invocation
                 return handle_pre_invocation(event)
