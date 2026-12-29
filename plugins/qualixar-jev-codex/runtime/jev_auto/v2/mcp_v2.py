@@ -45,7 +45,13 @@ from .receipt import ALLOWED_LABEL_SOURCES, FORBIDDEN_LABEL_SOURCES, Calibration
 from .router import FROZEN_16Q_SHAPE_SHA256, ROUTER_VERSION, build_route_approval_extra, decide_route
 from .runner import run_v2_multi_item, run_v2_recipe, run_v2_sweep
 from .runtime_integrity import verify_runtime_manifest
-from .schema import compile_frozen_pack, load_overlay_packs, validate_v2_recipe
+from .schema import (
+    compile_frozen_pack,
+    compile_sweep_pack,
+    load_overlay_packs,
+    sweep_grid_for_duration,
+    validate_v2_recipe,
+)
 from .user_policy import (
     DEFAULT_MONTHLY_CAP_USD,
     _canonical_fs_path,
@@ -759,7 +765,10 @@ def dispatch_v2(
             out_m["classification_clamped"] = True
         return out_m
 
-    if recipe.get("mode") == "sweep":
+    is_sweep = recipe.get("mode") == "sweep"
+    if is_sweep and not has_any_media:
+        if recipe_requires_media(recipe):
+            return _media_missing()
         sw_res = run_v2_sweep(
             recipe,
             clean["input"],
@@ -875,7 +884,14 @@ def dispatch_v2(
         if untrusted is not None
         else prepared["state"]
     )
-    pre_compiled = compile_frozen_pack(recipe, state=effective_preview_state)
+    sweep_grid: dict[str, list[Any]] | None = None
+    if is_sweep:
+        clips = prepared["media_metadata"].get("videos") or ()
+        if clips:
+            sweep_grid = sweep_grid_for_duration(recipe["grid"], float(clips[0].get("clip_seconds") or 0.0))
+        pre_compiled = compile_sweep_pack(recipe, state=effective_preview_state, grid_override=sweep_grid)
+    else:
+        pre_compiled = compile_frozen_pack(recipe, state=effective_preview_state)
     meta_snap = prepared["media_metadata"] if has_any_media else {}
     est_tokens = estimate_modality_tokens(
         text_bytes=len(canonical(pre_compiled["compiled_state"]))
@@ -983,6 +999,29 @@ def dispatch_v2(
         runner_policy["cloud_providers_enabled"] = providers_enabled
         if has_any_media:
             runner_policy["media_egress"] = "allow_paid_cloud"
+
+    if is_sweep:
+        sw_media = run_v2_sweep(
+            recipe,
+            effective_preview_state,
+            grid_override=sweep_grid,
+            media_parts=prepared["media_parts"] or None,
+            media_metadata=prepared["media_metadata"],
+            media_materializer=prepared.get("materialize_media_parts"),
+            data_classification=data_class,
+            provider=selected_provider,
+            workspace_path=workspace_path,
+            base=base,
+            gd2_client=gd2_client,
+            spend_ledger=s_ledger,
+            calibration_ledger=c_ledger,
+            policy_override=runner_policy,
+        )
+        if pending_mcp_consume is not None:
+            a_store.consume_approval(pending_mcp_consume[0], pending_mcp_consume[1])
+        if run_clamped:
+            sw_media["classification_clamped"] = True
+        return sw_media
 
     res = run_v2_recipe(
         recipe,

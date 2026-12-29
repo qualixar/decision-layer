@@ -2,6 +2,16 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.9] - 2026-12-30
+
+### Fixed
+- **Sweep recipes now send the file you attach.** `decide_run` with a sweep recipe, such as `media.temporal-defect-sweep`, dropped the attached video or picture and still answered `DECIDED`. The answer was about the text alone. Treat any earlier result of a sweep that had a file attached as not checked, and run it again. A sweep with a file now takes the same path as every other recipe: file checks, masking, price reservation, your media policy and approvals.
+- **A sweep that needs a file refuses to answer without one** (`ABSTAIN_MEDIA_REQUIRED`), and `media.temporal-defect-sweep` refuses a file that is not a video.
+- **Time windows follow the length of the video.** The defect sweep always asked about 0 to 60 seconds, so a short clip was asked about seconds it did not have and a long video was not checked past its first minute.
+
+### Added
+- Sweep results report `media_files_sent`, so you can see whether the model received a file.
+
 ## [2.0.8] - 2026-12-29
 
 ### Fixed

@@ -1013,6 +1013,40 @@ def compile_sweep_pack(
     }
 
 
+def sweep_grid_for_duration(
+    grid: Mapping[str, Sequence[Any]],
+    duration_seconds: float,
+    *,
+    step_s: float = 5.0,
+    max_windows: int = 60,
+) -> dict[str, list[Any]] | None:
+    """Replace a grid's time windows with ones that cover the whole clip and nothing past its end.
+
+    Returns None when the grid has no axis of `<start>s-<end>s` windows, or the length is unknown.
+    """
+    import math
+
+    duration = float(duration_seconds)
+    axis = next(
+        (a for a, vals in grid.items() if vals and all(re.fullmatch(r"\d+(?:\.\d+)?s-\d+(?:\.\d+)?s", str(v)) for v in vals)),
+        None,
+    )
+    if axis is None or not math.isfinite(duration) or duration <= 0:
+        return None
+    step = max(float(step_s), float(math.ceil(duration / max_windows)))
+    windows = []
+    start = 0.0
+    while start < duration:
+        end = min(duration, start + step)
+        if duration - end < 0.5:
+            end = duration
+        windows.append(f"{start:g}s-{round(end, 1):g}s")
+        if end >= duration:
+            break
+        start += step
+    return {a: (windows if a == axis else list(vals)) for a, vals in grid.items()}
+
+
 def aggregate_sweep_answers(
     compiled_sweep: Mapping[str, Any],
     raw_answers: Mapping[str, Any],

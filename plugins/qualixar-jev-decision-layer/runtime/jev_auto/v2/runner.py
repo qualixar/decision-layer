@@ -198,7 +198,7 @@ def check_recipe_media_modalities(
             for m in mods:
                 if isinstance(m, str) and m.strip():
                     required_mods.add(m.strip().lower())
-    if rid in ("media.reel-qa", "media.longform-qa"):
+    if rid in ("media.reel-qa", "media.longform-qa", "media.temporal-defect-sweep"):
         required_mods.add("video")
     elif rid == "media.thumbnail-ab-selector":
         required_mods.add("image")
@@ -1233,6 +1233,7 @@ def run_v2_sweep(
     grid_override: Mapping[str, Sequence[Any]] | None = None,
     media_parts: Sequence[Mapping[str, Any]] | None = None,
     media_metadata: Mapping[str, Any] | None = None,
+    media_materializer: Any | None = None,
     data_classification: str = "internal-minimized",
     provider: str = GD2_MODEL,
     workspace_path: str | Path | None = None,
@@ -1246,12 +1247,24 @@ def run_v2_sweep(
     category: str = "analytics",
 ) -> dict[str, Any]:
     """Execute one structured grid sweep (up to 998 questions + 2 sentinels) in ONE GD2 HTTP call (STRAT-02)."""
+    has_media = bool(media_parts) or media_materializer is not None
+    if recipe_requires_media(recipe) and not has_media:
+        return {
+            "schema_version": "adl.recipe.v2",
+            "mode": "sweep",
+            "recipe_id": str(recipe.get("id", "")),
+            "status": "ABSTAIN_MEDIA_REQUIRED",
+            "action": "abstain",
+            "raw_action": "abstain",
+            "reasons": ["MEDIA_REQUIRED"],
+            "execution_authorized": False,
+        }
     policy = dict(policy_override) if policy_override is not None else dict(resolve_effective_policy(workspace_path, base=base)["policy"])
     egress = check_media_egress(
         policy,
         data_classification=data_classification,
         provider=provider,
-        media_present=bool(media_parts),
+        media_present=has_media,
     )
     if not egress["allowed"]:
         return {
@@ -1285,12 +1298,13 @@ def run_v2_sweep(
             reserved_by_modality=est_breakdown,
             rate_nano_per_token=_rate_for(provider),
         )["reservation_id"]
-    client = _cloud_client(provider, gd2_client, jev_client)
     try:
+        final_parts = list(media_materializer()) if media_materializer is not None else list(media_parts or ())
+        client = _cloud_client(provider, gd2_client, jev_client)
         raw_res = client.evaluate(
             compiled["compiled_state"],
             compiled["compiled_questions"],
-            media_parts=list(media_parts) if media_parts else None,
+            media_parts=final_parts or None,
             allow_context=(data_classification != "public"),
         )
     except AutoError as err:
@@ -1343,6 +1357,7 @@ def run_v2_sweep(
         "status": status,
         "sentinels": sent,
         "sweep": agg,
+        "media_files_sent": len(final_parts),
         "usage": raw_res.get("usage", {}),
         "elapsed_ms": raw_res.get("elapsed_ms"),
         "receipt_sha256": receipt_sha,
