@@ -659,6 +659,61 @@ class AgyHookV2Tests(unittest.TestCase):
                 agy_hook_v2.main()
             self.assertEqual(json.loads(stdout_buf.getvalue()), {})
 
+    def test_session_start_and_pending_cue_in_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scratch = root / "scratch"
+            user_resolver = lambda _wp: {
+                "scope": "user",
+                "policy": {
+                    **default_user_policy(),
+                    "enabled": True,
+                    "default_data_classification": "public",
+                    "cloud_providers_enabled": ["gemini-decision-2"],
+                },
+            }
+            ws_resolver = lambda _wp: {
+                "scope": "exact",
+                "policy": {
+                    "enabled": True,
+                    "data_classification": "internal-minimized",
+                    "provider": "typesafe",
+                },
+            }
+            # Non-dict, disabled, and raising resolvers stay silent
+            self.assertEqual(agy_hook_v2.handle_session_start("bad", policy_resolver=user_resolver), {})
+            self.assertEqual(
+                agy_hook_v2.handle_session_start({}, policy_resolver=lambda _wp: {"scope": "user", "policy": {"enabled": False}}),
+                {},
+            )
+            self.assertEqual(
+                agy_hook_v2.handle_session_start({}, policy_resolver=lambda _wp: (_ for _ in ()).throw(AutoError("WORKSPACE_NOT_ENROLLED"))),
+                {},
+            )
+            # User-scope and workspace-scope SessionStart emit compact advisory systemMessage
+            out_u = agy_hook_v2.handle_session_start({"workspacePaths": [str(root)]}, policy_resolver=user_resolver)
+            msg_u = out_u["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("gemini-decision-2", msg_u)
+            self.assertIn("decide_route", msg_u)
+            out_w = agy_hook_v2.handle_session_start({"workspacePaths": [str(root)]}, policy_resolver=ws_resolver)
+            msg_w = out_w["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("scope=workspace", msg_w)
+            self.assertIn("provider=typesafe", msg_w)
+
+            # Write and consume pending LoopWatch cue in-process
+            ev = {"conversationId": "inproc-cue", "invocationNum": 1, "workspacePaths": [str(root)]}
+            agy_hook_v2.write_pending_cue(ev, "   ", state_dir_override=scratch)
+            self.assertEqual(agy_hook_v2.consume_pending_cue(ev, state_dir_override=scratch), "")
+            agy_hook_v2.write_pending_cue(ev, "<DECISION_GATE> check loop </DECISION_GATE>", state_dir_override=scratch)
+            flushed = agy_hook_v2.handle_pre_invocation(ev, policy_resolver=user_resolver, state_dir_override=scratch)
+            self.assertEqual(set(flushed.keys()), {"injectSteps"})
+            self.assertIn("DECISION_GATE", flushed["injectSteps"][0]["systemMessage"]["systemMessage"])
+            # Consumed once -> empty on second call
+            self.assertEqual(
+                agy_hook_v2.handle_pre_invocation(ev, policy_resolver=user_resolver, state_dir_override=scratch),
+                {},
+            )
+
     def test_hook_source_zero_forbidden_pretool_or_ephemeral_tokens(self) -> None:
         hook_file = Path(agy_hook_v2.__file__).resolve()
         source = hook_file.read_text(encoding="utf-8")

@@ -184,16 +184,29 @@ def test_launch_agy_hook_subproc_556_event_replay_three_hits_zero_false_cues(tmp
         if i in (0, 120, 121, 122, 123, 300, 301, 302, 480, 481, 482, 555):
             proc = subprocess.run(
                 [str(launcher)],
-                input=json.dumps(ev).encode("utf-8"),
+                input=json.dumps({"hookEventName": "PostToolUse", **ev}).encode("utf-8"),
                 capture_output=True,
                 check=True,
                 timeout=10,
             )
-            out = json.loads(proc.stdout.decode("utf-8"))
+            # PostToolUse returns strictly {} and stashes any triggered cue for PreInvocation.
+            assert json.loads(proc.stdout.decode("utf-8")) == {}
+            flush = subprocess.run(
+                [str(launcher)],
+                input=json.dumps({
+                    "hookEventName": "PreInvocation",
+                    "artifactDirectoryPath": str(artifact_dir),
+                    "invocationNum": 1,
+                }).encode("utf-8"),
+                capture_output=True,
+                check=True,
+                timeout=10,
+            )
+            flushed = json.loads(flush.stdout.decode("utf-8"))
+            triggered = bool(flushed.get("injectSteps"))
         else:
             out = handle_loop_event(ev)
-
-        triggered = bool(out.get("loop_watch", {}).get("triggered"))
+            triggered = bool(out.get("loop_watch", {}).get("triggered"))
         if triggered:
             if i in hit_indices:
                 hits += 1

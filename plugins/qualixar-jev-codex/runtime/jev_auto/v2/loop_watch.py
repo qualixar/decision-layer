@@ -196,26 +196,32 @@ class WatchEvent:
             files_tuple = tuple(_norm_path(str(f)) for f in files if f)
         else:
             files_tuple = ()
-        tool_input = data.get("tool_input") or data.get("toolInput")
+        tool_call = data.get("toolCall")
+        tc: Mapping[str, Any] = tool_call if isinstance(tool_call, Mapping) else {}
+        tool_input = data.get("tool_input") or data.get("toolInput") or tc.get("args")
         ti: Mapping[str, Any] = tool_input if isinstance(tool_input, Mapping) else {}
         tool_resp = data.get("tool_response") or data.get("toolResponse")
         tr: Mapping[str, Any] = tool_resp if isinstance(tool_resp, Mapping) else {}
 
         raw_event_name = str(
-            data.get("hook_event_name") or data.get("eventName") or data.get("event_type") or ""
+            data.get("hookEventName")
+            or data.get("hook_event_name")
+            or data.get("eventName")
+            or data.get("event_type")
+            or ""
         ).strip()
         raw_kind = str(data.get("kind") or "").strip().lower()
         if not raw_kind:
             if raw_event_name.lower() == "stop":
                 raw_kind = "stop"
             elif raw_event_name in ("UserPromptSubmit", "SessionStart") and not (
-                data.get("tool") or data.get("tool_name") or data.get("toolName")
+                data.get("tool") or data.get("tool_name") or data.get("toolName") or tc.get("name")
             ):
                 raw_kind = "turn_start"
             else:
                 raw_kind = "tool"
 
-        tool = str(data.get("tool") or data.get("tool_name") or data.get("toolName") or "")
+        tool = str(data.get("tool") or data.get("tool_name") or data.get("toolName") or tc.get("name") or "")
         target = _norm_path(
             str(
                 data.get("target")
@@ -254,6 +260,14 @@ class WatchEvent:
         )
         if exit_code is None:
             exit_code = _completed_bash_exit_code(tool, tr, err_code)
+        if (
+            exit_code is None
+            and raw_event_name == "PostToolUse"
+            and tool == "run_command"
+            and not err_code
+            and bool(tc)
+        ):
+            exit_code = 0
 
         raw_ctx = data.get("context_pct")
         if raw_ctx is None:
@@ -306,7 +320,7 @@ class WatchEvent:
         )
         return cls(
             kind=raw_kind,
-            step=int(data.get("step") or 0),
+            step=int(data.get("step") or data.get("stepIdx") or 0),
             tool=tool,
             target=target,
             command=cmd,

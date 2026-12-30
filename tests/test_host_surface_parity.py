@@ -91,8 +91,11 @@ HOSTS: tuple[Host, ...] = (
 # unreferenced file is a decision rather than an oversight.
 CONVENTION_DISCOVERED: dict[tuple[str, str], tuple[str, str]] = {
     ("qualixar-jev-decision-layer", "hooks.json"):
-        ("antigravity", "Antigravity reads a PreInvocation map from the plugin root; "
+        ("antigravity", "Antigravity reads a lifecycle hook map from the plugin root; "
                         "it has no manifest key to declare one."),
+    ("qualixar-jev-decision-layer", "mcp_config.json"):
+        ("antigravity", "Antigravity reads mcp_config.json from the plugin root when "
+                        "enable-agent-plugins-spec is off (and expands ${PLUGIN_ROOT} in args)."),
 }
 
 

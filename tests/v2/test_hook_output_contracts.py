@@ -225,7 +225,7 @@ class CodexHookContractSubprocessTests(unittest.TestCase):
 
 
 class AntigravityHookContractSubprocessTests(unittest.TestCase):
-    def test_agy_pretool_and_stop_emit_only_advisory_inject_steps_zero_permission_fields(self):
+    def test_agy_posttool_stashes_loop_cue_and_next_preinvocation_flushes_strict_protojson(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"
             home.mkdir()
@@ -234,28 +234,236 @@ class AntigravityHookContractSubprocessTests(unittest.TestCase):
             state_dir = Path(td) / "hook_state"
             env = _base_env(home, state_dir)
 
-            triggered = None
-            for _ in range(5):
+            # Real Antigravity PostToolUse payload uses `hookEventName` and `toolCall: {name, args}`
+            # and strictly accepts `{}` (never `injectSteps` or `loop_watch`).
+            for _ in range(3):
                 ev = {
-                    "eventName": "PreToolUse",
+                    "hookEventName": "PostToolUse",
                     "conversationId": "agy-loop-e2e",
                     "workspacePaths": [str(ws)],
-                    "toolName": "run_command",
-                    "toolInput": {"CommandLine": "npm test"},
-                    "exitCode": 1,
-                    "stderr": "FAIL src/app.test.ts",
+                    "stepIdx": 5,
+                    "toolCall": {
+                        "id": "toolu_01",
+                        "name": "run_command",
+                        "args": {"CommandLine": "npm test"},
+                    },
+                    "error": "exit status 1",
                 }
                 res = _run_launcher("launch-agy-hook", ev, env)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 parsed = json.loads(res.stdout)
-                self.assertTrue(FORBIDDEN_KEYS.isdisjoint(_walk_keys(parsed)), f"Forbidden key in {parsed}")
-                if parsed.get("injectSteps"):
-                    triggered = parsed
-                    break
-            self.assertIsNotNone(triggered, "Expected Antigravity camelCase PreToolUse LoopWatch trigger")
-            self.assertNotIn("permissionDecision", triggered)
-            self.assertNotIn("permissionOverrides", triggered)
-            self.assertNotIn("decision", triggered)
+                self.assertEqual(parsed, {}, f"PostToolUse must emit empty object for protojson, got {parsed}")
+
+            # Next PreInvocation (even mid-turn invocationNum=1) flushes the deferred cue
+            # with strictly valid protojson keys (`injectSteps` only, zero `loop_watch` or permission fields).
+            res_flush = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "agy-loop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "invocationNum": 1,
+                },
+                env,
+            )
+            self.assertEqual(res_flush.returncode, 0, res_flush.stderr)
+            flushed = json.loads(res_flush.stdout)
+            self.assertEqual(set(flushed.keys()), {"injectSteps"})
+            self.assertTrue(FORBIDDEN_KEYS.isdisjoint(_walk_keys(flushed)))
+            msg = flushed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("DECISION_GATE", msg)
+
+            # Second PreInvocation after flush is silent (cue was consumed once).
+            res_after = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "agy-loop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "invocationNum": 2,
+                },
+                env,
+            )
+            self.assertEqual(res_after.returncode, 0, res_after.stderr)
+            self.assertEqual(json.loads(res_after.stdout), {})
+
+    def test_agy_stop_honours_continuation_active_and_defers_unproven_done_cue(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            ws = home / "repo"
+            ws.mkdir()
+            state_dir = Path(td) / "hook_state"
+            env = _base_env(home, state_dir)
+
+            # Record a real code edit via Antigravity PostToolUse
+            res_edit = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-stop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "toolCall": {
+                        "id": "toolu_02",
+                        "name": "edit_file",
+                        "args": {"Path": str(ws / "app.py"), "Replacement": "x = 1"},
+                    },
+                },
+                env,
+            )
+            self.assertEqual(res_edit.returncode, 0, res_edit.stderr)
+            self.assertEqual(json.loads(res_edit.stdout), {})
+
+            # Stop with continuationActive=True must do nothing and emit {}
+            res_cont = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "agy-stop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "continuationActive": True,
+                },
+                env,
+            )
+            self.assertEqual(res_cont.returncode, 0, res_cont.stderr)
+            self.assertEqual(json.loads(res_cont.stdout), {})
+
+            # Stop with continuationActive=False observes T0-8, emits {} on Stop, and stashes cue
+            res_stop = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "agy-stop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "continuationActive": False,
+                },
+                env,
+            )
+            self.assertEqual(res_stop.returncode, 0, res_stop.stderr)
+            self.assertEqual(json.loads(res_stop.stdout), {})
+
+            # Next PreInvocation flushes the T0-8 advisory cue cleanly
+            res_next = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "agy-stop-e2e",
+                    "workspacePaths": [str(ws)],
+                    "invocationNum": 0,
+                    "lastUserInput": "next step",
+                },
+                env,
+            )
+            self.assertEqual(res_next.returncode, 0, res_next.stderr)
+            flushed = json.loads(res_next.stdout)
+            self.assertEqual(set(flushed.keys()), {"injectSteps"})
+            self.assertIn("UNPROVEN_DONE", flushed["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+            # Verify passing pytest via Antigravity PostToolUse run_command clears unverified state
+            res_edit2 = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-verified-e2e",
+                    "workspacePaths": [str(ws)],
+                    "toolCall": {
+                        "id": "toolu_03",
+                        "name": "edit_file",
+                        "args": {"Path": str(ws / "app.py"), "Replacement": "x = 2"},
+                    },
+                },
+                env,
+            )
+            self.assertEqual(json.loads(res_edit2.stdout), {})
+            res_test = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PostToolUse",
+                    "conversationId": "agy-verified-e2e",
+                    "workspacePaths": [str(ws)],
+                    "toolCall": {
+                        "id": "toolu_04",
+                        "name": "run_command",
+                        "args": {"CommandLine": "pytest -q"},
+                    },
+                },
+                env,
+            )
+            self.assertEqual(json.loads(res_test.stdout), {})
+            res_stop_ok = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "Stop",
+                    "conversationId": "agy-verified-e2e",
+                    "workspacePaths": [str(ws)],
+                    "continuationActive": False,
+                },
+                env,
+            )
+            self.assertEqual(json.loads(res_stop_ok.stdout), {})
+            res_clean = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "agy-verified-e2e",
+                    "workspacePaths": [str(ws)],
+                    "invocationNum": 1,
+                },
+                env,
+            )
+            self.assertEqual(json.loads(res_clean.stdout), {})
+
+    def test_agy_session_start_emits_v2_banner_when_user_policy_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            home.mkdir()
+            ws = home / "repo"
+            ws.mkdir()
+            state_dir = Path(td) / "hook_state"
+            env = _base_env(home, state_dir)
+
+            # Without enabled user policy, SessionStart is silent
+            res_off = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "SessionStart",
+                    "conversationId": "agy-ss-off",
+                    "workspacePaths": [str(ws)],
+                },
+                env,
+            )
+            self.assertEqual(res_off.returncode, 0, res_off.stderr)
+            self.assertEqual(json.loads(res_off.stdout), {})
+
+            # Enable user-global v2 policy with gemini-decision-2
+            import sys
+            runtime = str(PLUGIN / "runtime")
+            if runtime not in sys.path:
+                sys.path.insert(0, runtime)
+            from jev_auto.v2.user_policy import default_user_policy, save_user_policy
+
+            pol = default_user_policy()
+            pol["enabled"] = True
+            pol["default_data_classification"] = "public"
+            pol["cloud_providers_enabled"] = ["gemini-decision-2"]
+            save_user_policy(pol, base=Path(env["XDG_STATE_HOME"]) / "qualixar-jev-decision-layer")
+
+            res_on = _run_launcher(
+                "launch-agy-hook",
+                {
+                    "hookEventName": "SessionStart",
+                    "conversationId": "agy-ss-on",
+                    "workspacePaths": [str(ws)],
+                },
+                env,
+            )
+            self.assertEqual(res_on.returncode, 0, res_on.stderr)
+            parsed = json.loads(res_on.stdout)
+            self.assertEqual(set(parsed.keys()), {"injectSteps"})
+            msg = parsed["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("gemini-decision-2", msg)
+            self.assertIn("decide_route", msg)
+            self.assertIn("decide_run", msg)
 
 
 if __name__ == "__main__":

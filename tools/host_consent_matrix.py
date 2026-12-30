@@ -118,31 +118,46 @@ def _probe_antigravity_hook() -> dict[str, Any]:
     launcher = PLUGIN_ROOT / "scripts" / "launch-agy-hook"
     with tempfile.TemporaryDirectory() as td:
         env = dict(os.environ, JEV_HOOK_STATE_DIR=td, PYTHONDONTWRITEBYTECODE="1")
-        out_last = ""
         for i in range(3):
             payload = json.dumps({
-                "eventName": "PreToolUse",
-                "sessionId": "matrix-agy",
-                "workspacePath": td,
-                "toolName": "edit_file",
-                # A genuine A->B->A revert: distinct edits to one file no longer fire T0-2.
-                "toolInput": {"Path": f"{td}/main.py", "Replacement": ("v0", "v1", "v0")[i]},
-                "step": i + 1,
+                "hookEventName": "PostToolUse",
+                "conversationId": "matrix-agy",
+                "workspacePaths": [td],
+                "stepIdx": i + 1,
+                "toolCall": {
+                    "id": f"toolu_{i}",
+                    "name": "edit_file",
+                    # A genuine A->B->A revert: distinct edits to one file no longer fire T0-2.
+                    "args": {"Path": f"{td}/main.py", "Replacement": ("v0", "v1", "v0")[i]},
+                },
             })
             proc = subprocess.run([str(launcher)], input=payload, text=True, capture_output=True, env=env, timeout=15)
             if proc.returncode != 0:
                 return {"ok": False, "error": f"rc={proc.returncode}"}
-            out_last = proc.stdout.strip()
-        parsed = json.loads(out_last) if out_last else {}
+            if json.loads(proc.stdout.strip() or "{}") != {}:
+                return {"ok": False, "error": f"posttool_not_empty:{proc.stdout.strip()}"}
+        # Next PreInvocation (even mid-turn invocationNum=1) flushes the deferred LoopWatch cue
+        # using strictly valid protojson (`injectSteps` only, zero unknown or permission keys).
+        flush_payload = json.dumps({
+            "hookEventName": "PreInvocation",
+            "conversationId": "matrix-agy",
+            "workspacePaths": [td],
+            "invocationNum": 1,
+        })
+        flush_proc = subprocess.run([str(launcher)], input=flush_payload, text=True, capture_output=True, env=env, timeout=15)
+        if flush_proc.returncode != 0:
+            return {"ok": False, "error": f"flush_rc={flush_proc.returncode}"}
+        parsed = json.loads(flush_proc.stdout.strip() or "{}")
         steps = parsed.get("injectSteps") if isinstance(parsed, dict) else None
         ok = (
-            isinstance(steps, list)
+            set(parsed.keys()) == {"injectSteps"}
+            and isinstance(steps, list)
             and len(steps) == 1
             and "<DECISION_GATE" in json.dumps(steps[0])
             and "permissionDecision" not in parsed
             and "permissionOverrides" not in parsed
         )
-        return {"ok": ok, "pre_tool_use_inject_steps_only": ok}
+        return {"ok": ok, "post_tool_use_to_pre_invocation_inject_steps_only": ok}
 
 
 def _probe_mcp_ui_resources() -> dict[str, Any]:
@@ -217,7 +232,7 @@ def collect_matrix() -> dict[str, Any]:
             "mcp_v2_tools": mcp["ok"],
             "elicitation_channel": "console fallback (approval_url)",
             "ui_widget_resource": "ui://qualixar-decision/approval/<id> + approval_url",
-            "hook_cue_delivery": "VERIFIED (PreToolUse/Stop injectSteps advisory-only, zero permission fields)" if agy["ok"] else "FAILED",
+            "hook_cue_delivery": "VERIFIED (PostToolUse/Stop -> PreInvocation injectSteps advisory-only, zero permission fields)" if agy["ok"] else "FAILED",
             "hook_ok": agy["ok"],
         },
         {

@@ -1,10 +1,18 @@
 {
   "qualixar-jev": {
+    "SessionStart": [
+      {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}
+    ],
     "PreInvocation": [
       {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}
     ],
-    "PreToolUse": [
-      {"type": "command", "command": "./scripts/launch-agy-hook", "matcher": ".*", "timeout": 5}
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}
+        ]
+      }
     ],
     "Stop": [
       {"type": "command", "command": "./scripts/launch-agy-hook", "timeout": 5}

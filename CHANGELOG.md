@@ -2,6 +2,17 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.10] - 2026-12-31
+
+### Fixed
+- **Antigravity MCP server loading (`mcp.json` + `mcp_config.json`).** Under Antigravity's Agent Plugins 1.0.0 loader, `mcp.json` skipped `"qualixar-jev"` (`mcpServers 0`) because `"type": "stdio"` was missing. Added `"type": "stdio"` to `mcp.json` (and `tools/host_mcp/codex.json` for Codex parity) and shipped `mcp_config.json` using Antigravity's documented `${PLUGIN_ROOT}` args expansion so both Agent Plugins and native Antigravity plugin modes mount `decide_route`, `decide_run`, and `decide_record` cleanly. Added `agy plugin validate` regression coverage to `tests/test_agy_launcher.py`.
+- **Antigravity hook schema & strict protojson wire contract (`hooks.json`, `agy_hook.py`, `agy_hook_v2.py`).** Replaced the malformed flat `PreToolUse` entry in `hooks.json` with properly grouped `PostToolUse` (`{"matcher": ".*", "hooks": [...]}`), `SessionStart`, `PreInvocation`, and `Stop` — matching Claude Code and Codex parity with zero `PreToolUse` surface. `PostToolUse` and `Stop` now observe Tier-0 LoopWatch, persist any triggered advisory cue atomically (`0600`), and emit `{}` (never invalid `injectSteps` or `loop_watch` keys). The next `PreInvocation` (including mid-turn `invocationNum > 0`) flushes the cue via valid `injectSteps` only. `Stop` honours `continuationActive`.
+- **Antigravity native `PostToolUse` payload parsing (`loop_watch.py`).** `WatchEvent.from_mapping` now unpacks Antigravity's `toolCall` (`name`, `args`), `hookEventName`, and `stepIdx`, and infers `exit_code = 0` for clean `PostToolUse` `run_command` executions so passing test runs clear unverified code edits and T0-8 `UNPROVEN_DONE_ON_STOP` fires accurately.
+- **FFmpeg 9.x `drawbox` compatibility (`media_harness.py`).** Replaced the unsupported time-variable `x='100+...*t'` expression in `generate_glitch_clip` with constant `x=100` so synthetic media-smoke clips build cleanly on FFmpeg 9.1+ as well as earlier releases.
+
+### Added
+- **Antigravity `SessionStart` v2 banner & plugin icon.** `SessionStart` announces active Decision Layer v2 policy (`decide_route`, `decide_run`, `decide_record`) once per conversation (respecting revoked/refused folders), while `PreInvocation` preserves A10 lane-change precision. Added `"logo": "assets/jev-mark.svg"` to `plugin.json`.
+
 ## [2.0.9] - 2026-12-30
 
 ### Fixed

@@ -42,22 +42,25 @@ def _load_agy_hook():
 
 
 class AgyPretoolGapTests(unittest.TestCase):
-    def test_root_hooks_json_declares_advisory_pre_invocation_pretool_and_stop(self):
+    def test_root_hooks_json_declares_advisory_session_preinvocation_posttool_and_stop(self):
         config = json.loads(HOOKS_JSON.read_text())
         self.assertEqual(set(config), {"qualixar-jev"})
-        self.assertEqual(set(config["qualixar-jev"]), {"PreInvocation", "PreToolUse", "Stop"})
-        self.assertNotIn("PostToolUse", config["qualixar-jev"])
-        handler = config["qualixar-jev"]["PreInvocation"][0]
-        self.assertEqual(handler["type"], "command")
-        self.assertEqual(handler["command"], "./scripts/launch-agy-hook")
-        self.assertEqual(handler["timeout"], 5)
-        pretool = config["qualixar-jev"]["PreToolUse"][0]
-        self.assertEqual(pretool["type"], "command")
-        self.assertEqual(pretool["command"], "./scripts/launch-agy-hook")
-        self.assertEqual(pretool["matcher"], ".*")
-        stop = config["qualixar-jev"]["Stop"][0]
-        self.assertEqual(stop["type"], "command")
-        self.assertEqual(stop["command"], "./scripts/launch-agy-hook")
+        self.assertEqual(
+            set(config["qualixar-jev"]),
+            {"SessionStart", "PreInvocation", "PostToolUse", "Stop"},
+        )
+        self.assertNotIn("PreToolUse", config["qualixar-jev"])
+        for flat_event in ("SessionStart", "PreInvocation", "Stop"):
+            handler = config["qualixar-jev"][flat_event][0]
+            self.assertEqual(handler["type"], "command")
+            self.assertEqual(handler["command"], "./scripts/launch-agy-hook")
+            self.assertEqual(handler["timeout"], 5)
+        posttool = config["qualixar-jev"]["PostToolUse"][0]
+        self.assertEqual(posttool["matcher"], ".*")
+        self.assertIsInstance(posttool["hooks"], list)
+        self.assertEqual(posttool["hooks"][0]["type"], "command")
+        self.assertEqual(posttool["hooks"][0]["command"], "./scripts/launch-agy-hook")
+        self.assertEqual(posttool["hooks"][0]["timeout"], 5)
         self.assertTrue((PLUGIN / "scripts" / "launch-agy-hook").is_file())
 
     def test_agy_hook_source_has_no_permission_decision_surface(self):

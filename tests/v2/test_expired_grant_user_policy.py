@@ -185,8 +185,9 @@ class ExpiredGrantUserPolicyTests(unittest.TestCase):
         self.assertEqual(agy_hook.handle(event), {})
 
     def test_agy_hook_recognises_camel_case_hook_event_name_for_loop_watch(self) -> None:
-        self.assertTrue(agy_hook._is_loop_watch_event({"hookEventName": "PreToolUse"}))
+        self.assertTrue(agy_hook._is_loop_watch_event({"hookEventName": "PostToolUse"}))
         self.assertTrue(agy_hook._is_loop_watch_event({"hookEventName": "Stop"}))
+        self.assertFalse(agy_hook._is_loop_watch_event({"hookEventName": "SessionStart"}))
         self.assertFalse(agy_hook._is_loop_watch_event({"hookEventName": "PreInvocation", "invocationNum": 0}))
 
 

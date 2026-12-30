@@ -108,7 +108,7 @@ def generate_glitch_clip(
                 "-i", "sine=frequency=440:duration=3",
                 "-i", str(banner_path),
                 "-filter_complex",
-                "[0:v]drawbox=x='100+160*t':y=240:w=160:h=160:color=white@1.0:t=fill[v1];"
+                "[0:v]drawbox=x=100:y=240:w=160:h=160:color=white@1.0:t=fill[v1];"
                 "[v1][2:v]overlay=24:24[v2];"
                 "[v2]drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,0.80,1.25)'[vout]",
                 "-map", "[vout]",
@@ -129,7 +129,7 @@ def generate_glitch_clip(
                 "-f", "lavfi",
                 "-i", "sine=frequency=440:duration=3",
                 "-vf",
-                "drawbox=x='100+120*t':y=120:w=120:h=120:color=white@1.0:t=fill,"
+                "drawbox=x=100:y=120:w=120:h=120:color=white@1.0:t=fill,"
                 "drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,0.80,1.25)'",
                 "-af", "loudnorm=I=-14:TP=-2.0:LRA=7",
                 "-c:v", "libx264",

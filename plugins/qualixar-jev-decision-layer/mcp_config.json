@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "qualixar-jev": {
+      "command": "sh",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/launch-jev"
+      ]
+    }
+  }
+}
