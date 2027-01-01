@@ -1,6 +1,6 @@
 # Use Jev for a decision, not an entire job
 
-> **Recipe ids.** Where a recipe id below has a built-in match in the 53-recipe catalog, it is shown with its new id (`qdecide catalog` lists them all). Ids that still start with `qualixar.` come from the 1.x catalog, which stays available under the `legacy` MCP profile and with `jev selftest`.
+> **Recipe ids.** Where a recipe id below has a built-in match in the 55-recipe catalog, it is shown with its new id (`qdecide catalog` lists them all). Ids that still start with `qualixar.` come from the 1.x catalog, which stays available under the `legacy` MCP profile and with `jev selftest`.
 
 A recipe asks one bounded question about the material you supply. Jev may choose an option, assign a Score, or return a yes/no probability. Your agent or application decides what happens next.
 

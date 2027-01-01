@@ -1,6 +1,6 @@
 ---
 name: decision-recipes
-description: Use the Decision Layer recipe catalog (53 built-in recipes: 32 gates and 21 suggestions) for bounded choices such as task/tool/skill routing, work-item priority, creator content format, file ranking, context sieving, injection triage, claim verification, patch review, retry decisions, research ranking and memory admission. Read the required fields first; use synthetic fixtures offline before a live call.
+description: Use the Decision Layer recipe catalog (55 built-in recipes: 32 gates and 23 suggestions) for bounded choices such as task/tool/skill routing, systems language and 3D render engine routing, work-item priority, creator content format, file ranking, context sieving, injection triage, claim verification, patch review, retry decisions, research ranking and memory admission. Read the required fields first; use synthetic fixtures offline before a live call.
 ---
 
 # Decision Layer v2 recipes and legacy contracts

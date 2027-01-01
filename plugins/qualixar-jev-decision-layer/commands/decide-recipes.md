@@ -1,5 +1,5 @@
 ---
-description: List the 53 built-in decision recipes (gates and suggestions), or run one against an input
+description: List the 55 built-in decision recipes (gates and suggestions), or run one against an input
 argument-hint: '[recipe id and input, or blank to list all]'
 allowed-tools: Bash(pwd), Read
 ---

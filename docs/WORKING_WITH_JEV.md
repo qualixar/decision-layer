@@ -1,6 +1,6 @@
 # Working with Jev
 
-> **Recipe ids.** Where a recipe id below has a built-in match in the 53-recipe catalog, it is shown with its new id (`qdecide catalog` lists them all). Ids that still start with `qualixar.` come from the 1.x catalog, which stays available under the `legacy` MCP profile and with `jev selftest`.
+> **Recipe ids.** Where a recipe id below has a built-in match in the 55-recipe catalog, it is shown with its new id (`qdecide catalog` lists them all). Ids that still start with `qualixar.` come from the 1.x catalog, which stays available under the `legacy` MCP profile and with `jev selftest`.
 
 Jev answers one kind of question well: **a bounded choice over material you supply.** Pick one of these options. Place this on that scale. Is this true, yes or no. It answers in one typed call, and it does not write, fetch, run or approve anything. Use it when a wrong small choice would cost you a detour. Skip it when the answer is obvious, or when you cannot write the options down.
 

@@ -36,8 +36,8 @@ def _decide(path: Path, spec: dict, canary: float) -> dict:
     return compose_decision(compiled, _answers(compiled, spec, canary), calibration_status="CERTIFIED")
 
 
-def test_there_are_twenty_one_suggestions() -> None:
-    assert len(SUGGESTIONS) == 21
+def test_there_are_twenty_three_suggestions() -> None:
+    assert len(SUGGESTIONS) == 23
 
 
 @pytest.mark.parametrize("path", SUGGESTIONS, ids=lambda p: p.stem)

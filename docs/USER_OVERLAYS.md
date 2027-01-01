@@ -1,6 +1,6 @@
 # User overlay packs
 
-An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 53 built-in recipes (32 gates and 21 suggestions, each rule-based one with a veto) do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
+An overlay pack is a JSON file that adds your own decision recipes to Qualixar Decision Layer without touching the built-in ones. Use one when the 55 built-in recipes (32 gates and 23 suggestions, each rule-based one with a veto) do not cover a choice you make often, for example routing your team's support queue, or checking a draft against your own style rules.
 
 A pack lives on your computer, is read only by you, and is checked before it is used. It can add a recipe. It cannot replace a built-in recipe, widen your data policy, or authorize an action.
 

@@ -2,6 +2,13 @@
 
 All notable changes to this project are recorded here. This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2027-01-02
+
+### Added
+- **55 built-in recipes (`32` gates and `23` suggestions):** added two rule-based `adl.recipe.v2` suggestion routers with negative-canary vetoes and green interactive envelopes:
+  - `engineering.systems-language-router` — advises bounded implementation-language routing across `rust_production`, `blood_deterministic_tool_or_film`, and `python_or_ts_app`, restraining tasks that touch cryptography, TLS, secrets, or an existing shipped daemon to Rust.
+  - `media.3d-render-engine-router` — advises local render-engine selection across live timeline video editors, interactive Three.js WebGL, Bloodshot Apple Silicon MetalRT procedural path tracing, headless Blender, and 2D HyperFrames HTML/GSAP.
+
 ## [2.0.10] - 2026-12-31
 
 ### Fixed

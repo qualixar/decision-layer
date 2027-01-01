@@ -16,8 +16,8 @@ if str(RUNTIME) not in sys.path:
 from jev_auto.v2.cli_v2 import main, run_doctor, run_selftest  # noqa: E402
 
 
-# 2.0.2: 32 gates + 21 suggestions, one format, every rule-based recipe with a veto.
-BUILTIN_RECIPES = 53
+# 2.1.0: 32 gates + 23 suggestions, one format, every rule-based recipe with a veto.
+BUILTIN_RECIPES = 55
 
 
 def test_selftest_passes_offline_zero_network():

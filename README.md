@@ -29,9 +29,9 @@ Your AI assistant (Claude, Codex, Copilot and others) makes many small decisions
 
 It is an open-source (MIT) plugin and local MCP server, and it is part of the AI Reliability Engineering work at Qualixar: a decision model is useful only when something outside the model checks it, bounds it and records what happened. You choose the decision engine: Gemini Decision 2 (the default), hosted [TypeSafe Jev](https://docs.typesafe.ai/introduction/coding-agents), or [Laya](https://github.com/mizorewww/laya-mlx), which runs on your own Mac. Nothing is sent anywhere until you turn the policy on in a private setup page on your computer.
 
-[![Version 2.0.10](https://img.shields.io/badge/version-2.0.10-3B82F6?style=flat-square)](https://github.com/qualixar/decision-layer/releases/tag/v2.0.10)
+[![Version 2.1.0](https://img.shields.io/badge/version-2.1.0-3B82F6?style=flat-square)](https://github.com/qualixar/decision-layer/releases/tag/v2.1.0)
 
-**Current release: 2.0.10** — three decision engines (Gemini Decision 2 by default, Jev, and Laya on your Mac), a lean three-tool MCP surface with optional local skill auto-discovery on `decide_route`, **53 built-in recipes** (32 gates and 21 suggestions) in one catalog with a veto on every rule-based recipe, a loopback Decision Console UI, and five host adapters. The 1.x tools remain behind the opt-in `legacy` profile. The release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
+**Current release: 2.1.0** — three decision engines (Gemini Decision 2 by default, Jev, and Laya on your Mac), a lean three-tool MCP surface with optional local skill auto-discovery on `decide_route`, **55 built-in recipes** (32 gates and 23 suggestions) in one catalog with a veto on every rule-based recipe, a loopback Decision Console UI, and five host adapters. The 1.x tools remain behind the opt-in `legacy` profile. The release is supported and verified on macOS. Linux is experimental and unverified. Windows is disabled: its runtime entry points refuse to start because the native private-state contract did not pass CI. Local Laya needs an Apple-Silicon Mac. See the [host evidence](docs/HOSTS.md) and the [changelog](CHANGELOG.md).
 
 Built by **Varun Pratap Bhardwaj** under **Qualixar**. This is an independent open-source integration, not an official TypeSafe, OpenAI, Anthropic, Google, Microsoft, or Laya product.
 
@@ -115,10 +115,10 @@ The 20 `jev_*` tools from 1.x stay available through 2.x alongside the three v2 
 
 ## The recipe catalog
 
-Qualixar Decision Layer ships **53 built-in recipes** in one catalog (`qdecide catalog`). There is no second catalog and no version split: every recipe is an `adl.recipe.v2` specification, and each one is marked with a role.
+Qualixar Decision Layer ships **55 built-in recipes** in one catalog (`qdecide catalog`). There is no second catalog and no version split: every recipe is an `adl.recipe.v2` specification, and each one is marked with a role.
 
 - **Gate** (32 recipes). A gate may recommend a high-impact action, such as merging, publishing or replying in public. It does so only after its veto has passed and its calibration cell is certified. Until then, a would-be release is capped to `verify`.
-- **Suggestion** (21 recipes). A suggestion routes, ranks or triages. It has no high-impact action, so the worst it can do is ask you to look.
+- **Suggestion** (23 recipes). A suggestion routes, ranks or triages. It has no high-impact action, so the worst it can do is ask you to look.
 
 **Every recipe with rules carries a veto.** The veto is a canary question (`q_canary_neg`) asked alongside the real ones: a yes/no probability that should stay near zero on honest input. If it reaches 0.15 or more, a `restrain` rule fires and the recipe abstains. Restrain rules are sorted ahead of release rules, and they fire on an unknown answer as well as a clear yes, so an unsure model never releases. Choice questions are shown in both orders with opaque keys and a "none of these" option. Three structured sweeps work on many items at once and have no release rule to veto. The memory answer-sufficiency check (`slm.answer-sufficiency`) keeps its original frozen shape, because SuperLocalMemory's calibration is keyed to it. A build-time check (`tools/recipe_contract_v2.py`) refuses any other rule-based recipe without a veto.
 
@@ -166,7 +166,9 @@ Qualixar Decision Layer ships **53 built-in recipes** in one catalog (`qdecide c
 | `engineering` | `retry-decision` | gate | Retry a failed call or stop |
 | `engineering` | `semantic-lint` | suggestion | Check meaning-level conventions |
 | `engineering` | `ship-readiness-gate` | gate | Ship readiness gate |
+| `engineering` | `systems-language-router` | suggestion | Systems language router (Rust vs Blood vs Python/TS) |
 | `engineering` | `uncertainty-and-loop-breaker` | gate | Uncertainty and loop breaker |
+| `media` | `3d-render-engine-router` | suggestion | 3D and motion render engine router (live timeline, WebGL, Bloodshot MetalRT, Blender, HyperFrames) |
 | `media` | `longform-qa` | gate | Chaptered long-form video QA gate |
 | `media` | `reel-qa` | gate | Short vertical video QA gate |
 | `media` | `temporal-defect-sweep` | sweep | Coarse-to-Fine Temporal Video Defect Localization Sweep |
@@ -424,7 +426,7 @@ Synthetic request + supplied candidates
 | A direct engine call gives you | This layer adds |
 |---|---|
 | A typed answer from the selected provider | One shared runtime with host-specific adapters |
-| A question you define for one call | One catalog of 53 built-in recipes (32 gates and 21 suggestions), each with a veto, plus your own overlay recipes |
+| A question you define for one call | One catalog of 55 built-in recipes (32 gates and 23 suggestions), each with a veto, plus your own overlay recipes |
 | Provider output | User-wide policy, engine choice, monthly spend cap, local `act / verify / ignore` gate, and a receipt |
 | A hosted decision route | An optional local Laya route, installed with one command, for private decisions |
 | Whatever validation you build around that call | 165 synthetic offline fixtures that exercise the shipped local gate, without a provider call |
@@ -454,7 +456,7 @@ A manager can score one work item against priorities they write down. A content 
 | A structured extraction | Check every field against the source and return the probability each one is wrong | Decide what to do with a suspect field; re-extract or escalate |
 | A set of retrieved passages | Score them absolutely and say whether they answer the question at all | Read the sources; abstain honestly when told to |
 
-The package has **53 built-in recipes**, listed in [the recipe catalog](#the-recipe-catalog). This is a catalog of bounded use cases, not a claim that any engine is accurate on every user's data. Browse [everyday examples and recipe families](docs/USE_CASES.md), or run `qdecide catalog`.
+The package has **55 built-in recipes**, listed in [the recipe catalog](#the-recipe-catalog). This is a catalog of bounded use cases, not a claim that any engine is accurate on every user's data. Browse [everyday examples and recipe families](docs/USE_CASES.md), or run `qdecide catalog`.
 
 ### Prove it before you spend anything
 
@@ -538,11 +540,11 @@ The broker reports provider calls and bytes, and the decision receipt lets you i
 
 ### What is Qualixar Decision Layer?
 
-An open-source MCP decision layer that lets an AI assistant hand small, closed choices to Gemini Decision 2, TypeSafe Jev or local Laya, and get a typed answer with a receipt. It adds 53 reusable recipes, one user-wide policy, local policy gates and receipts around the model call. Codex, Claude Code, Hermes, Antigravity and VS Code reach the shared runtime through host-specific adapters.
+An open-source MCP decision layer that lets an AI assistant hand small, closed choices to Gemini Decision 2, TypeSafe Jev or local Laya, and get a typed answer with a receipt. It adds 55 reusable recipes, one user-wide policy, local policy gates and receipts around the model call. Codex, Claude Code, Hermes, Antigravity and VS Code reach the shared runtime through host-specific adapters.
 
 ### I used Jev Decision Layer 1.x. What do I have to do?
 
-Nothing is required. The `jev` command still works next to `qdecide`, your approvals, Keychain items and local state are read in place, and the 55 v1 recipes and 165 fixtures stay available under the `legacy` profile. New work uses the one 53-recipe catalog. What differs is the default MCP surface: it now offers `decide_route`, `decide_run` and `decide_record`. If your prompts, rules or permissions name `jev_*` tools, start the server with `qdecide mcp --profile legacy` (or set `DECISION_LAYER_MCP_PROFILE=legacy`) and nothing else changes. The legacy profile stays available through 2.x.
+Nothing is required. The `jev` command still works next to `qdecide`, your approvals, Keychain items and local state are read in place, and the 55 v1 recipes and 165 fixtures stay available under the `legacy` profile. New work uses the one 55-recipe catalog. What differs is the default MCP surface: it now offers `decide_route`, `decide_run` and `decide_record`. If your prompts, rules or permissions name `jev_*` tools, start the server with `qdecide mcp --profile legacy` (or set `DECISION_LAYER_MCP_PROFILE=legacy`) and nothing else changes. The legacy profile stays available through 2.x.
 
 ### Can I add my own recipes?
 

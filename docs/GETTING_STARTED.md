@@ -16,7 +16,7 @@ You do not need a key, a provider, or a policy to see whether the layer behaves.
 plugins/qualixar-jev-decision-layer/scripts/qdecide selftest
 ```
 
-That checks all 53 built-in recipes through the real gate offline and reports counts. `plugins/qualixar-jev-decision-layer/scripts/jev selftest` replays the 165 shipped 1.x synthetic fixtures the same way. In Claude Code, `/decide-selftest` runs both, and `jev selftest --recipe <id> --variant <variant>` shows one case with expected against observed. This is a contract check on the shipped gate, never evidence of provider accuracy.
+That checks all 55 built-in recipes through the real gate offline and reports counts. `plugins/qualixar-jev-decision-layer/scripts/jev selftest` replays the 165 shipped 1.x synthetic fixtures the same way. In Claude Code, `/decide-selftest` runs both, and `jev selftest --recipe <id> --variant <variant>` shows one case with expected against observed. This is a contract check on the shipped gate, never evidence of provider accuracy.
 
 ## Install
 

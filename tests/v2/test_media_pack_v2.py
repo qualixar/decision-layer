@@ -261,7 +261,7 @@ def _thumb_profile(**over) -> dict:
 
 class MediaRecipeContractTests(unittest.TestCase):
     def test_all_three_recipes_are_present(self):
-        expected = tuple(sorted(list(MEDIA_IDS) + ["media.temporal-defect-sweep"]))
+        expected = tuple(sorted(list(MEDIA_IDS) + ["media.3d-render-engine-router", "media.temporal-defect-sweep"]))
         self.assertEqual(tuple(sorted(RECIPES)), expected)
         for rid in expected:
             self.assertEqual(RECIPES[rid]["pack"], "media")
